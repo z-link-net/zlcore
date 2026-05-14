@@ -1,0 +1,16 @@
+.{
+    .name = .zlcore,
+    .version = "0.1.0",
+    .fingerprint = 0xd704f1bb8ae2fed,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        .zlstack = .{
+            .path = "../zlstack",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}
