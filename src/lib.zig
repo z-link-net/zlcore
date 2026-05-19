@@ -29,4 +29,11 @@ pub const impl = struct {
 pub const utils = struct {
     pub const cpu_affinity = @import("utils/cpu_affinity.zig");
     pub const shared_state = @import("utils/shared_state.zig");
+    pub const cache_align = @import("utils/cache_align.zig");
+    pub const ring_buffer = @import("utils/ring_buffer.zig");
+    pub const conn_pool = @import("utils/conn_pool.zig");
+    pub const session_pool = @import("utils/session_pool.zig");
+    pub const file_cache = @import("utils/file_cache.zig");
+    pub const logger_thread = @import("utils/logger_thread.zig");
 };
+
