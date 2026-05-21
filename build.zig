@@ -13,6 +13,8 @@ pub fn build(b: *std.Build) void {
     // 显式导出模块，供其他项目（如 zlquic）通过 b.dependency("zlcore", ...).module("zlcore") 使用
     _ = b.addModule("zlcore", .{
         .root_source_file = b.path("src/lib.zig"),
+        .target = target,
+        .optimize = optimize,
     });
 
     const lib = b.addLibrary(.{

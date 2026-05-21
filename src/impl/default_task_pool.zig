@@ -1,10 +1,12 @@
 const std = @import("std");
 const traits = @import("../traits/task_pool.zig");
+const Mutex = @import("../utils/mutex.zig").Mutex;
 
 pub const DefaultTaskPool = struct {
     allocator: std.mem.Allocator,
     tasks: std.ArrayList(traits.Task),
-    mutex: std.Thread.Mutex,
+    mutex: Mutex,
+
 
     pub fn init(allocator: std.mem.Allocator, capacity: usize) !*DefaultTaskPool {
         const self = try allocator.create(DefaultTaskPool);

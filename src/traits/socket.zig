@@ -21,6 +21,11 @@ pub const WorkerConfig = struct {
     cpu_id: u32,
 };
 
+pub const SendRequest = struct {
+    conn_id: u64,
+    buf: []const u8,
+};
+
 /// 编译期接口校验，确保实现类符合 SocketApi 规范
 pub fn isSocketApi(comptime T: type) bool {
     return @hasDecl(T, "registerWorker") and
@@ -32,5 +37,6 @@ pub fn isSocketApi(comptime T: type) bool {
            @hasDecl(T, "recv") and
            @hasDecl(T, "close") and
            @hasDecl(T, "waitOn") and
-           @hasDecl(T, "reapOn");
+           @hasDecl(T, "reapOn") and
+           @hasDecl(T, "sendBatchMulti");
 }

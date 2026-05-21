@@ -1,11 +1,12 @@
 const std = @import("std");
 const traits = @import("../traits/config.zig");
+const Mutex = @import("../utils/mutex.zig").Mutex;
 
 pub const DefaultConfig = struct {
     allocator: std.mem.Allocator,
     values: std.StringHashMap([]const u8),
     observers: std.ArrayList(WatchEntry),
-    mutex: std.Thread.Mutex = .{},
+    mutex: Mutex = .{},
 
     const WatchEntry = struct {
         key: []const u8,

@@ -1,12 +1,13 @@
 const std = @import("std");
 const traits = @import("../traits/metrics.zig");
+const Mutex = @import("../utils/mutex.zig").Mutex;
 
 pub const DefaultMetrics = struct {
     allocator: std.mem.Allocator,
     counters: std.StringHashMap(*std.atomic.Value(u64)),
     gauges: std.StringHashMap(*std.atomic.Value(i64)),
     sources: std.ArrayList(SourceEntry),
-    mutex: std.Thread.Mutex = .{},
+    mutex: Mutex = .{},
 
     const SourceEntry = struct {
         name: []const u8,

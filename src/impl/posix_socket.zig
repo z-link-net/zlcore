@@ -6,38 +6,259 @@ const WorkerConfig = socket.WorkerConfig;
 
 // Thread-local epoll 状态
 threadlocal var tl_epoll_fd: std.posix.fd_t = -1;
-threadlocal var tl_events: [256]std.posix.epoll_event = undefined;
+threadlocal var tl_events: [256]std.os.linux.epoll_event = undefined;
 threadlocal var tl_ev_count: usize = 0;
 threadlocal var tl_ev_idx: usize = 0;
 
+// System wrapper helpers for Zig 0.16.0 compatibility
+const system = std.posix.system;
+const errno = std.posix.errno;
+const unexpectedErrno = std.posix.unexpectedErrno;
+
+fn sys_close(fd: std.posix.socket_t) void {
+    _ = system.close(fd);
+}
+
+fn sys_socket(domain: u32, socket_type: u32, protocol: u32) !std.posix.socket_t {
+    const rc = system.socket(@intCast(domain), @intCast(socket_type), @intCast(protocol));
+    const err = errno(rc);
+    if (err == .SUCCESS) return @intCast(rc);
+    return switch (err) {
+        .ACCES => error.PermissionDenied,
+        .AFNOSUPPORT => error.AddressFamilyNotSupported,
+        .INVAL => error.InvalidValue,
+        .MFILE => error.ProcessFdQuotaExceeded,
+        .NFILE => error.SystemFdQuotaExceeded,
+        .NOBUFS => error.SystemResources,
+        .NOMEM => error.SystemResources,
+        .PROTONOSUPPORT => error.ProtocolNotSupported,
+        .PROTOTYPE => error.ProtocolTypeMismatch,
+        else => |e| unexpectedErrno(e),
+    };
+}
+
+fn sys_bind(fd: std.posix.socket_t, addr: *const std.posix.sockaddr, len: std.posix.socklen_t) !void {
+    const rc = system.bind(@intCast(fd), addr, len);
+    const err = errno(rc);
+    if (err == .SUCCESS) return;
+    return switch (err) {
+        .ACCES => error.PermissionDenied,
+        .ADDRINUSE => error.AddressInUse,
+        .ADDRNOTAVAIL => error.AddressNotAvailable,
+        .BADF => error.BadFd,
+        .INVAL => error.InvalidValue,
+        .NOTSOCK => error.NotASocket,
+        .OPNOTSUPP => error.OperationNotSupported,
+        else => |e| unexpectedErrno(e),
+    };
+}
+
+fn sys_listen(fd: std.posix.socket_t, backlog: u32) !void {
+    const rc = system.listen(@intCast(fd), backlog);
+    const err = errno(rc);
+    if (err == .SUCCESS) return;
+    return switch (err) {
+        .ADDRINUSE => error.AddressInUse,
+        .BADF => error.BadFd,
+        .NOTSOCK => error.NotASocket,
+        .OPNOTSUPP => error.OperationNotSupported,
+        else => |e| unexpectedErrno(e),
+    };
+}
+
+fn sys_accept(fd: std.posix.socket_t, addr: *std.posix.sockaddr, len: *std.posix.socklen_t, flags: u32) !std.posix.socket_t {
+    const rc = system.accept4(@intCast(fd), addr, len, @intCast(flags));
+    const err = errno(rc);
+    if (err == .SUCCESS) return @intCast(rc);
+    return switch (err) {
+        .AGAIN => error.WouldBlock,
+        .BADF => error.BadFd,
+        .CONNABORTED => error.ConnectionAborted,
+        .FAULT => error.Fault,
+        .INTR => error.Interrupted,
+        .INVAL => error.InvalidValue,
+        .MFILE => error.ProcessFdQuotaExceeded,
+        .NFILE => error.SystemFdQuotaExceeded,
+        .NOBUFS => error.SystemResources,
+        .NOMEM => error.SystemResources,
+        .NOTSOCK => error.NotASocket,
+        .OPNOTSUPP => error.OperationNotSupported,
+        .PERM => error.PermissionDenied,
+        .PROTO => error.ProtocolError,
+        else => |e| unexpectedErrno(e),
+    };
+}
+
+fn sys_connect(fd: std.posix.socket_t, addr: *const std.posix.sockaddr, len: std.posix.socklen_t) !void {
+    const rc = system.connect(@intCast(fd), addr, len);
+    const err = errno(rc);
+    if (err == .SUCCESS) return;
+    return switch (err) {
+        .ACCES => error.PermissionDenied,
+        .ADDRINUSE => error.AddressInUse,
+        .ADDRNOTAVAIL => error.AddressNotAvailable,
+        .AFNOSUPPORT => error.AddressFamilyNotSupported,
+        .ALREADY => error.ConnectionAlreadyInProgress,
+        .BADF => error.BadFd,
+        .CONNREFUSED => error.ConnectionRefused,
+        .CONNRESET => error.ConnectionReset,
+        .FAULT => error.Fault,
+        .INPROGRESS => error.WouldBlock,
+        .INTR => error.Interrupted,
+        .ISCONN => error.AlreadyConnected,
+        .NETUNREACH => error.NetworkUnreachable,
+        .NOTSOCK => error.NotASocket,
+        .PROTIMEDOUT => error.Timeout,
+        .TIMEDOUT => error.Timeout,
+        else => |e| unexpectedErrno(e),
+    };
+}
+
+fn sys_send(fd: std.posix.socket_t, buf: []const u8, flags: u32) !usize {
+    const rc = system.send(@intCast(fd), buf.ptr, buf.len, @intCast(flags));
+    const err = errno(rc);
+    if (err == .SUCCESS) return @intCast(rc);
+    return switch (err) {
+        .AGAIN => error.WouldBlock,
+        .BADF => error.BadFd,
+        .CONNRESET => error.ConnectionResetByPeer,
+        .DESTADDRREQ => error.DestinationAddressRequired,
+        .FAULT => error.Fault,
+        .INTR => error.Interrupted,
+        .ISCONN => error.AlreadyConnected,
+        .MSGSIZE => error.MessageTooBig,
+        .NOBUFS => error.SystemResources,
+        .NOMEM => error.SystemResources,
+        .NOTCONN => error.SocketNotConnected,
+        .NOTSOCK => error.NotASocket,
+        .OPNOTSUPP => error.OperationNotSupported,
+        .PIPE => error.BrokenPipe,
+        else => |e| unexpectedErrno(e),
+    };
+}
+
+fn sys_recv(fd: std.posix.socket_t, buf: []u8, flags: u32) !usize {
+    const rc = system.recv(@intCast(fd), buf.ptr, buf.len, @intCast(flags));
+    const err = errno(rc);
+    if (err == .SUCCESS) return @intCast(rc);
+    return switch (err) {
+        .AGAIN => error.WouldBlock,
+        .BADF => error.BadFd,
+        .CONNREFUSED => error.ConnectionRefused,
+        .CONNRESET => error.ConnectionResetByPeer,
+        .FAULT => error.Fault,
+        .INTR => error.Interrupted,
+        .INVAL => error.InvalidValue,
+        .NOMEM => error.SystemResources,
+        .NOTCONN => error.SocketNotConnected,
+        .NOTSOCK => error.NotASocket,
+        .TIMEDOUT => error.Timeout,
+        else => |e| unexpectedErrno(e),
+    };
+}
+
+fn sys_getsockopt(fd: std.posix.socket_t, level: u32, optname: u32, optval: []u8, optlen: *std.posix.socklen_t) !void {
+    const rc = system.getsockopt(@intCast(fd), @intCast(level), @intCast(optname), optval.ptr, optlen);
+    const err = errno(rc);
+    if (err == .SUCCESS) return;
+    return switch (err) {
+        .BADF => error.BadFd,
+        .FAULT => error.Fault,
+        .INVAL => error.InvalidValue,
+        .NOPROTOOPT => error.ProtocolOptionNotAvailable,
+        .NOTSOCK => error.NotASocket,
+        else => |e| unexpectedErrno(e),
+    };
+}
+
+fn sys_epoll_create1(flags: u32) !std.posix.fd_t {
+    const rc = std.os.linux.epoll_create1(flags);
+    const err = errno(rc);
+    if (err == .SUCCESS) return @intCast(rc);
+    return switch (err) {
+        .INVAL => error.InvalidValue,
+        .MFILE => error.ProcessFdQuotaExceeded,
+        .NFILE => error.SystemFdQuotaExceeded,
+        .NOMEM => error.SystemResources,
+        else => |e| unexpectedErrno(e),
+    };
+}
+
+fn sys_epoll_ctl(epfd: std.posix.fd_t, op: u32, fd: std.posix.fd_t, event: ?*std.os.linux.epoll_event) !void {
+    const rc = std.os.linux.epoll_ctl(epfd, op, fd, event);
+    const err = errno(rc);
+    if (err == .SUCCESS) return;
+    return switch (err) {
+        .BADF => error.BadFd,
+        .EXIST => error.FileDescriptorAlreadyRegistered,
+        .INVAL => error.InvalidValue,
+        .LOOP => error.LoopDetected,
+        .NOENT => error.FileDescriptorNotRegistered,
+        .NOMEM => error.SystemResources,
+        .NOSPC => error.SystemResources,
+        .PERM => error.OperationNotSupported,
+        else => |e| unexpectedErrno(e),
+    };
+}
+
+fn sys_epoll_wait(epfd: std.posix.fd_t, events: [*]std.os.linux.epoll_event, maxevents: u32, timeout: i32) !usize {
+    const rc = std.os.linux.epoll_wait(epfd, events, maxevents, timeout);
+    const err = errno(rc);
+    if (err == .SUCCESS) return rc;
+    return switch (err) {
+        .BADF => error.BadFd,
+        .FAULT => error.Fault,
+        .INTR => error.Interrupted,
+        .INVAL => error.InvalidValue,
+        else => |e| unexpectedErrno(e),
+    };
+}
+
+
+const Mutex = @import("../utils/mutex.zig").Mutex;
+
 // 全局注册表，用于同步 listener fd
 const Registry = struct {
-    mutex: std.Thread.Mutex = .{},
-    worker_epfds: std.ArrayList(std.posix.fd_t),
-    listeners: std.ArrayList(std.posix.fd_t),
+    mutex: Mutex = .{},
+    worker_epfds: std.array_list.Managed(std.posix.fd_t),
+    listeners: std.array_list.Managed(std.posix.fd_t),
 
     fn init(allocator: std.mem.Allocator) Registry {
         return .{
-            .worker_epfds = std.ArrayList(std.posix.fd_t).init(allocator),
-            .listeners = std.ArrayList(std.posix.fd_t).init(allocator),
+            .worker_epfds = std.array_list.Managed(std.posix.fd_t).init(allocator),
+            .listeners = std.array_list.Managed(std.posix.fd_t).init(allocator),
         };
     }
 };
 
 var global_registry: ?Registry = null;
-var global_registry_once = std.once(initGlobalRegistry);
-
-fn initGlobalRegistry() void {
-    global_registry = Registry.init(std.heap.page_allocator);
-}
+var global_registry_state = std.atomic.Value(enum(u8) { uninitialized, initializing, initialized }).init(.uninitialized);
 
 fn getRegistry() *Registry {
-    global_registry_once.call();
-    return &global_registry.?;
+    if (global_registry_state.load(.acquire) == .initialized) {
+        return &global_registry.?;
+    }
+
+    while (true) {
+        if (global_registry_state.cmpxchgStrong(.uninitialized, .initializing, .acquire, .monotonic)) |old_val| {
+            switch (old_val) {
+                .initialized => return &global_registry.?,
+                .initializing => {
+                    std.Thread.yield() catch {};
+                },
+                else => unreachable,
+            }
+        } else {
+            global_registry = Registry.init(std.heap.page_allocator);
+            global_registry_state.store(.initialized, .release);
+            return &global_registry.?;
+        }
+    }
 }
 
+
 pub fn registerWorker(config: WorkerConfig) !u32 {
-    const epfd = try std.posix.epoll_create1(std.posix.EPOLL.CLOEXEC);
+    const epfd = try sys_epoll_create1(std.os.linux.EPOLL.CLOEXEC);
     tl_epoll_fd = epfd;
     tl_ev_count = 0;
     tl_ev_idx = 0;
@@ -50,11 +271,11 @@ pub fn registerWorker(config: WorkerConfig) !u32 {
 
     // 将当前已有的 listener fd 全部注册到这个新的 epoll 实例中
     for (reg.listeners.items) |l_fd| {
-        var ev = std.posix.epoll_event{
-            .events = std.posix.EPOLL.IN | std.posix.EPOLL.PRI,
-            .data = .{ .fd = l_fd },
+        var ev = std.os.linux.epoll_event{
+            .events = std.os.linux.EPOLL.IN | std.os.linux.EPOLL.PRI,
+            .data = .{ .fd = @intCast(l_fd) },
         };
-        try std.posix.epoll_ctl(epfd, std.posix.EPOLL_CTL_ADD, l_fd, &ev);
+        try sys_epoll_ctl(epfd, std.os.linux.EPOLL.CTL_ADD, l_fd, &ev);
     }
 
     return @intCast(config.worker_id);
@@ -65,7 +286,7 @@ pub fn unregisterWorker(queue_id: u32) void {
     if (tl_epoll_fd != -1) {
         const epfd = tl_epoll_fd;
         tl_epoll_fd = -1;
-        std.posix.close(epfd);
+        sys_close(epfd);
 
         const reg = getRegistry();
         reg.mutex.lock();
@@ -80,14 +301,19 @@ pub fn unregisterWorker(queue_id: u32) void {
 }
 
 pub fn listen(port: u16) !u64 {
-    const fd = try std.posix.socket(std.posix.AF.INET, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC, 0);
-    errdefer std.posix.close(fd);
+    const fd = try sys_socket(std.posix.AF.INET, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC, 0);
+    errdefer sys_close(fd);
 
     try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, &std.mem.toBytes(@as(c_int, 1)));
 
-    var addr = std.net.Address.initIp4(.{ 0, 0, 0, 0 }, port);
-    try std.posix.bind(fd, &addr.any, addr.getOsSockLen());
-    try std.posix.listen(fd, 1024);
+    var addr = std.posix.sockaddr.in{
+        .family = std.posix.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = 0,
+        .zero = [_]u8{0} ** 8,
+    };
+    try sys_bind(fd, @ptrCast(&addr), @sizeOf(std.posix.sockaddr.in));
+    try sys_listen(fd, 1024);
 
     const reg = getRegistry();
     reg.mutex.lock();
@@ -96,11 +322,11 @@ pub fn listen(port: u16) !u64 {
     try reg.listeners.append(fd);
 
     for (reg.worker_epfds.items) |epfd| {
-        var ev = std.posix.epoll_event{
-            .events = std.posix.EPOLL.IN | std.posix.EPOLL.PRI,
-            .data = .{ .fd = fd },
+        var ev = std.os.linux.epoll_event{
+            .events = std.os.linux.EPOLL.IN | std.os.linux.EPOLL.PRI,
+            .data = .{ .fd = @intCast(fd) },
         };
-        std.posix.epoll_ctl(epfd, std.posix.EPOLL_CTL_ADD, fd, &ev) catch |err| {
+        sys_epoll_ctl(epfd, std.os.linux.EPOLL.CTL_ADD, fd, &ev) catch |err| {
             std.log.warn("Failed to add listener fd {} to epoll {}: {any}", .{ fd, epfd, err });
         };
     }
@@ -112,45 +338,48 @@ pub fn accept(listener_id: u64) !u64 {
     const l_fd: std.posix.socket_t = @intCast(listener_id);
     var addr: std.posix.sockaddr = undefined;
     var addr_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr);
-    const conn_fd = try std.posix.accept(l_fd, &addr, &addr_len, std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC);
-    errdefer std.posix.close(conn_fd);
+    const conn_fd = try sys_accept(l_fd, &addr, &addr_len, std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC);
+    errdefer sys_close(conn_fd);
 
     if (tl_epoll_fd != -1) {
-        var ev = std.posix.epoll_event{
-            .events = std.posix.EPOLL.IN | std.posix.EPOLL.OUT | std.posix.EPOLL.RDHUP | std.posix.EPOLL.ET,
-            .data = .{ .fd = conn_fd },
+        var ev = std.os.linux.epoll_event{
+            .events = std.os.linux.EPOLL.IN | std.os.linux.EPOLL.OUT | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.ET,
+            .data = .{ .fd = @intCast(conn_fd) },
         };
-        try std.posix.epoll_ctl(tl_epoll_fd, std.posix.EPOLL_CTL_ADD, conn_fd, &ev);
+        try sys_epoll_ctl(tl_epoll_fd, std.os.linux.EPOLL.CTL_ADD, conn_fd, &ev);
     }
 
     return @intCast(conn_fd);
 }
 
-fn resolveAddress(host: []const u8, port: u16) !std.net.Address {
-    if (std.net.Address.parseIp(host, port)) |addr| {
-        return addr;
-    } else |_| {
-        if (std.mem.eql(u8, host, "localhost") or std.mem.eql(u8, host, "127.0.0.1")) {
-            return std.net.Address.parseIp("127.0.0.1", port) catch unreachable;
-        }
-        var list = std.net.getAddressList(std.heap.page_allocator, host, port) catch |err| {
-            std.log.err("DNS resolve failed for {s}: {any}", .{ host, err });
-            return err;
+fn resolveAddress(host: []const u8, port: u16) !std.posix.sockaddr.in {
+    if (std.mem.eql(u8, host, "localhost")) {
+        const ip = try std.Io.net.Ip4Address.parse("127.0.0.1", port);
+        return std.posix.sockaddr.in{
+            .family = std.posix.AF.INET,
+            .port = std.mem.nativeToBig(u16, ip.port),
+            .addr = std.mem.readInt(u32, &ip.bytes, .big),
+            .zero = [_]u8{0} ** 8,
         };
-        defer list.deinit();
-        if (list.addrs.len > 0) {
-            return list.addrs[0];
-        }
+    }
+    if (std.Io.net.Ip4Address.parse(host, port)) |ip| {
+        return std.posix.sockaddr.in{
+            .family = std.posix.AF.INET,
+            .port = std.mem.nativeToBig(u16, ip.port),
+            .addr = std.mem.readInt(u32, &ip.bytes, .big),
+            .zero = [_]u8{0} ** 8,
+        };
+    } else |_| {
         return error.UnknownHost;
     }
 }
 
 pub fn connect(host: []const u8, port: u16) !u64 {
     const addr = try resolveAddress(host, port);
-    const fd = try std.posix.socket(addr.any.family, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC, 0);
-    errdefer std.posix.close(fd);
+    const fd = try sys_socket(std.posix.AF.INET, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC, 0);
+    errdefer sys_close(fd);
 
-    std.posix.connect(fd, &addr.any, addr.getOsSockLen()) catch |err| switch (err) {
+    sys_connect(fd, @ptrCast(&addr), @sizeOf(std.posix.sockaddr.in)) catch |err| switch (err) {
         error.WouldBlock => {
             var fds = [1]std.posix.pollfd{.{
                 .fd = fd,
@@ -164,7 +393,7 @@ pub fn connect(host: []const u8, port: u16) !u64 {
             }
             var socket_err: c_int = 0;
             var len: std.posix.socklen_t = @sizeOf(c_int);
-            try std.posix.getsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.ERROR, std.mem.asBytes(&socket_err), &len);
+            try sys_getsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.ERROR, std.mem.asBytes(&socket_err), &len);
             if (socket_err != 0) {
                 return error.ConnectionRefused;
             }
@@ -173,11 +402,11 @@ pub fn connect(host: []const u8, port: u16) !u64 {
     };
 
     if (tl_epoll_fd != -1) {
-        var ev = std.posix.epoll_event{
-            .events = std.posix.EPOLL.IN | std.posix.EPOLL.OUT | std.posix.EPOLL.RDHUP | std.posix.EPOLL.ET,
-            .data = .{ .fd = fd },
+        var ev = std.os.linux.epoll_event{
+            .events = std.os.linux.EPOLL.IN | std.os.linux.EPOLL.OUT | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.ET,
+            .data = .{ .fd = @intCast(fd) },
         };
-        try std.posix.epoll_ctl(tl_epoll_fd, std.posix.EPOLL_CTL_ADD, fd, &ev);
+        try sys_epoll_ctl(tl_epoll_fd, std.os.linux.EPOLL.CTL_ADD, fd, &ev);
     }
 
     return @intCast(fd);
@@ -185,24 +414,24 @@ pub fn connect(host: []const u8, port: u16) !u64 {
 
 pub fn send(conn_id: u64, buf: []const u8) !usize {
     const fd: std.posix.socket_t = @intCast(conn_id);
-    return std.posix.send(fd, buf, 0);
+    return sys_send(fd, buf, 0);
 }
 
 pub fn recv(conn_id: u64, out: []u8) !usize {
     const fd: std.posix.socket_t = @intCast(conn_id);
-    return std.posix.recv(fd, out, 0);
+    return sys_recv(fd, out, 0);
 }
 
 pub fn close(conn_id: u64) !void {
     const fd: std.posix.socket_t = @intCast(conn_id);
-    std.posix.close(fd);
+    sys_close(fd);
 }
 
 pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     _ = worker_id;
     if (tl_epoll_fd == -1) return 0;
     tl_ev_idx = 0;
-    const n = std.posix.epoll_wait(tl_epoll_fd, &tl_events, timeout_ms);
+    const n = try sys_epoll_wait(tl_epoll_fd, &tl_events, tl_events.len, timeout_ms);
     tl_ev_count = n;
     return n;
 }
@@ -239,16 +468,16 @@ pub fn reapOn(worker_id: u16) ?SocketEvent {
     }
 
     const typ: SocketEventType = blk: {
-        if (ev.events & std.posix.EPOLL.ERR != 0 or ev.events & std.posix.EPOLL.HUP != 0) {
+        if (ev.events & std.os.linux.EPOLL.ERR != 0 or ev.events & std.os.linux.EPOLL.HUP != 0) {
             break :blk .err;
         }
-        if (ev.events & std.posix.EPOLL.RDHUP != 0) {
+        if (ev.events & std.os.linux.EPOLL.RDHUP != 0) {
             break :blk .closed;
         }
-        if (ev.events & std.posix.EPOLL.IN != 0) {
+        if (ev.events & std.os.linux.EPOLL.IN != 0) {
             break :blk .recv_ready;
         }
-        if (ev.events & std.posix.EPOLL.OUT != 0) {
+        if (ev.events & std.os.linux.EPOLL.OUT != 0) {
             break :blk .send_ready;
         }
         break :blk .err;
@@ -258,4 +487,16 @@ pub fn reapOn(worker_id: u16) ?SocketEvent {
         .typ = typ,
         .conn_id = @intCast(fd),
     };
+}
+
+pub fn sendBatchMulti(reqs: []const socket.SendRequest) !usize {
+    var sent: usize = 0;
+    for (reqs) |req| {
+        _ = sys_send(@intCast(req.conn_id), req.buf, 0) catch |err| {
+            if (sent > 0) return sent;
+            return err;
+        };
+        sent += 1;
+    }
+    return sent;
 }

@@ -1,10 +1,39 @@
 const std = @import("std");
 const traits = @import("../traits/event_loop.zig");
 
+const errno = std.posix.errno;
+const unexpectedErrno = std.posix.unexpectedErrno;
+
+fn sys_epoll_create1(flags: u32) !std.posix.fd_t {
+    const rc = std.os.linux.epoll_create1(flags);
+    const err = errno(rc);
+    if (err == .SUCCESS) return @intCast(rc);
+    return switch (err) {
+        .INVAL => error.InvalidValue,
+        .MFILE => error.ProcessFdQuotaExceeded,
+        .NFILE => error.SystemFdQuotaExceeded,
+        .NOMEM => error.SystemResources,
+        else => |e| unexpectedErrno(e),
+    };
+}
+
+fn sys_epoll_wait(epfd: std.posix.fd_t, events: [*]std.os.linux.epoll_event, maxevents: u32, timeout: i32) !usize {
+    const rc = std.os.linux.epoll_wait(epfd, events, maxevents, timeout);
+    const err = errno(rc);
+    if (err == .SUCCESS) return rc;
+    return switch (err) {
+        .BADF => error.BadFd,
+        .FAULT => error.Fault,
+        .INTR => error.Interrupted,
+        .INVAL => error.InvalidValue,
+        else => |e| unexpectedErrno(e),
+    };
+}
+
 pub const KernelEventLoop = struct {
     epfd: i32,
     /// epoll_wait 填充的事件缓冲区
-    events: [128]std.posix.epoll_event = undefined,
+    events: [128]std.os.linux.epoll_event = undefined,
     /// 当前批次有效事件数量
     ev_count: usize = 0,
     /// 下一个待 reap 的事件索引
@@ -12,18 +41,18 @@ pub const KernelEventLoop = struct {
 
     pub fn init(cpu_id: usize) !KernelEventLoop {
         _ = cpu_id;
-        const fd = try std.posix.epoll_create1(0);
+        const fd = try sys_epoll_create1(0);
         return KernelEventLoop{ .epfd = fd };
     }
 
     pub fn deinit(self: *KernelEventLoop) void {
-        std.posix.close(self.epfd);
+        _ = std.posix.system.close(self.epfd);
     }
 
     /// 等待 I/O 事件，将结果缓存在 events 数组中，供 reap() 逐一取出
     pub fn wait(self: *KernelEventLoop, timeout: i32) !usize {
         self.ev_idx = 0;
-        self.ev_count = try std.posix.epoll_wait(self.epfd, &self.events, timeout);
+        self.ev_count = try sys_epoll_wait(self.epfd, &self.events, self.events.len, timeout);
         return self.ev_count;
     }
 
@@ -35,11 +64,11 @@ pub const KernelEventLoop = struct {
 
         const fd: u64 = @intCast(ev.data.fd);
         const event_type: traits.EventType = blk: {
-            if (ev.events & std.posix.EPOLLERR != 0 or ev.events & std.posix.EPOLLHUP != 0)
+            if (ev.events & std.os.linux.EPOLL.ERR != 0 or ev.events & std.os.linux.EPOLL.HUP != 0)
                 break :blk .err;
-            if (ev.events & std.posix.EPOLLIN != 0)
+            if (ev.events & std.os.linux.EPOLL.IN != 0)
                 break :blk .recv_ready;
-            if (ev.events & std.posix.EPOLLOUT != 0)
+            if (ev.events & std.os.linux.EPOLL.OUT != 0)
                 break :blk .send_ready;
             break :blk .err;
         };

@@ -37,5 +37,6 @@ pub const utils = struct {
     pub const session_pool = @import("utils/session_pool.zig");
     pub const file_cache = @import("utils/file_cache.zig");
     pub const logger_thread = @import("utils/logger_thread.zig");
+    pub const mutex = @import("utils/mutex.zig");
 };
 

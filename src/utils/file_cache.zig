@@ -11,11 +11,14 @@ pub const CachedFile = struct {
     }
 };
 
+const Mutex = @import("mutex.zig").Mutex;
+
 /// 简单的热点文件缓存
 pub const FileCache = struct {
     allocator: std.mem.Allocator,
     cache: std.StringHashMap(*CachedFile),
-    mutex: std.Thread.Mutex = .{},
+    mutex: Mutex = .{},
+
 
     pub fn init(allocator: std.mem.Allocator) FileCache {
         return .{
