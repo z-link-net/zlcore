@@ -12,26 +12,39 @@ pub const DefaultRuntime = struct {
 
     pub fn init(allocator: std.mem.Allocator) !*DefaultRuntime {
         const self = try allocator.create(DefaultRuntime);
+        const cfg = try allocator.create(config_impl.DefaultConfig);
+        cfg.* = config_impl.DefaultConfig.init(allocator);
         self.* = .{
             .allocator = allocator,
             .workers = &.{},
-            .config = undefined,
+            .config = cfg,
         };
         return self;
     }
 
+    /// 创建 RuntimeBuilder 并注入 buildFn，上层调用 .build() 即可得到 Runtime 接口
     pub fn builder(allocator: std.mem.Allocator) traits.RuntimeBuilder {
-        return traits.RuntimeBuilder.init(allocator);
+        var b = traits.RuntimeBuilder.init(allocator);
+        b.buildFn = &buildDefault;
+        return b;
     }
 
-    pub fn start(self: *DefaultRuntime, cfg: config_traits.Config) !void {
-        _ = cfg;
-        // In reality, would create workers based on config
-        const count = 1; // placeholder
-        self.workers = try self.allocator.alloc(*worker_impl.DefaultWorker, count);
-        for (0..count) |i| {
-            self.workers[i] = try worker_impl.DefaultWorker.init(self.allocator, i, 1024);
+    /// RuntimeBuilder.buildFn 实现：根据 builder 配置创建 DefaultRuntime
+    fn buildDefault(b: *traits.RuntimeBuilder) anyerror!traits.Runtime {
+        const rt = try DefaultRuntime.init(b.allocator);
+
+        // 若 builder 持有外部 Config，读取 worker_count 写入内部 config
+        if (b.config) |ext_cfg| {
+            var c = ext_cfg;
+            const wc = c.getInt(config_traits.Config.keys.worker_count, 0);
+            if (wc > 0) {
+                const wc_str = try std.fmt.allocPrint(b.allocator, "{d}", .{wc});
+                defer b.allocator.free(wc_str);
+                try rt.config.set(config_traits.Config.keys.worker_count, wc_str);
+            }
         }
+
+        return rt.runtime();
     }
 
     pub fn runtime(self: *DefaultRuntime) traits.Runtime {
@@ -51,15 +64,20 @@ pub const DefaultRuntime = struct {
 
     fn vInit(ptr: *anyopaque, cfg: config_traits.Config) anyerror!void {
         const self = @as(*DefaultRuntime, @ptrCast(@alignCast(ptr)));
-        _ = cfg;
-        self.config = try self.allocator.create(config_impl.DefaultConfig);
-        self.config.* = config_impl.DefaultConfig.init(self.allocator);
+        // 若调用方传入了 Config，将其 worker_count 同步进内部 DefaultConfig
+        var c = cfg;
+        const wc = c.getInt(config_traits.Config.keys.worker_count, 0);
+        if (wc > 0) {
+            const wc_str = try std.fmt.allocPrint(self.allocator, "{d}", .{wc});
+            defer self.allocator.free(wc_str);
+            try self.config.set(config_traits.Config.keys.worker_count, wc_str);
+        }
     }
 
     fn vDeinit(ptr: *anyopaque) void {
         const self = @as(*DefaultRuntime, @ptrCast(@alignCast(ptr)));
         for (self.workers) |w| w.deinit();
-        self.allocator.free(self.workers);
+        if (self.workers.len > 0) self.allocator.free(self.workers);
         self.config.deinit();
         self.allocator.destroy(self.config);
         self.allocator.destroy(self);
@@ -67,8 +85,17 @@ pub const DefaultRuntime = struct {
 
     fn vStart(ptr: *anyopaque) anyerror!void {
         const self = @as(*DefaultRuntime, @ptrCast(@alignCast(ptr)));
-        // Normally would start threads here
-        _ = self;
+        // 读取 Config 中的 worker_count，默认为 1
+        const raw = self.config.get(config_traits.Config.keys.worker_count);
+        const count: usize = if (raw) |s|
+            std.fmt.parseUnsigned(usize, s, 10) catch 1
+        else
+            1;
+
+        self.workers = try self.allocator.alloc(*worker_impl.DefaultWorker, count);
+        for (0..count) |i| {
+            self.workers[i] = try worker_impl.DefaultWorker.init(self.allocator, i, 1024);
+        }
     }
 
     fn vStop(ptr: *anyopaque) void {

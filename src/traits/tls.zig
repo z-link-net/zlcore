@@ -137,8 +137,36 @@ pub const TlsClient = struct {
         close: *const fn (*anyopaque) void,
         getPeerCertificate: *const fn (*anyopaque) ?Certificate,
         getNegotiatedCipherSuite: *const fn (*anyopaque) CipherSuite,
-        getSession: *const fn (*anyopaque) ?TlsSession,
+        getSession: *const fn (*anyopaque) ?*TlsSession,
     };
+
+    pub fn connect(self: *TlsClient, host: []const u8, port: u16, out: []u8) !HandshakeResult {
+        return self.vtable.connect(self.ptr, host, port, out);
+    }
+
+    pub fn read(self: *TlsClient, out: []u8) !usize {
+        return self.vtable.read(self.ptr, out);
+    }
+
+    pub fn write(self: *TlsClient, data: []const u8) !usize {
+        return self.vtable.write(self.ptr, data);
+    }
+
+    pub fn close(self: *TlsClient) void {
+        self.vtable.close(self.ptr);
+    }
+
+    pub fn getPeerCertificate(self: *TlsClient) ?Certificate {
+        return self.vtable.getPeerCertificate(self.ptr);
+    }
+
+    pub fn getNegotiatedCipherSuite(self: *TlsClient) CipherSuite {
+        return self.vtable.getNegotiatedCipherSuite(self.ptr);
+    }
+
+    pub fn getSession(self: *TlsClient) ?*TlsSession {
+        return self.vtable.getSession(self.ptr);
+    }
 };
 
 pub const HandshakeResult = union(enum) {

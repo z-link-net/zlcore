@@ -90,9 +90,9 @@ pub const DefaultConfig = struct {
         return self.get(key);
     }
 
-    fn vSet(ptr: *anyopaque, key: []const u8, value: []const u8) void {
+    fn vSet(ptr: *anyopaque, key: []const u8, value: []const u8) anyerror!void {
         const self = @as(*DefaultConfig, @ptrCast(@alignCast(ptr)));
-        self.set(key, value) catch {};
+        return self.set(key, value);
     }
 
     fn vReload(ptr: *anyopaque) anyerror!void {

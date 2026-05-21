@@ -70,6 +70,22 @@ pub const Crypto = struct {
         return self.vtable.hashFinal(self.ptr, ctx, out);
     }
 
+    pub fn hmacInit(self: *Crypto, algo: HashAlgorithm, key: []const u8) !HmacContext {
+        return self.vtable.hmacInit(self.ptr, algo, key);
+    }
+
+    pub fn hmacUpdate(self: *Crypto, ctx: *HmacContext, data: []const u8) void {
+        self.vtable.hmacUpdate(self.ptr, ctx, data);
+    }
+
+    pub fn hmacFinal(self: *Crypto, ctx: *HmacContext, out: []u8) !usize {
+        return self.vtable.hmacFinal(self.ptr, ctx, out);
+    }
+
+    pub fn hmacDeinit(self: *Crypto, ctx: *HmacContext) void {
+        self.vtable.hmacDeinit(self.ptr, ctx);
+    }
+
     pub fn hkdfExtract(self: *Crypto, algo: HashAlgorithm, out: []u8, salt: []const u8, ikm: []const u8) !usize {
         return self.vtable.hkdfExtract(self.ptr, algo, out, salt, ikm);
     }

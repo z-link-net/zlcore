@@ -43,7 +43,12 @@ pub const EventLoop = struct {
 
 pub const Event = struct {
     event_type: EventType,
-    handle: u64, // fd for kernel, conn_id for userspace
+    /// 内核模式: epoll fd；用户态模式: 同 conn_id
+    handle: u64,
+    /// 用户态模式连接 ID（zlstack conn_id）
+    conn_id: u64,
+    /// 用户态模式监听器 ID（zlstack listener_id）
+    listener_id: u32,
     data: ?[]const u8,
 };
 

@@ -61,7 +61,27 @@ pub fn GenericGlobalState(comptime WorkerType: type) type {
         timeout_scan_ns_total: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
         timeout_scan_ns_max: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 
-        pub fn getSnapshot(self: *Self) struct { active: usize, total: u64, rx: u64, tx: u64, accepts: u64, connected: u64, recv_ready: u64, send_ready: u64, closed: u64, errs: u64, pipeline_steps: u64, send_attempts: u64, send_wouldblock: u64, responses: u64, response_single_send: u64, response_partial_send: u64, closes: u64 } {
+        pub const Snapshot = struct {
+            active: usize,
+            total: u64,
+            rx: u64,
+            tx: u64,
+            accepts: u64,
+            connected: u64,
+            recv_ready: u64,
+            send_ready: u64,
+            closed: u64,
+            errs: u64,
+            pipeline_steps: u64,
+            send_attempts: u64,
+            send_wouldblock: u64,
+            responses: u64,
+            response_single_send: u64,
+            response_partial_send: u64,
+            closes: u64,
+        };
+
+        pub fn getSnapshot(self: *Self) Snapshot {
             return .{
                 .active = self.active_conns.load(.monotonic),
                 .total = self.total_requests.load(.monotonic),

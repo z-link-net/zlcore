@@ -8,35 +8,81 @@ pub const LogMessage = struct {
     len: usize,
 };
 
-// 为每个 Worker 准备一个无锁队列 (SPSC)
+/// 每个 Worker 独立的无锁 SPSC 日志队列
 pub const LogQueue = ring.SpscRing(LogMessage, 1024);
 
 pub const LoggerManager = struct {
+    allocator: std.mem.Allocator,
     queues: []LogQueue,
-    
+    /// 优雅停止标志：日志线程读取此标志退出循环
+    stop_flag: std.atomic.Value(bool),
+
     pub fn init(allocator: std.mem.Allocator, worker_count: usize) !*LoggerManager {
         const self = try allocator.create(LoggerManager);
-        self.queues = try allocator.alloc(LogQueue, worker_count);
+        self.* = .{
+            .allocator = allocator,
+            .queues = try allocator.alloc(LogQueue, worker_count),
+            .stop_flag = std.atomic.Value(bool).init(false),
+        };
         for (0..worker_count) |i| {
             self.queues[i] = LogQueue.init();
         }
         return self;
     }
 
-    /// 日志线程的主循环
+    pub fn deinit(self: *LoggerManager) void {
+        self.allocator.free(self.queues);
+        self.allocator.destroy(self);
+    }
+
+    /// 通知日志线程停止，应在 join 线程前调用
+    pub fn stop(self: *LoggerManager) void {
+        self.stop_flag.store(true, .release);
+    }
+
+    /// 向指定 Worker 的队列推送日志消息（Worker 热路径调用，无阻塞）
+    pub fn push(self: *LoggerManager, worker_id: usize, level: std.log.Level, msg: []const u8) void {
+        if (worker_id >= self.queues.len) return;
+        var log_msg: LogMessage = .{
+            .level = level,
+            .cpu_id = worker_id,
+            .msg = undefined,
+            .len = 0,
+        };
+        const copy_len = @min(msg.len, log_msg.msg.len);
+        @memcpy(log_msg.msg[0..copy_len], msg[0..copy_len]);
+        log_msg.len = copy_len;
+        _ = self.queues[worker_id].push(log_msg);
+    }
+
+    /// 日志线程的主循环，调用 stop() 后会退出
     pub fn run(self: *LoggerManager) void {
         const stdout = std.io.getStdOut().writer();
-        while (true) {
+        while (!self.stop_flag.load(.acquire)) {
             var had_work = false;
-            for (self.queues, 0..) |*q, i| {
+            for (self.queues) |*q| {
                 while (q.pop()) |log| {
                     const valid_len = @min(log.len, log.msg.len);
-                    stdout.print("[CPU {}] {s}: {s}\n", .{ log.cpu_id, @tagName(log.level), log.msg[0..valid_len] }) catch {};
-                    _ = i;
+                    stdout.print("[CPU {}] {s}: {s}\n", .{
+                        log.cpu_id,
+                        @tagName(log.level),
+                        log.msg[0..valid_len],
+                    }) catch {};
                     had_work = true;
                 }
             }
-            if (!had_work) std.time.sleep(10 * std.time.ns_per_ms);
+            if (!had_work) std.time.sleep(1 * std.time.ns_per_ms);
+        }
+        // 退出前把剩余日志清空
+        for (self.queues) |*q| {
+            while (q.pop()) |log| {
+                const valid_len = @min(log.len, log.msg.len);
+                stdout.print("[CPU {}] {s}: {s}\n", .{
+                    log.cpu_id,
+                    @tagName(log.level),
+                    log.msg[0..valid_len],
+                }) catch {};
+            }
         }
     }
 };

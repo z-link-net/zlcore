@@ -8,7 +8,7 @@ pub const Config = struct {
         load: *const fn (*anyopaque, []const u8) anyerror!void,
         save: *const fn (*anyopaque, []const u8) anyerror!void,
         get: *const fn (*anyopaque, []const u8) ?[]const u8,
-        set: *const fn (*anyopaque, []const u8, []const u8) void,
+        set: *const fn (*anyopaque, []const u8, []const u8) anyerror!void,
         reload: *const fn (*anyopaque) anyerror!void,
         watch: *const fn (*anyopaque, []const u8, ConfigCallback) void,
     };
@@ -25,8 +25,8 @@ pub const Config = struct {
         return self.vtable.get(self.ptr, key);
     }
 
-    pub fn set(self: *Config, key: []const u8, value: []const u8) void {
-        self.vtable.set(self.ptr, key, value);
+    pub fn set(self: *Config, key: []const u8, value: []const u8) anyerror!void {
+        return self.vtable.set(self.ptr, key, value);
     }
 
     pub fn reload(self: *Config) !void {

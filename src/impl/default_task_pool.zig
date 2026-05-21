@@ -31,7 +31,8 @@ pub const DefaultTaskPool = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         if (self.tasks.items.len == 0) return null;
-        return self.tasks.orderedRemove(0);
+        // swapRemove(0) 是 O(1)：将末尾元素移到索引 0，避免 O(n) 移位
+        return self.tasks.swapRemove(0);
     }
 
     pub fn taskPool(self: *DefaultTaskPool) traits.TaskPool {

@@ -1,42 +1,37 @@
 const std = @import("std");
 const traits = @import("../traits/event_loop.zig");
-const zlstack = @import("zlstack");
 
+/// DefaultEventLoop — Mock / Dummy 实现
+///
+/// 作为 zlcore 自带的最小化默认事件循环，不依赖任何外部运行时。
+/// 适用于单元测试和基本运行时框架验证。
+///
+/// 如果需要接入 zlstack 用户态协议栈的事件循环，请使用
+/// zlstack 自身提供的 EventLoop 实现。
 pub const DefaultEventLoop = struct {
     cpu_id: usize,
 
     pub fn init(cpu_id: usize) !DefaultEventLoop {
-        _ = zlstack.runtime.init.getOrInit();
         return DefaultEventLoop{ .cpu_id = cpu_id };
     }
 
     pub fn wait(self: *DefaultEventLoop, timeout: i32) !usize {
-        return try zlstack.abi.zig_api.waitOn(@intCast(self.cpu_id), timeout);
+        _ = self;
+        if (timeout > 0) {
+            const ns: u64 = @intCast(@as(u64, @intCast(timeout)) * std.time.ns_per_ms);
+            std.time.sleep(ns);
+        }
+        return 0;
     }
 
     pub fn reap(self: *DefaultEventLoop) ?traits.Event {
-        if (zlstack.abi.zig_api.reapOn(@intCast(self.cpu_id))) |ev| {
-            return traits.Event{
-                .event_type = switch (ev.typ) {
-                    .accept_ready => .accept_ready,
-                    .connected => .connected,
-                    .recv_ready => .recv_ready,
-                    .send_ready => .send_ready,
-                    .closed => .closed,
-                    .err => .err,
-                    else => .err,
-                },
-                .conn_id = ev.conn_id,
-                .listener_id = ev.listener_id,
-                .data = null,
-            };
-        }
+        _ = self;
         return null;
     }
 
     pub fn post(self: *DefaultEventLoop, event: traits.Event) void {
-        // Implementation for posting events if supported by zlstack
-        _ = self; _ = event;
+        _ = self;
+        _ = event;
     }
 
     pub fn eventLoop(self: *DefaultEventLoop) traits.EventLoop {
@@ -55,7 +50,6 @@ pub const DefaultEventLoop = struct {
     fn vInit(ptr: *anyopaque, cpu_id: usize) anyerror!void {
         const self = @as(*DefaultEventLoop, @ptrCast(@alignCast(ptr)));
         self.cpu_id = cpu_id;
-        _ = zlstack.runtime.init.getOrInit();
     }
 
     fn vDeinit(ptr: *anyopaque) void {

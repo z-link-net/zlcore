@@ -150,22 +150,19 @@ pub const DefaultMetrics = struct {
 
     fn vCollectAll(ptr: *anyopaque, allocator: std.mem.Allocator) anyerror![]const traits.MetricFamily {
         const self = @as(*DefaultMetrics, @ptrCast(@alignCast(ptr)));
-        
-        // Combine snapshot with source collections
-        var families = std.ArrayList(traits.MetricFamily).init(allocator);
-        errdefer families.deinit();
 
-        const snap = try self.vtable.getSnapshot(ptr, allocator);
-        try families.appendSlice(snap);
-
-        // Collect from other sources
+        // 先让所有 source 把数据写入 self（通过 Metrics 接口）
         var m = self.metrics();
-        for (self.sources.items) |entry| {
-            entry.source.collect(&m);
+        {
+            self.mutex.lock();
+            const sources_copy = self.sources.items;
+            self.mutex.unlock();
+            for (sources_copy) |entry| {
+                entry.source.collect(&m);
+            }
         }
-        
-        // Refresh snapshot if sources modified m
-        // For now, just return what's in m
-        return families.toOwnedSlice();
+
+        // 再收集快照（包含 source 刚写入的数据）
+        return vGetSnapshot(ptr, allocator);
     }
 };

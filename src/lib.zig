@@ -10,6 +10,7 @@ pub const traits = struct {
     pub const crypto = @import("traits/crypto.zig");
     pub const tls = @import("traits/tls.zig");
     pub const metrics = @import("traits/metrics.zig");
+    pub const socket = @import("traits/socket.zig");
 };
 
 pub const impl = struct {
@@ -24,6 +25,7 @@ pub const impl = struct {
     pub const default_metrics = @import("impl/default_metrics.zig");
     pub const kernel_event_loop = @import("impl/kernel_event_loop.zig");
     pub const kernel_buffer_pool = @import("impl/kernel_buffer_pool.zig");
+    pub const posix_socket = @import("impl/posix_socket.zig");
 };
 
 pub const utils = struct {

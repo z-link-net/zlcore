@@ -57,6 +57,8 @@ pub const RuntimeBuilder = struct {
     resource_limit: ?@import("resource_limit.zig").ResourceLimit = null,
     metrics: ?@import("metrics.zig").Metrics = null,
     stack_type: StackType = .userspace,
+    /// 由具体 impl（如 DefaultRuntime.builder()）注入，避免 trait 层依赖 impl 层
+    buildFn: ?*const fn (*RuntimeBuilder) anyerror!Runtime = null,
 
     pub fn init(allocator: std.mem.Allocator) RuntimeBuilder {
         return .{ .allocator = allocator };
@@ -83,7 +85,7 @@ pub const RuntimeBuilder = struct {
     }
 
     pub fn build(self: *RuntimeBuilder) !Runtime {
-        _ = self;
-        return error.NotImplemented;
+        if (self.buildFn) |f| return f(self);
+        return error.NoBuildFunctionSet;
     }
 };
