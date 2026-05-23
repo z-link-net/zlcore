@@ -23,6 +23,7 @@ pub const impl = struct {
     pub const default_resource_limit = @import("impl/default_resource_limit.zig");
     pub const default_task_pool = @import("impl/default_task_pool.zig");
     pub const default_metrics = @import("impl/default_metrics.zig");
+    pub const default_crypto = @import("impl/default_crypto.zig");
     pub const kernel_event_loop = @import("impl/kernel_event_loop.zig");
     pub const kernel_buffer_pool = @import("impl/kernel_buffer_pool.zig");
     pub const posix_socket = @import("impl/posix_socket.zig");

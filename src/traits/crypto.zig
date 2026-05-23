@@ -9,19 +9,19 @@ pub const Crypto = struct {
         deinit: *const fn (*anyopaque) void,
         
         // 对称加密 (AEAD)
-        aeadInit: *const fn (*anyopaque, AeadAlgorithm, []const u8, []const u8) anyerror!AeadContext,
+        aeadInit: *const fn (*anyopaque, AeadAlgorithm, []const u8, []const u8) anyerror!*AeadContext,
         aeadEncrypt: *const fn (*anyopaque, *AeadContext, []u8, []const u8, []const u8, []const u8) anyerror!usize,
         aeadDecrypt: *const fn (*anyopaque, *AeadContext, []u8, []const u8, []const u8, []const u8) anyerror!usize,
         aeadDeinit: *const fn (*anyopaque, *AeadContext) void,
         
         // 哈希
-        hashInit: *const fn (*anyopaque, HashAlgorithm) anyerror!HashContext,
+        hashInit: *const fn (*anyopaque, HashAlgorithm) anyerror!*HashContext,
         hashUpdate: *const fn (*anyopaque, *HashContext, []const u8) void,
         hashFinal: *const fn (*anyopaque, *HashContext, []u8) anyerror!usize,
         hashDeinit: *const fn (*anyopaque, *HashContext) void,
         
         // HMAC
-        hmacInit: *const fn (*anyopaque, HashAlgorithm, []const u8) anyerror!HmacContext,
+        hmacInit: *const fn (*anyopaque, HashAlgorithm, []const u8) anyerror!*HmacContext,
         hmacUpdate: *const fn (*anyopaque, *HmacContext, []const u8) void,
         hmacFinal: *const fn (*anyopaque, *HmacContext, []u8) anyerror!usize,
         hmacDeinit: *const fn (*anyopaque, *HmacContext) void,
@@ -46,7 +46,7 @@ pub const Crypto = struct {
         self.vtable.deinit(self.ptr);
     }
 
-    pub fn aeadInit(self: *Crypto, algo: AeadAlgorithm, key: []const u8, nonce: []const u8) !AeadContext {
+    pub fn aeadInit(self: *Crypto, algo: AeadAlgorithm, key: []const u8, nonce: []const u8) !*AeadContext {
         return self.vtable.aeadInit(self.ptr, algo, key, nonce);
     }
 
@@ -58,7 +58,11 @@ pub const Crypto = struct {
         return self.vtable.aeadDecrypt(self.ptr, ctx, out, ciphertext, aad, tag);
     }
 
-    pub fn hashInit(self: *Crypto, algo: HashAlgorithm) !HashContext {
+    pub fn aeadDeinit(self: *Crypto, ctx: *AeadContext) void {
+        self.vtable.aeadDeinit(self.ptr, ctx);
+    }
+
+    pub fn hashInit(self: *Crypto, algo: HashAlgorithm) !*HashContext {
         return self.vtable.hashInit(self.ptr, algo);
     }
 
@@ -70,7 +74,11 @@ pub const Crypto = struct {
         return self.vtable.hashFinal(self.ptr, ctx, out);
     }
 
-    pub fn hmacInit(self: *Crypto, algo: HashAlgorithm, key: []const u8) !HmacContext {
+    pub fn hashDeinit(self: *Crypto, ctx: *HashContext) void {
+        self.vtable.hashDeinit(self.ptr, ctx);
+    }
+
+    pub fn hmacInit(self: *Crypto, algo: HashAlgorithm, key: []const u8) !*HmacContext {
         return self.vtable.hmacInit(self.ptr, algo, key);
     }
 
