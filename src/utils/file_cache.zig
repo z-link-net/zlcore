@@ -1,11 +1,15 @@
+// 基于 mmap 的热点文件缓存，通过内存映射加速文件读取
+// 使用 StringHashMap 缓存已加载文件，支持并发安全的懒加载
 const std = @import("std");
 
+// 缓存文件条目，包含 mmap 映射的数据和元信息
 pub const CachedFile = struct {
     data: []const u8,
     size: usize,
     mtime: i128,
     pre_indexed_header: []const u8,
 
+    // 释放 mmap 映射的内存
     pub fn deinit(self: *CachedFile) void {
         std.os.munmap(@constCast(self.data));
     }
@@ -20,6 +24,7 @@ pub const FileCache = struct {
     mutex: Mutex = .{},
 
 
+    // 初始化文件缓存
     pub fn init(allocator: std.mem.Allocator) FileCache {
         return .{
             .allocator = allocator,
@@ -27,6 +32,7 @@ pub const FileCache = struct {
         };
     }
 
+    // 获取或加载文件：缓存命中直接返回，未命中则 mmap 后缓存再返回
     pub fn getOrLoad(self: *FileCache, path: []const u8) !*CachedFile {
         self.mutex.lock();
         if (self.cache.get(path)) |cf| {

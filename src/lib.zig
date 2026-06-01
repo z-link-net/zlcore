@@ -1,43 +1,80 @@
+// zlcore 核心库入口文件
+// 统一导出三层模块：traits（抽象接口）、impl（默认实现）、utils（通用工具）
+
 pub const traits = struct {
+    // 运行时生命周期管理
     pub const runtime = @import("traits/runtime.zig");
+    // 事件循环抽象（epoll/用户态）
     pub const event_loop = @import("traits/event_loop.zig");
+    // Worker 工作单元抽象
     pub const worker = @import("traits/worker.zig");
+    // 缓冲区池抽象
     pub const buffer_pool = @import("traits/buffer_pool.zig");
+    // 任务池抽象（提交/窃取）
     pub const task_pool = @import("traits/task_pool.zig");
+    // 配置管理抽象
     pub const config = @import("traits/config.zig");
+    // 日志记录抽象
     pub const logger = @import("traits/logger.zig");
+    // 资源限制抽象（连接数/内存/CPU）
     pub const resource_limit = @import("traits/resource_limit.zig");
+    // 加密原语抽象（AEAD/哈希/HMAC/HKDF/密钥交换）
     pub const crypto = @import("traits/crypto.zig");
+    // TLS 协议抽象
     pub const tls = @import("traits/tls.zig");
+    // 监控指标抽象
     pub const metrics = @import("traits/metrics.zig");
+    // Socket 网络操作抽象
     pub const socket = @import("traits/socket.zig");
 };
 
 pub const impl = struct {
+    // 默认运行时：管理 Worker 生命周期
     pub const default_runtime = @import("impl/default_runtime.zig");
+    // 默认事件循环：Mock/Dummy 实现
     pub const default_event_loop = @import("impl/default_event_loop.zig");
+    // 默认 Worker：组合事件循环/缓冲池/任务池
     pub const default_worker = @import("impl/default_worker.zig");
+    // 默认缓冲区池：支持 HugePage 的内存池
     pub const default_buffer_pool = @import("impl/default_buffer_pool.zig");
+    // 默认配置：内存 KV 存储
     pub const default_config = @import("impl/default_config.zig");
+    // 默认日志：分级输出到 stderr
     pub const default_logger = @import("impl/default_logger.zig");
+    // 默认资源限制：基于预设阈值
     pub const default_resource_limit = @import("impl/default_resource_limit.zig");
+    // 默认任务池：互斥锁保护的任务队列
     pub const default_task_pool = @import("impl/default_task_pool.zig");
+    // 默认监控指标：Counters/Gauges/Histograms
     pub const default_metrics = @import("impl/default_metrics.zig");
+    // 默认加密：基于 Zig 标准库
     pub const default_crypto = @import("impl/default_crypto.zig");
+    // 内核事件循环：基于 epoll
     pub const kernel_event_loop = @import("impl/kernel_event_loop.zig");
+    // 内核缓冲区池：基于分配器
     pub const kernel_buffer_pool = @import("impl/kernel_buffer_pool.zig");
+    // POSIX Socket：epoll 多路复用的 TCP socket
     pub const posix_socket = @import("impl/posix_socket.zig");
 };
 
 pub const utils = struct {
+    // CPU 亲和性绑定工具
     pub const cpu_affinity = @import("utils/cpu_affinity.zig");
+    // 全局共享状态（带缓存行对齐）
     pub const shared_state = @import("utils/shared_state.zig");
+    // 缓存行对齐包装器
     pub const cache_align = @import("utils/cache_align.zig");
+    // 无锁 SPSC 环形缓冲区
     pub const ring_buffer = @import("utils/ring_buffer.zig");
+    // TCP 连接池
     pub const conn_pool = @import("utils/conn_pool.zig");
+    // QUIC 会话池
     pub const session_pool = @import("utils/session_pool.zig");
+    // 文件 mmap 缓存
     pub const file_cache = @import("utils/file_cache.zig");
+    // 专用日志线程（无锁 SPSC 队列）
     pub const logger_thread = @import("utils/logger_thread.zig");
+    // 自旋互斥锁
     pub const mutex = @import("utils/mutex.zig");
 };
 

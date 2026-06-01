@@ -1,10 +1,13 @@
+// 基于内核分配器的缓冲区池实现：每次分配直接调用 allocator，不预分配内存池
 const std = @import("std");
 const traits = @import("../traits/buffer_pool.zig");
 
+// 内核缓冲区池，每次 acquire 直接从系统分配器分配内存
 pub const KernelBufferPool = struct {
     allocator: std.mem.Allocator,
     buffer_size: usize,
     
+    // 初始化内核缓冲区池
     pub fn init(allocator: std.mem.Allocator, buffer_size: usize, pool_size: usize) KernelBufferPool {
         _ = pool_size;
         return .{
@@ -13,14 +16,17 @@ pub const KernelBufferPool = struct {
         };
     }
 
+    // 从系统分配器获取一个缓冲区
     pub fn acquire(self: *KernelBufferPool) ?[]u8 {
         return self.allocator.alloc(u8, self.buffer_size) catch null;
     }
 
+    // 释放缓冲区回系统分配器
     pub fn release(self: *KernelBufferPool, buffer: []u8) void {
         self.allocator.free(buffer);
     }
 
+    // 返回 traits.BufferPool 接口（虚表模式）
     pub fn bufferPool(self: *KernelBufferPool) traits.BufferPool {
         return .{
             .ptr = self,
@@ -42,6 +48,7 @@ pub const KernelBufferPool = struct {
         _ = ptr;
     }
 
+    // vtable：获取缓冲区
     fn vAcquire(ptr: *anyopaque) ?[]u8 {
         const self = @as(*KernelBufferPool, @ptrCast(@alignCast(ptr)));
         return self.acquire();
@@ -52,6 +59,7 @@ pub const KernelBufferPool = struct {
         self.release(buffer);
     }
 
+    // vtable：获取统计信息
     fn vGetStats(ptr: *anyopaque) traits.BufferPoolStats {
         _ = ptr;
         return .{

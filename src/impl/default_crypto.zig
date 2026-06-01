@@ -1,15 +1,19 @@
+// 默认加密实现：使用 Zig 标准库提供的 AEAD、哈希、HMAC、HKDF 和密钥交换算法
 const std = @import("std");
 const traits = @import("../traits/crypto.zig");
 
+// 默认加密结构体，封装 Zig 标准库加密能力
 pub const DefaultCrypto = struct {
     allocator: std.mem.Allocator,
 
+    // 创建 DefaultCrypto 实例
     pub fn create(allocator: std.mem.Allocator) !*DefaultCrypto {
         const self = try allocator.create(DefaultCrypto);
         self.* = .{ .allocator = allocator };
         return self;
     }
 
+    // 销毁 DefaultCrypto 实例
     pub fn destroy(self: *DefaultCrypto) void {
         self.allocator.destroy(self);
     }
@@ -21,6 +25,7 @@ pub const DefaultCrypto = struct {
         };
     }
 
+    // DefaultCrypto 的虚表常量，绑定所有加密操作实现
     const vtable = traits.Crypto.VTable{
         .init = struct_impls.init,
         .deinit = struct_impls.deinit,
@@ -44,12 +49,14 @@ pub const DefaultCrypto = struct {
     };
 };
 
+// 默认 AEAD 加密上下文，存储算法类型、密钥和 nonce
 pub const DefaultAeadContext = struct {
     algo: traits.AeadAlgorithm,
     key: []u8,
     nonce: []u8,
 };
 
+// 默认哈希上下文，支持 SHA256/SHA384/SHA512
 pub const DefaultHashContext = struct {
     algo: traits.HashAlgorithm,
     u: union {
@@ -68,6 +75,7 @@ pub const DefaultHmacContext = struct {
     },
 };
 
+// 内部实现模块：包含所有加密操作的 vtable 函数
 const struct_impls = struct {
     fn init(ptr: *anyopaque) anyerror!void {
         _ = ptr;
@@ -325,6 +333,7 @@ const struct_impls = struct {
     }
 };
 
+// 安全随机字节生成（Linux getrandom 系统调用）
 fn getRandomBytes(buf: []u8) void {
     if (comptime @import("builtin").os.tag == .linux) {
         var i: usize = 0;
@@ -345,6 +354,7 @@ fn getRandomBytes(buf: []u8) void {
     }
 }
 
+// 单元测试：验证 DefaultCrypto 的各项加密操作
 test "DefaultCrypto basic operations" {
     const allocator = std.testing.allocator;
     var dc = try DefaultCrypto.create(allocator);

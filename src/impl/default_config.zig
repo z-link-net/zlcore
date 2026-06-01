@@ -1,18 +1,22 @@
+// 默认配置实现：基于内存 KV 存储（StringHashMap），支持观察者通知
 const std = @import("std");
 const traits = @import("../traits/config.zig");
 const Mutex = @import("../utils/mutex.zig").Mutex;
 
+// 默认配置结构体，使用 StringHashMap 存储键值对，支持变更通知
 pub const DefaultConfig = struct {
     allocator: std.mem.Allocator,
     values: std.StringHashMap([]const u8),
     observers: std.ArrayList(WatchEntry),
     mutex: Mutex = .{},
 
+    // 配置观察者条目，存储键和回调函数
     const WatchEntry = struct {
         key: []const u8,
         callback: traits.ConfigCallback,
     };
 
+    // 初始化默认配置
     pub fn init(allocator: std.mem.Allocator) DefaultConfig {
         return .{
             .allocator = allocator,
@@ -21,6 +25,7 @@ pub const DefaultConfig = struct {
         };
     }
 
+    // 销毁配置，释放所有键值内存和观察者列表
     pub fn deinit(self: *DefaultConfig) void {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -36,15 +41,18 @@ pub const DefaultConfig = struct {
         self.observers.deinit();
     }
 
+    // 从文件加载配置（当前为占位实现）
     pub fn load(self: *DefaultConfig, path: []const u8) !void {
         _ = self; _ = path;
         // Placeholder for TOML/JSON loading
     }
 
+    // 获取指定键的值，不存在时返回 null
     pub fn get(self: *DefaultConfig, key: []const u8) ?[]const u8 {
         return self.values.get(key);
     }
 
+    // 设置键值对，触发观察者回调通知
     pub fn set(self: *DefaultConfig, key: []const u8, value: []const u8) !void {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -63,6 +71,7 @@ pub const DefaultConfig = struct {
         }
     }
 
+    // 返回 traits.Config 接口（虚表模式）
     pub fn config(self: *DefaultConfig) traits.Config {
         return .{
             .ptr = self,
@@ -77,29 +86,35 @@ pub const DefaultConfig = struct {
         };
     }
 
+    // vtable：加载配置
     fn vLoad(ptr: *anyopaque, path: []const u8) anyerror!void {
         const self = @as(*DefaultConfig, @ptrCast(@alignCast(ptr)));
         return self.load(path);
     }
 
+    // vtable：保存配置
     fn vSave(ptr: *anyopaque, path: []const u8) anyerror!void {
         _ = ptr; _ = path;
     }
 
+    // vtable：获取配置值
     fn vGet(ptr: *anyopaque, key: []const u8) ?[]const u8 {
         const self = @as(*DefaultConfig, @ptrCast(@alignCast(ptr)));
         return self.get(key);
     }
 
+    // vtable：设置配置值
     fn vSet(ptr: *anyopaque, key: []const u8, value: []const u8) anyerror!void {
         const self = @as(*DefaultConfig, @ptrCast(@alignCast(ptr)));
         return self.set(key, value);
     }
 
+    // vtable：重新加载配置
     fn vReload(ptr: *anyopaque) anyerror!void {
         _ = ptr;
     }
 
+    // vtable：注册配置变更观察者
     fn vWatch(ptr: *anyopaque, key: []const u8, callback: traits.ConfigCallback) void {
         const self = @as(*DefaultConfig, @ptrCast(@alignCast(ptr)));
         self.mutex.lock();

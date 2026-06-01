@@ -1,10 +1,14 @@
+// 通用全局共享状态，包含连接数、请求量、字节数等运行时计数器
+// 所有频繁访问的字段均按缓存行对齐（CACHE_LINE_SIZE），避免多核伪共享（False Sharing）导致的性能退化
 const std = @import("std");
 const ca = @import("cache_align.zig");
 
+// 通用泛化全局状态管理器，通过 WorkerType 泛型支持不同类型的 Worker 引用
 pub fn GenericGlobalState(comptime WorkerType: type) type {
     return struct {
         const Self = @This();
 
+        // 生命周期快照，记录连接各阶段的完成计数
         pub const LifecycleSnapshot = struct {
             accept_contexts: u64,
             completion_connected: u64,
@@ -61,6 +65,7 @@ pub fn GenericGlobalState(comptime WorkerType: type) type {
         timeout_scan_ns_total: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
         timeout_scan_ns_max: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 
+        // 运行时快照，汇总当前活跃连接数、总请求数、收发字节数等关键指标
         pub const Snapshot = struct {
             active: usize,
             total: u64,
@@ -81,6 +86,7 @@ pub fn GenericGlobalState(comptime WorkerType: type) type {
             closes: u64,
         };
 
+        // 获取运行时快照，原子读取所有计数器
         pub fn getSnapshot(self: *Self) Snapshot {
             return .{
                 .active = self.active_conns.load(.monotonic),
@@ -103,6 +109,7 @@ pub fn GenericGlobalState(comptime WorkerType: type) type {
             };
         }
 
+        // 获取生命周期快照，记录连接各阶段的完整计数
         pub fn lifecycleSnapshot(self: *Self) LifecycleSnapshot {
             return .{
                 .accept_contexts = self.accept_contexts.load(.monotonic),
@@ -125,6 +132,7 @@ pub fn GenericGlobalState(comptime WorkerType: type) type {
             };
         }
 
+        // 超时扫描快照，记录超时扫描的调用次数、扫描连接数及耗时统计
         pub const TimeoutSnapshot = struct {
             scan_calls: u64,
             scan_conns: u64,
@@ -133,6 +141,7 @@ pub fn GenericGlobalState(comptime WorkerType: type) type {
             scan_ns_max: u64,
         };
 
+        // 获取超时扫描快照
         pub fn timeoutSnapshot(self: *Self) TimeoutSnapshot {
             return .{
                 .scan_calls = self.timeout_scan_calls.load(.monotonic),

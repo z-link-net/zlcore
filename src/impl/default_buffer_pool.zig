@@ -1,6 +1,8 @@
+// 默认缓冲区池实现：支持 HugePage 内存映射，提供缓冲区的获取和释放
 const std = @import("std");
 const traits = @import("../traits/buffer_pool.zig");
 
+// 默认缓冲区池，使用 mmap 分配（优先尝试 HugePage）
 pub const DefaultBufferPool = struct {
     buffers: [*]u8,
     free_indices: []usize,
@@ -9,6 +11,7 @@ pub const DefaultBufferPool = struct {
     pool_size: usize,
     allocator: std.mem.Allocator,
 
+    // 初始化缓冲池：优先尝试 HugePage mmap，失败则回退到普通 mmap
     pub fn init(allocator: std.mem.Allocator, buffer_size: usize, pool_size: usize) !*DefaultBufferPool {
         const total_size = pool_size * buffer_size;
         
@@ -49,6 +52,7 @@ pub const DefaultBufferPool = struct {
         return self;
     }
 
+    // 销毁缓冲池，释放 mmap 内存和索引数组
     pub fn deinit(self: *DefaultBufferPool) void {
         const total_size = self.pool_size * self.buffer_size;
         _ = std.os.linux.munmap(self.buffers, total_size);
@@ -56,6 +60,7 @@ pub const DefaultBufferPool = struct {
         self.allocator.destroy(self);
     }
 
+    // 从池中获取一个缓冲区，无可用缓冲区时返回 null
     pub fn acquire(self: *DefaultBufferPool) ?[]u8 {
         if (self.free_top == 0) return null;
         self.free_top -= 1;
@@ -63,6 +68,7 @@ pub const DefaultBufferPool = struct {
         return self.buffers[idx * self.buffer_size .. (idx + 1) * self.buffer_size];
     }
 
+    // 将缓冲区释放回池中，会校验地址有效性
     pub fn release(self: *DefaultBufferPool, buffer: []u8) void {
         const addr = @intFromPtr(buffer.ptr);
         const base_addr = @intFromPtr(self.buffers);
@@ -80,6 +86,7 @@ pub const DefaultBufferPool = struct {
         self.free_top += 1;
     }
 
+    // 获取缓冲池统计信息（总数、空闲数、使用数、命中率）
     pub fn getStats(self: *DefaultBufferPool) traits.BufferPoolStats {
         return .{
             .total_buffers = self.pool_size,
@@ -89,6 +96,7 @@ pub const DefaultBufferPool = struct {
         };
     }
 
+    // 返回 traits.BufferPool 接口（虚表模式）
     pub fn bufferPool(self: *DefaultBufferPool) traits.BufferPool {
         return .{
             .ptr = self,
@@ -102,10 +110,12 @@ pub const DefaultBufferPool = struct {
         };
     }
 
+    // 判断 mmap 返回值是否为错误
     fn isMmapError(ptr: usize) bool {
         return ptr >= @as(usize, @bitCast(@as(isize, -4095)));
     }
 
+    // vtable：初始化缓冲池
     fn vInit(ptr: *anyopaque, buffer_size: usize, pool_size: usize) void {
         // This is tricky because we usually want to return a result or handle allocator.
         // For the sake of the trait, we might assume it's already initialized or use a global.
@@ -113,21 +123,25 @@ pub const DefaultBufferPool = struct {
         _ = ptr; _ = buffer_size; _ = pool_size;
     }
 
+    // vtable：销毁缓冲池
     fn vDeinit(ptr: *anyopaque) void {
         const self = @as(*DefaultBufferPool, @ptrCast(@alignCast(ptr)));
         self.deinit();
     }
 
+    // vtable：获取缓冲区
     fn vAcquire(ptr: *anyopaque) ?[]u8 {
         const self = @as(*DefaultBufferPool, @ptrCast(@alignCast(ptr)));
         return self.acquire();
     }
 
+    // vtable：释放缓冲区
     fn vRelease(ptr: *anyopaque, buffer: []u8) void {
         const self = @as(*DefaultBufferPool, @ptrCast(@alignCast(ptr)));
         self.release(buffer);
     }
 
+    // vtable：获取缓冲池统计信息
     fn vGetStats(ptr: *anyopaque) traits.BufferPoolStats {
         const self = @as(*DefaultBufferPool, @ptrCast(@alignCast(ptr)));
         return self.getStats();

@@ -1,7 +1,9 @@
+// 默认监控指标实现：基于 Counters 和 Gauges，支持数据源注册和快照采集
 const std = @import("std");
 const traits = @import("../traits/metrics.zig");
 const Mutex = @import("../utils/mutex.zig").Mutex;
 
+// 默认监控指标结构体，包含计数器、仪表盘和数据源注册表
 pub const DefaultMetrics = struct {
     allocator: std.mem.Allocator,
     counters: std.StringHashMap(*std.atomic.Value(u64)),
@@ -9,11 +11,13 @@ pub const DefaultMetrics = struct {
     sources: std.ArrayList(SourceEntry),
     mutex: Mutex = .{},
 
+    // 数据源注册条目
     const SourceEntry = struct {
         name: []const u8,
         source: traits.MetricsSource,
     };
 
+    // 初始化监控指标实例
     pub fn init(allocator: std.mem.Allocator) DefaultMetrics {
         return .{
             .allocator = allocator,
@@ -23,6 +27,7 @@ pub const DefaultMetrics = struct {
         };
     }
 
+    // 销毁监控指标，释放所有计数器、仪表盘和数据源
     pub fn deinit(self: *DefaultMetrics) void {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -44,6 +49,7 @@ pub const DefaultMetrics = struct {
         self.sources.deinit();
     }
 
+    // 计数器自增：如果不存在则创建新计数器
     pub fn counterInc(self: *DefaultMetrics, name: []const u8, value: u64) void {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -57,6 +63,7 @@ pub const DefaultMetrics = struct {
         }
     }
 
+    // 设置仪表盘值：如果不存在则创建新仪表盘
     pub fn gaugeSet(self: *DefaultMetrics, name: []const u8, value: i64) void {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -70,6 +77,7 @@ pub const DefaultMetrics = struct {
         }
     }
 
+    // 返回 traits.Metrics 接口（虚表模式）
     pub fn metrics(self: *DefaultMetrics) traits.Metrics {
         return .{
             .ptr = self,
@@ -82,6 +90,7 @@ pub const DefaultMetrics = struct {
         };
     }
 
+    // 返回 traits.StatsCollector 接口（虚表模式），用于注册和采集数据源
     pub fn statsCollector(self: *DefaultMetrics) traits.StatsCollector {
         return .{
             .ptr = self,
@@ -92,20 +101,24 @@ pub const DefaultMetrics = struct {
         };
     }
 
+    // vtable：计数器自增
     fn vCounterInc(ptr: *anyopaque, name: []const u8, value: u64) void {
         const self = @as(*DefaultMetrics, @ptrCast(@alignCast(ptr)));
         self.counterInc(name, value);
     }
 
+    // vtable：设置仪表盘值
     fn vGaugeSet(ptr: *anyopaque, name: []const u8, value: i64) void {
         const self = @as(*DefaultMetrics, @ptrCast(@alignCast(ptr)));
         self.gaugeSet(name, value);
     }
 
+    // vtable：记录直方图（当前为空操作）
     fn vHistogramRecord(ptr: *anyopaque, name: []const u8, value: f64) void {
         _ = ptr; _ = name; _ = value;
     }
 
+    // vtable：获取所有指标快照
     fn vGetSnapshot(ptr: *anyopaque, allocator: std.mem.Allocator) anyerror![]const traits.MetricFamily {
         const self = @as(*DefaultMetrics, @ptrCast(@alignCast(ptr)));
         self.mutex.lock();
@@ -141,6 +154,7 @@ pub const DefaultMetrics = struct {
         return families.toOwnedSlice();
     }
 
+    // vtable：注册数据源
     fn vRegister(ptr: *anyopaque, name: []const u8, source: traits.MetricsSource) anyerror!void {
         const self = @as(*DefaultMetrics, @ptrCast(@alignCast(ptr)));
         self.mutex.lock();
@@ -149,6 +163,7 @@ pub const DefaultMetrics = struct {
         try self.sources.append(.{ .name = k, .source = source });
     }
 
+    // vtable：采集所有注册数据源的指标并返回快照
     fn vCollectAll(ptr: *anyopaque, allocator: std.mem.Allocator) anyerror![]const traits.MetricFamily {
         const self = @as(*DefaultMetrics, @ptrCast(@alignCast(ptr)));
 

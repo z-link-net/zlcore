@@ -1,3 +1,5 @@
+// 无锁单生产者单消费者（SPSC）环形缓冲区，基于原子操作实现高性能无等待并发
+// 容量必须为 2 的幂，利用位运算替代取模，读写指针分别对齐到缓存行以避免伪共享
 const std = @import("std");
 
 /// 高性能无锁无 CAS 的单生产单消费环形缓冲区 (Utils)
@@ -19,6 +21,7 @@ pub fn SpscRing(comptime T: type, comptime capacity: usize) type {
         write_ptr: std.atomic.Value(usize) align(64) = std.atomic.Value(usize).init(0),
         read_ptr: std.atomic.Value(usize) align(64) = std.atomic.Value(usize).init(0),
 
+        // 初始化环形缓冲区，返回一个空实例
         pub fn init() Self {
             return Self{};
         }
@@ -47,6 +50,7 @@ pub fn SpscRing(comptime T: type, comptime capacity: usize) type {
             return data;
         }
 
+        // 返回当前缓冲区中未读的元素数量
         pub fn count(self: *Self) usize {
             const w = self.write_ptr.load(.monotonic);
             const r = self.read_ptr.load(.monotonic);

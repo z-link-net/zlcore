@@ -1,3 +1,4 @@
+// 默认运行时实现：管理 Worker 生命周期和配置，提供 RuntimeBuilder 用于构建运行时实例
 const std = @import("std");
 const traits = @import("../traits/runtime.zig");
 const config_traits = @import("../traits/config.zig");
@@ -5,6 +6,7 @@ const worker_traits = @import("../traits/worker.zig");
 const worker_impl = @import("default_worker.zig");
 const config_impl = @import("default_config.zig");
 
+// 默认运行时结构体，持有配置和 Workers 列表
 pub const DefaultRuntime = struct {
     allocator: std.mem.Allocator,
     workers: []*worker_impl.DefaultWorker,
@@ -29,7 +31,7 @@ pub const DefaultRuntime = struct {
         return b;
     }
 
-    /// RuntimeBuilder.buildFn 实现：根据 builder 配置创建 DefaultRuntime
+    // RuntimeBuilder.buildFn 实现：根据 builder 配置创建 DefaultRuntime
     fn buildDefault(b: *traits.RuntimeBuilder) anyerror!traits.Runtime {
         const rt = try DefaultRuntime.init(b.allocator);
 
@@ -62,6 +64,7 @@ pub const DefaultRuntime = struct {
         };
     }
 
+    // vtable：初始化运行时，同步外部 Config 到内部配置
     fn vInit(ptr: *anyopaque, cfg: config_traits.Config) anyerror!void {
         const self = @as(*DefaultRuntime, @ptrCast(@alignCast(ptr)));
         // 若调用方传入了 Config，将其 worker_count 同步进内部 DefaultConfig
@@ -74,6 +77,7 @@ pub const DefaultRuntime = struct {
         }
     }
 
+    // vtable：销毁运行时，释放所有 Worker 和配置资源
     fn vDeinit(ptr: *anyopaque) void {
         const self = @as(*DefaultRuntime, @ptrCast(@alignCast(ptr)));
         for (self.workers) |w| w.deinit();
@@ -83,6 +87,7 @@ pub const DefaultRuntime = struct {
         self.allocator.destroy(self);
     }
 
+    // vtable：启动运行时，根据配置创建指定数量的 Worker
     fn vStart(ptr: *anyopaque) anyerror!void {
         const self = @as(*DefaultRuntime, @ptrCast(@alignCast(ptr)));
         // 读取 Config 中的 worker_count，默认为 1
@@ -98,6 +103,7 @@ pub const DefaultRuntime = struct {
         }
     }
 
+    // vtable：停止所有 Worker
     fn vStop(ptr: *anyopaque) void {
         const self = @as(*DefaultRuntime, @ptrCast(@alignCast(ptr)));
         for (self.workers) |w| w.stop();
@@ -109,11 +115,13 @@ pub const DefaultRuntime = struct {
         return self.workers[id].worker();
     }
 
+    // vtable：获取 Worker 总数
     fn vGetWorkerCount(ptr: *anyopaque) usize {
         const self = @as(*DefaultRuntime, @ptrCast(@alignCast(ptr)));
         return self.workers.len;
     }
 
+    // vtable：获取配置接口
     fn vGetConfig(ptr: *anyopaque) config_traits.Config {
         const self = @as(*DefaultRuntime, @ptrCast(@alignCast(ptr)));
         return self.config.config();

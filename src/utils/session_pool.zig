@@ -1,3 +1,5 @@
+// QUIC 会话池，基于空闲栈实现会话对象的高效分配与回收
+// 支持泛型上下文注入，适用于 QUIC 连接与会话管理场景
 const std = @import("std");
 
 /// QUIC 流 (Stream)
@@ -31,6 +33,7 @@ pub fn QuicSessionPool(comptime T: type) type {
         free_stack: []usize,
         free_top: usize,
         
+        // 初始化会话池，预分配 sessions 数组和空闲栈
         pub fn init(allocator: std.mem.Allocator, capacity: usize) !Self {
             const sessions = try allocator.alloc(Session, capacity);
             for (sessions) |*s| s.* = .{ .cid = [_]u8{0} ** 16, .last_active = 0 };
@@ -45,6 +48,7 @@ pub fn QuicSessionPool(comptime T: type) type {
             };
         }
 
+        // 释放会话池，回收分配的内存
         pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
             allocator.free(self.sessions);
             allocator.free(self.free_stack);
@@ -53,12 +57,14 @@ pub fn QuicSessionPool(comptime T: type) type {
             self.free_top = 0;
         }
 
+        // 从空闲栈分配一个会话对象，无可用时返回 null
         pub fn acquire(self: *Self) ?*Session {
             if (self.free_top == 0) return null;
             self.free_top -= 1;
             return &self.sessions[self.free_stack[self.free_top]];
         }
 
+        // 将会话对象归还空闲栈，通过指针地址计算索引
         pub fn release(self: *Self, session: *Session) void {
             const addr = @intFromPtr(session);
             const base = @intFromPtr(self.sessions.ptr);
