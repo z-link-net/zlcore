@@ -42,6 +42,8 @@ pub fn isSocketApi(comptime T: type) bool {
         @hasDecl(T, "recv") and
         @hasDecl(T, "close") and
         @hasDecl(T, "waitOn") and
+        @hasDecl(T, "driveOnce") and
+        @hasDecl(T, "driveAndPublish") and
         @hasDecl(T, "reapOn") and
         @hasDecl(T, "sendBatchMulti");
 }

@@ -225,7 +225,6 @@ fn sys_epoll_wait(epfd: std.posix.fd_t, events: [*]std.os.linux.epoll_event, max
     };
 }
 
-
 const Mutex = @import("../utils/mutex.zig").Mutex;
 
 // 全局注册表，用于在 Worker 之间同步 listener 文件描述符
@@ -269,7 +268,6 @@ fn getRegistry() *Registry {
         }
     }
 }
-
 
 // 注册 Worker：创建 epoll 实例，并将所有已有 listener 注册到该实例
 pub fn registerWorker(config: WorkerConfig) !u32 {
@@ -456,6 +454,16 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     const n = try sys_epoll_wait(tl_epoll_fd, &tl_events, tl_events.len, timeout_ms);
     tl_ev_count = n;
     return n;
+}
+
+// 轻量驱动：posix_socket 模式下无专用引擎，直接回退到 waitOn(0)
+pub fn driveOnce() !usize {
+    return try waitOn(0, 0);
+}
+
+// 轻量驱动 + 发布事件：posix_socket 模式下与 driveOnce 相同
+pub fn driveAndPublish() !usize {
+    return try waitOn(0, 0);
 }
 
 // 在指定 Worker 上逐个取出就绪事件
