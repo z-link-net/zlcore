@@ -1,5 +1,6 @@
 // zlcore 核心库入口文件
 // 统一导出三层模块：traits（抽象接口）、impl（默认实现）、utils（通用工具）
+const build_options = @import("build_options");
 
 pub const traits = struct {
     // 运行时生命周期管理
@@ -55,6 +56,11 @@ pub const impl = struct {
     pub const kernel_buffer_pool = @import("impl/kernel_buffer_pool.zig");
     // POSIX Socket：epoll 多路复用的 TCP socket
     pub const posix_socket = @import("impl/posix_socket.zig");
+    // 用户态 Socket：基于 zlstack
+    pub const zlstack_socket = if (build_options.enable_zlstack) @import("impl/zlstack_socket.zig") else struct {};
+
+    // 重新导出一个统一的 socket 门面，供上层应用直接使用
+    pub const socket = if (build_options.enable_zlstack) zlstack_socket else posix_socket;
 };
 
 pub const utils = struct {
