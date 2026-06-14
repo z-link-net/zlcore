@@ -7,6 +7,9 @@
         .zlstack = .{
             .path = "../zlstack",
         },
+        .zlstack_abi = .{
+            .path = "../zlstack-abi",
+        },
     },
     .paths = .{
         "build.zig",

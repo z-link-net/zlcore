@@ -1,9 +1,11 @@
 // zlstack_socket.zig
 // 基于用户态协议栈 zlstack 的 Socket API 实现
+// P1/P2 收敛后：zlquic 等上层模块只能通过 zlcore 访问 zlstack 与 zlink 类型，
+// 不再直接 @import("zlstack") 或 @import("zlink")。
 const std = @import("std");
 const socket = @import("../traits/socket.zig");
+const zabi = @import("zlstack_abi");
 const SocketEvent = socket.SocketEvent;
-const SocketEventType = socket.SocketEventType;
 const WorkerConfig = socket.WorkerConfig;
 const SendRequest = socket.SendRequest;
 const zlstack = @import("zlstack");
@@ -12,6 +14,27 @@ pub const ZcBuffer = zlstack.abi.zig_api.ZcBuffer;
 pub const ConnState = zlstack.abi.zig_api.ConnState;
 pub const StageStats = zlstack.observability.stats.StageStats;
 pub const SHARD_SHIFT = zlstack.types.SHARD_SHIFT;
+
+// UDP 转发（让 zlquic 通过 zlcore 间接使用 zlstack 的 UDP 能力）
+pub const UdpHandle = zlstack.abi.zig_api.UdpHandle;
+pub const UdpRecv = zlstack.abi.zig_api.UdpRecv;
+pub const PacketBuf = zlstack.abi.zig_api.PacketBuf;
+
+pub fn udpOpen(local_port: u16) !UdpHandle {
+    return try zlstack.abi.zig_api.udpOpen(local_port);
+}
+
+pub fn udpClose(conn_id: UdpHandle) !void {
+    try zlstack.abi.zig_api.udpClose(conn_id);
+}
+
+pub fn udpSendTo(conn_id: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8) !usize {
+    return try zlstack.abi.zig_api.udpSendTo(conn_id, dst_ip, dst_port, buf);
+}
+
+pub fn udpRecv(conn_id: UdpHandle, out: []u8) !UdpRecv {
+    return try zlstack.abi.zig_api.udpRecv(conn_id, out);
+}
 
 pub fn getWorkersCount(allocator: std.mem.Allocator) usize {
     const cfg = zlstack.config.load(allocator);
@@ -119,20 +142,31 @@ pub fn driveAndPublishOn(worker_id: u16) !usize {
 }
 
 /// 取出一个就绪事件并进行类型转换
+/// 从指定 worker 收集一个事件
+/// zlstack 后端：事件载荷为零拷贝同步返回（recvZc/recvBatchZC），
+/// 本函数不承载 data/data_len，留给后续 recvZc 调用。
+/// 但事件结构必须与 zabi.Event 对齐（caller 期望看到完整字段集）。
 pub fn reapOn(worker_id: u16) ?SocketEvent {
     if (zlstack.abi.zig_api.reapOn(worker_id)) |ev| {
-        const typ: SocketEventType = switch (ev.typ) {
+        // ev.typ 当前仍是 zlstack.completion.EventType (T3 之后会变 zabi.EventType)
+        // 两者值/名字一致，编译期检查保证透传安全
+        const typ: zabi.EventType = switch (ev.typ) {
             .accept_ready => .accept_ready,
             .connected => .connected,
             .recv_ready => .recv_ready,
             .send_ready => .send_ready,
             .closed => .closed,
             .err => .err,
+            .udp_recv_ready => .udp_recv_ready,
         };
         return SocketEvent{
             .typ = typ,
             .conn_id = ev.conn_id,
             .listener_id = ev.listener_id,
+            // zlstack 后端：数据通过 zlstack.abi.zig_api.recvZc() 同步取出，
+            // 不在此处承载载荷。caller 拿到事件后自行调用 recvZc。
+            .data = null,
+            .data_len = 0,
         };
     }
     return null;

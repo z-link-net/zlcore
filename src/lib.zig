@@ -2,6 +2,11 @@
 // 统一导出三层模块：traits（抽象接口）、impl（默认实现）、utils（通用工具）
 const build_options = @import("build_options");
 
+// v1 ABI 共享类型层（统一 handle 编码、事件类型、错误码、配置）
+// 上层应用（zlwebserver / zlquic 等）通过 zlcore 间接访问 zlstack-abi，
+// 避免直接依赖 zlstack-abi（保持 zlcore 作为唯一外部契约面）。
+pub const zabi = @import("zlstack_abi");
+
 pub const traits = struct {
     // 运行时生命周期管理
     pub const runtime = @import("traits/runtime.zig");
@@ -82,5 +87,14 @@ pub const utils = struct {
     pub const logger_thread = @import("utils/logger_thread.zig");
     // 自旋互斥锁
     pub const mutex = @import("utils/mutex.zig");
+    // Prometheus 文本格式导出器
+    pub const prometheus = @import("utils/prometheus.zig");
 };
 
+// v1 平台协议（zlcore 自身的协议抽象层，与 impl 解耦）
+// 设计目标：让上层应用（zlquic/zlwebserver）使用 zlcore.protocols.* 而不是 zlcore.impl.*，
+// 未来可替换实现而不影响调用方。
+pub const protocols = struct {
+    // UDP 协议（QUIC 依赖）
+    pub const udp = @import("protocols/udp.zig");
+};

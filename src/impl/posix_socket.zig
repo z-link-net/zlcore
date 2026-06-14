@@ -1,8 +1,8 @@
 // POSIX socket 实现：基于 epoll 多路复用的非阻塞 TCP socket 操作
 const std = @import("std");
 const socket = @import("../traits/socket.zig");
+const zabi = @import("zlstack_abi");
 const SocketEvent = socket.SocketEvent;
-const SocketEventType = socket.SocketEventType;
 const WorkerConfig = socket.WorkerConfig;
 
 // 线程局部存储：每个线程的 epoll 文件描述符和事件缓冲区
@@ -495,10 +495,13 @@ pub fn reapOn(worker_id: u16) ?SocketEvent {
         return SocketEvent{
             .typ = .accept_ready,
             .listener_id = @intCast(fd),
+            // 监听器事件不携带数据载荷
+            .data = null,
+            .data_len = 0,
         };
     }
 
-    const typ: SocketEventType = blk: {
+    const typ: zabi.EventType = blk: {
         if (ev.events & std.os.linux.EPOLL.ERR != 0 or ev.events & std.os.linux.EPOLL.HUP != 0) {
             break :blk .err;
         }
@@ -506,6 +509,9 @@ pub fn reapOn(worker_id: u16) ?SocketEvent {
             break :blk .closed;
         }
         if (ev.events & std.os.linux.EPOLL.IN != 0) {
+            // TODO: 当前 posix 后端没有按 fd 类型区分 TCP/UDP
+            // 若 fd 是 UDP socket 应返回 .udp_recv_ready
+            // 暂以 .recv_ready 兼容（与原行为一致）
             break :blk .recv_ready;
         }
         if (ev.events & std.os.linux.EPOLL.OUT != 0) {
@@ -517,6 +523,9 @@ pub fn reapOn(worker_id: u16) ?SocketEvent {
     return SocketEvent{
         .typ = typ,
         .conn_id = @intCast(fd),
+        // posix 后端：数据通过 sys_recv() 同步取出，本函数不承载载荷
+        .data = null,
+        .data_len = 0,
     };
 }
 
