@@ -52,6 +52,9 @@ pub fn GenericGlobalState(comptime WorkerType: type) type {
         close_pipeline: std.atomic.Value(u64) align(ca.CACHE_LINE_SIZE) = std.atomic.Value(u64).init(0),
         close_timeout: std.atomic.Value(u64) align(ca.CACHE_LINE_SIZE) = std.atomic.Value(u64).init(0),
         close_error: std.atomic.Value(u64) align(ca.CACHE_LINE_SIZE) = std.atomic.Value(u64).init(0),
+        connections_created: std.atomic.Value(u64) align(ca.CACHE_LINE_SIZE) = std.atomic.Value(u64).init(0),
+        connections_destroyed: std.atomic.Value(u64) align(ca.CACHE_LINE_SIZE) = std.atomic.Value(u64).init(0),
+        task_queue_enqueue_failed: std.atomic.Value(u64) align(ca.CACHE_LINE_SIZE) = std.atomic.Value(u64).init(0),
         
         // 全局 Worker 引用 (用于任务窃取)
         workers: []const *WorkerType = &.{},

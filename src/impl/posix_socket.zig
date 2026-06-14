@@ -541,3 +541,7 @@ pub fn sendBatchMulti(reqs: []const socket.SendRequest) !usize {
     }
     return sent;
 }
+
+pub fn getXdpDebugInfo() ?anyopaque {
+    return null;
+}

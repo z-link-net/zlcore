@@ -172,6 +172,32 @@ pub fn reapOn(worker_id: u16) ?SocketEvent {
     return null;
 }
 
+/// 批量取出就绪事件并进行类型转换
+pub fn reapOnBatch(worker_id: u16, out: []SocketEvent) usize {
+    var raw_events: [128]zlstack.abi.zig_api.Event = undefined;
+    const batch_size = @min(out.len, raw_events.len);
+    const n = zlstack.abi.zig_api.reapOnBatch(worker_id, raw_events[0..batch_size]);
+    for (raw_events[0..n], 0..) |ev, i| {
+        const typ: zabi.EventType = switch (ev.typ) {
+            .accept_ready => .accept_ready,
+            .connected => .connected,
+            .recv_ready => .recv_ready,
+            .send_ready => .send_ready,
+            .closed => .closed,
+            .err => .err,
+            .udp_recv_ready => .udp_recv_ready,
+        };
+        out[i] = SocketEvent{
+            .typ = typ,
+            .conn_id = ev.conn_id,
+            .listener_id = ev.listener_id,
+            .data = null,
+            .data_len = 0,
+        };
+    }
+    return n;
+}
+
 /// 批量并发发送多个请求
 pub fn sendBatchMulti(reqs: []const SendRequest) !usize {
     var cast_reqs: [256]zlstack.abi.zig_api.SendRequest = undefined;
@@ -183,4 +209,8 @@ pub fn sendBatchMulti(reqs: []const SendRequest) !usize {
         };
     }
     return try zlstack.abi.zig_api.sendBatchMulti(cast_reqs[0..count]);
+}
+
+pub fn getXdpDebugInfo() ?zlstack.abi.zig_api.DebugAfXdpInfo {
+    return zlstack.abi.zig_api.debugAfXdp();
 }
