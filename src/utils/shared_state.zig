@@ -28,6 +28,8 @@ pub fn GenericGlobalState(comptime WorkerType: type) type {
             close_pipeline: u64,
             close_timeout: u64,
             close_error: u64,
+            total_request_count_on_close: u64,
+            connections_closed_for_avg: u64,
         };
 
         // 基础计数器 (带 Cache Line 对齐，防止伪共享)
@@ -55,7 +57,9 @@ pub fn GenericGlobalState(comptime WorkerType: type) type {
         connections_created: std.atomic.Value(u64) align(ca.CACHE_LINE_SIZE) = std.atomic.Value(u64).init(0),
         connections_destroyed: std.atomic.Value(u64) align(ca.CACHE_LINE_SIZE) = std.atomic.Value(u64).init(0),
         task_queue_enqueue_failed: std.atomic.Value(u64) align(ca.CACHE_LINE_SIZE) = std.atomic.Value(u64).init(0),
-        
+        total_request_count_on_close: std.atomic.Value(u64) align(ca.CACHE_LINE_SIZE) = std.atomic.Value(u64).init(0),
+        connections_closed_for_avg: std.atomic.Value(u64) align(ca.CACHE_LINE_SIZE) = std.atomic.Value(u64).init(0),
+
         // 全局 Worker 引用 (用于任务窃取)
         workers: []const *WorkerType = &.{},
 
@@ -132,6 +136,8 @@ pub fn GenericGlobalState(comptime WorkerType: type) type {
                 .close_pipeline = self.close_pipeline.load(.monotonic),
                 .close_timeout = self.close_timeout.load(.monotonic),
                 .close_error = self.close_error.load(.monotonic),
+                .total_request_count_on_close = self.total_request_count_on_close.load(.monotonic),
+                .connections_closed_for_avg = self.connections_closed_for_avg.load(.monotonic),
             };
         }
 
