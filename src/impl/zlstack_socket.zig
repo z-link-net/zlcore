@@ -38,6 +38,9 @@ pub fn udpRecv(conn_id: UdpHandle, out: []u8) !UdpRecv {
 
 pub fn getWorkersCount(allocator: std.mem.Allocator) usize {
     const cfg = zlstack.config.load(allocator);
+    if (cfg.backend == .af_xdp) {
+        return cfg.af_xdp_queue_count;
+    }
     return cfg.workers;
 }
 
