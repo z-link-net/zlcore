@@ -245,6 +245,8 @@ const Registry = struct {
 var global_registry: ?Registry = null;
 // 全局注册表状态（三重状态：未初始化/初始化中/已初始化）
 var global_registry_state = std.atomic.Value(enum(u8) { uninitialized, initializing, initialized }).init(.uninitialized);
+// 已注册 Worker 计数，用于主线程等待所有 Worker 完成注册后再创建 listener
+var registered_worker_count = std.atomic.Value(u32).init(0);
 
 // 获取或初始化全局注册表（线程安全）
 fn getRegistry() *Registry {
@@ -291,7 +293,35 @@ pub fn registerWorker(config: WorkerConfig) !u32 {
         try sys_epoll_ctl(epfd, std.os.linux.EPOLL.CTL_ADD, l_fd, &ev);
     }
 
+    const new_count = registered_worker_count.fetchAdd(1, .acq_rel) + 1;
+    _ = std.os.linux.futex(
+        @ptrCast(&registered_worker_count),
+        .{ .cmd = .WAKE, .private = true },
+        1,
+        .{ .val2 = 0 },
+        null,
+        0,
+    );
+    std.log.info("posix_socket: worker {} registered (total={})", .{ config.worker_id, new_count });
+
     return @intCast(config.worker_id);
+}
+
+// 等待指定数量的 Worker 完成注册
+pub fn waitForWorkerCount(n: usize) void {
+    const target: u32 = @intCast(n);
+    while (registered_worker_count.load(.acquire) < target) {
+        const current = registered_worker_count.load(.acquire);
+        if (current >= target) break;
+        _ = std.os.linux.futex(
+            @ptrCast(&registered_worker_count),
+            .{ .cmd = .WAIT, .private = true },
+            current,
+            .{ .timeout = null },
+            null,
+            0,
+        );
+    }
 }
 
 // 注销 Worker：关闭 epoll 实例并从注册表中移除
@@ -328,7 +358,7 @@ pub fn listen(port: u16) !u64 {
         .zero = [_]u8{0} ** 8,
     };
     try sys_bind(fd, @ptrCast(&addr), @sizeOf(std.posix.sockaddr.in));
-    try sys_listen(fd, 1024);
+    try sys_listen(fd, 65535);
 
     const reg = getRegistry();
     reg.mutex.lock();
@@ -347,6 +377,49 @@ pub fn listen(port: u16) !u64 {
     }
 
     return @intCast(fd);
+}
+
+// 为每个已注册 Worker 创建独立的 SO_REUSEPORT 监听 socket，
+// 由内核按连接四元组哈希分发到不同 Worker，避免单 Worker 抢收所有连接。
+pub fn listenOnAllShards(port: u16) !void {
+    const reg = getRegistry();
+    reg.mutex.lock();
+    defer reg.mutex.unlock();
+
+    if (reg.worker_epfds.items.len == 0) {
+        std.log.warn("listenOnAllShards: no worker registered yet, falling back to single listener", .{});
+        _ = try listen(port);
+        return;
+    }
+
+    for (reg.worker_epfds.items) |epfd| {
+        const fd = try sys_socket(std.posix.AF.INET, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC, 0);
+        errdefer sys_close(fd);
+
+        try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, &std.mem.toBytes(@as(c_int, 1)));
+        try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEPORT, &std.mem.toBytes(@as(c_int, 1)));
+
+        var addr = std.posix.sockaddr.in{
+            .family = std.posix.AF.INET,
+            .port = std.mem.nativeToBig(u16, port),
+            .addr = 0,
+            .zero = [_]u8{0} ** 8,
+        };
+        try sys_bind(fd, @ptrCast(&addr), @sizeOf(std.posix.sockaddr.in));
+        try sys_listen(fd, 65535);
+
+        try reg.listeners.append(fd);
+
+        var ev = std.os.linux.epoll_event{
+            .events = std.os.linux.EPOLL.IN | std.os.linux.EPOLL.PRI,
+            .data = .{ .fd = @intCast(fd) },
+        };
+        sys_epoll_ctl(epfd, std.os.linux.EPOLL.CTL_ADD, fd, &ev) catch |err| {
+            std.log.warn("Failed to add listener fd {} to epoll {}: {any}", .{ fd, epfd, err });
+        };
+    }
+
+    std.log.info("posix_socket: created {} SO_REUSEPORT listeners on port {}", .{ reg.worker_epfds.items.len, port });
 }
 
 // 接受新连接，并将连接注册到当前线程的 epoll 实例
