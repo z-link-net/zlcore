@@ -13,6 +13,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/lib.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
     lib_mod.addOptions("build_options", options);
 
@@ -21,10 +22,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/lib.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
     zlcore_mod.addOptions("build_options", options);
 
-    const zlstack_backend = b.option([]const u8, "zlstack-backend", "Low-level backend for zlstack") orelse "tap";
 
     // v1 ABI 共享类型层（统一 handle 编码、事件类型、错误码、配置）
     const zabi_dep = b.dependency("zlstack_abi", .{
@@ -34,15 +35,7 @@ pub fn build(b: *std.Build) void {
     lib_mod.addImport("zlstack_abi", zabi_dep.module("zlstack_abi"));
     zlcore_mod.addImport("zlstack_abi", zabi_dep.module("zlstack_abi"));
 
-    if (backend == .zlstack) {
-        const zlstack_dep = b.dependency("zlstack", .{
-            .target = target,
-            .optimize = optimize,
-            .backend = zlstack_backend,
-        });
-        lib_mod.addImport("zlstack", zlstack_dep.module("zlstack"));
-        zlcore_mod.addImport("zlstack", zlstack_dep.module("zlstack"));
-    }
+
 
     const lib = b.addLibrary(.{
         .name = "zlcore",
