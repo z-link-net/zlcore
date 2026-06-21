@@ -1,7 +1,7 @@
 // 默认监控指标实现：基于 Counters 和 Gauges，支持数据源注册和快照采集
 const std = @import("std");
-const traits = @import("../traits/metrics.zig");
-const Mutex = @import("../utils/mutex.zig").Mutex;
+const traits = @import("../../traits/metrics.zig");
+const Mutex = @import("../../utils/mutex.zig").Mutex;
 
 // 默认监控指标结构体，包含计数器、仪表盘和数据源注册表
 pub const DefaultMetrics = struct {

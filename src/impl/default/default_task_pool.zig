@@ -1,7 +1,7 @@
 // 默认任务池实现：基于互斥锁保护的 ArrayList，支持提交和窃取任务
 const std = @import("std");
-const traits = @import("../traits/task_pool.zig");
-const Mutex = @import("../utils/mutex.zig").Mutex;
+const traits = @import("../../traits/task_pool.zig");
+const Mutex = @import("../../utils/mutex.zig").Mutex;
 
 // 默认任务池，使用互斥锁保护任务队列
 pub const DefaultTaskPool = struct {

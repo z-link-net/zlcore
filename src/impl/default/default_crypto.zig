@@ -1,6 +1,6 @@
 // 默认加密实现：使用 Zig 标准库提供的 AEAD、哈希、HMAC、HKDF 和密钥交换算法
 const std = @import("std");
-const traits = @import("../traits/crypto.zig");
+const traits = @import("../../traits/crypto.zig");
 
 // 默认加密结构体，封装 Zig 标准库加密能力
 pub const DefaultCrypto = struct {

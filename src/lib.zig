@@ -36,36 +36,40 @@ pub const traits = struct {
 
 pub const impl = struct {
     // 默认运行时：管理 Worker 生命周期
-    pub const default_runtime = @import("impl/default_runtime.zig");
+    pub const default_runtime = @import("impl/default/default_runtime.zig");
     // 默认事件循环：Mock/Dummy 实现
-    pub const default_event_loop = @import("impl/default_event_loop.zig");
+    pub const default_event_loop = @import("impl/default/default_event_loop.zig");
     // 默认 Worker：组合事件循环/缓冲池/任务池
-    pub const default_worker = @import("impl/default_worker.zig");
+    pub const default_worker = @import("impl/default/default_worker.zig");
     // 默认缓冲区池：支持 HugePage 的内存池
-    pub const default_buffer_pool = @import("impl/default_buffer_pool.zig");
+    pub const default_buffer_pool = @import("impl/default/default_buffer_pool.zig");
     // 默认配置：内存 KV 存储
-    pub const default_config = @import("impl/default_config.zig");
+    pub const default_config = @import("impl/default/default_config.zig");
     // 默认日志：分级输出到 stderr
-    pub const default_logger = @import("impl/default_logger.zig");
+    pub const default_logger = @import("impl/default/default_logger.zig");
     // 默认资源限制：基于预设阈值
-    pub const default_resource_limit = @import("impl/default_resource_limit.zig");
+    pub const default_resource_limit = @import("impl/default/default_resource_limit.zig");
     // 默认任务池：互斥锁保护的任务队列
-    pub const default_task_pool = @import("impl/default_task_pool.zig");
+    pub const default_task_pool = @import("impl/default/default_task_pool.zig");
     // 默认监控指标：Counters/Gauges/Histograms
-    pub const default_metrics = @import("impl/default_metrics.zig");
+    pub const default_metrics = @import("impl/default/default_metrics.zig");
     // 默认加密：基于 Zig 标准库
-    pub const default_crypto = @import("impl/default_crypto.zig");
+    pub const default_crypto = @import("impl/default/default_crypto.zig");
     // 内核事件循环：基于 epoll
-    pub const kernel_event_loop = @import("impl/kernel_event_loop.zig");
+    pub const kernel_event_loop = @import("impl/kernel/kernel_event_loop.zig");
     // 内核缓冲区池：基于分配器
-    pub const kernel_buffer_pool = @import("impl/kernel_buffer_pool.zig");
+    pub const kernel_buffer_pool = @import("impl/kernel/kernel_buffer_pool.zig");
     // POSIX Socket：epoll 多路复用的 TCP socket
-    pub const posix_socket = @import("impl/posix_socket.zig");
-    // 用户态 Socket：基于 zlstack
-    pub const zlstack_socket = if (build_options.enable_zlstack) @import("impl/zlstack_socket.zig") else struct {};
+    pub const posix_socket = @import("impl/posix/socket.zig");
+};
 
-    // 重新导出一个统一的 socket 门面，供上层应用直接使用
-    pub const socket = if (build_options.enable_zlstack) zlstack_socket else posix_socket;
+// 后端实现（独立目录，编译时通过 -Dbackend=zlstack 启用）
+// 注意：backends 目录下的实现不在默认导出中，需要通过 build_options 显式启用
+pub const backends = struct {
+    // zlstack 后端：基于 UDS + 共享内存池的 Socket 实现
+    // 编译时依赖：-Dbackend=zlstack
+    // 运行时依赖：zlstack 提供 extern 函数实现
+    pub const zlstack = if (build_options.enable_zlstack) @import("backends/zlstack/socket.zig") else struct {};
 };
 
 pub const utils = struct {

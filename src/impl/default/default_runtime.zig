@@ -1,8 +1,8 @@
 // 默认运行时实现：管理 Worker 生命周期和配置，提供 RuntimeBuilder 用于构建运行时实例
 const std = @import("std");
-const traits = @import("../traits/runtime.zig");
-const config_traits = @import("../traits/config.zig");
-const worker_traits = @import("../traits/worker.zig");
+const traits = @import("../../traits/runtime.zig");
+const config_traits = @import("../../traits/config.zig");
+const worker_traits = @import("../../traits/worker.zig");
 const worker_impl = @import("default_worker.zig");
 const config_impl = @import("default_config.zig");
 

@@ -1,231 +1,104 @@
 // POSIX socket 实现：基于 epoll 多路复用的非阻塞 TCP socket 操作
 const std = @import("std");
-const socket = @import("../traits/socket.zig");
+const socket_traits = @import("../../traits/socket.zig");
 const zabi = @import("zlstack_abi");
-const SocketEvent = socket.SocketEvent;
-const WorkerConfig = socket.WorkerConfig;
+const Mutex = @import("../../utils/mutex.zig").Mutex;
 
-// 线程局部存储：每个线程的 epoll 文件描述符和事件缓冲区
-threadlocal var tl_epoll_fd: std.posix.fd_t = -1;
-threadlocal var tl_events: [256]std.os.linux.epoll_event = undefined;
+const SocketEvent = socket_traits.SocketEvent;
+const WorkerConfig = socket_traits.WorkerConfig;
+const SendRequest = socket_traits.SendRequest;
+
+// Thread-local epoll state
+threadlocal var tl_epoll_fd: i32 = -1;
 threadlocal var tl_ev_count: usize = 0;
 threadlocal var tl_ev_idx: usize = 0;
+threadlocal var tl_events: [128]std.os.linux.epoll_event = undefined;
 
-// System wrapper helpers for Zig 0.16.0 compatibility
-const system = std.posix.system;
-const errno = std.posix.errno;
-const unexpectedErrno = std.posix.unexpectedErrno;
-
-fn sys_close(fd: std.posix.socket_t) void {
-    _ = system.close(fd);
-}
-
-// 封装 socket 系统调用，创建网络套接字
-fn sys_socket(domain: u32, socket_type: u32, protocol: u32) !std.posix.socket_t {
-    const rc = system.socket(@intCast(domain), @intCast(socket_type), @intCast(protocol));
-    const err = errno(rc);
-    if (err == .SUCCESS) return @intCast(rc);
-    return switch (err) {
-        .ACCES => error.PermissionDenied,
-        .AFNOSUPPORT => error.AddressFamilyNotSupported,
-        .INVAL => error.InvalidValue,
-        .MFILE => error.ProcessFdQuotaExceeded,
-        .NFILE => error.SystemFdQuotaExceeded,
-        .NOBUFS => error.SystemResources,
-        .NOMEM => error.SystemResources,
-        .PROTONOSUPPORT => error.ProtocolNotSupported,
-        .PROTOTYPE => error.ProtocolTypeMismatch,
-        else => |e| unexpectedErrno(e),
-    };
-}
-
-// 封装 bind 系统调用，绑定 socket 到地址
-fn sys_bind(fd: std.posix.socket_t, addr: *const std.posix.sockaddr, len: std.posix.socklen_t) !void {
-    const rc = system.bind(@intCast(fd), addr, len);
-    const err = errno(rc);
-    if (err == .SUCCESS) return;
-    return switch (err) {
-        .ACCES => error.PermissionDenied,
-        .ADDRINUSE => error.AddressInUse,
-        .ADDRNOTAVAIL => error.AddressNotAvailable,
-        .BADF => error.BadFd,
-        .INVAL => error.InvalidValue,
-        .NOTSOCK => error.NotASocket,
-        .OPNOTSUPP => error.OperationNotSupported,
-        else => |e| unexpectedErrno(e),
-    };
-}
-
-// 封装 listen 系统调用，开始监听连接
-fn sys_listen(fd: std.posix.socket_t, backlog: u32) !void {
-    const rc = system.listen(@intCast(fd), backlog);
-    const err = errno(rc);
-    if (err == .SUCCESS) return;
-    return switch (err) {
-        .ADDRINUSE => error.AddressInUse,
-        .BADF => error.BadFd,
-        .NOTSOCK => error.NotASocket,
-        .OPNOTSUPP => error.OperationNotSupported,
-        else => |e| unexpectedErrno(e),
-    };
-}
-
-// 封装 accept4 系统调用（支持 SOCK_NONBLOCK 和 SOCK_CLOEXEC）
-fn sys_accept(fd: std.posix.socket_t, addr: *std.posix.sockaddr, len: *std.posix.socklen_t, flags: u32) !std.posix.socket_t {
-    const rc = system.accept4(@intCast(fd), addr, len, @intCast(flags));
-    const err = errno(rc);
-    if (err == .SUCCESS) return @intCast(rc);
-    return switch (err) {
-        .AGAIN => error.WouldBlock,
-        .BADF => error.BadFd,
-        .CONNABORTED => error.ConnectionAborted,
-        .FAULT => error.Fault,
-        .INTR => error.Interrupted,
-        .INVAL => error.InvalidValue,
-        .MFILE => error.ProcessFdQuotaExceeded,
-        .NFILE => error.SystemFdQuotaExceeded,
-        .NOBUFS => error.SystemResources,
-        .NOMEM => error.SystemResources,
-        .NOTSOCK => error.NotASocket,
-        .OPNOTSUPP => error.OperationNotSupported,
-        .PERM => error.PermissionDenied,
-        .PROTO => error.ProtocolError,
-        else => |e| unexpectedErrno(e),
-    };
-}
-
-fn sys_connect(fd: std.posix.socket_t, addr: *const std.posix.sockaddr, len: std.posix.socklen_t) !void {
-    const rc = system.connect(@intCast(fd), addr, len);
-    const err = errno(rc);
-    if (err == .SUCCESS) return;
-    return switch (err) {
-        .ACCES => error.PermissionDenied,
-        .ADDRINUSE => error.AddressInUse,
-        .ADDRNOTAVAIL => error.AddressNotAvailable,
-        .AFNOSUPPORT => error.AddressFamilyNotSupported,
-        .ALREADY => error.ConnectionAlreadyInProgress,
-        .BADF => error.BadFd,
-        .CONNREFUSED => error.ConnectionRefused,
-        .CONNRESET => error.ConnectionReset,
-        .FAULT => error.Fault,
-        .INPROGRESS => error.WouldBlock,
-        .INTR => error.Interrupted,
-        .ISCONN => error.AlreadyConnected,
-        .NETUNREACH => error.NetworkUnreachable,
-        .NOTSOCK => error.NotASocket,
-        .PROTIMEDOUT => error.Timeout,
-        .TIMEDOUT => error.Timeout,
-        else => |e| unexpectedErrno(e),
-    };
-}
-
-// 封装 send 系统调用，发送数据
-fn sys_send(fd: std.posix.socket_t, buf: []const u8, flags: u32) !usize {
-    const rc = system.send(@intCast(fd), buf.ptr, buf.len, @intCast(flags));
-    const err = errno(rc);
-    if (err == .SUCCESS) return @intCast(rc);
-    return switch (err) {
-        .AGAIN => error.WouldBlock,
-        .BADF => error.BadFd,
-        .CONNRESET => error.ConnectionResetByPeer,
-        .DESTADDRREQ => error.DestinationAddressRequired,
-        .FAULT => error.Fault,
-        .INTR => error.Interrupted,
-        .ISCONN => error.AlreadyConnected,
-        .MSGSIZE => error.MessageTooBig,
-        .NOBUFS => error.SystemResources,
-        .NOMEM => error.SystemResources,
-        .NOTCONN => error.SocketNotConnected,
-        .NOTSOCK => error.NotASocket,
-        .OPNOTSUPP => error.OperationNotSupported,
-        .PIPE => error.BrokenPipe,
-        else => |e| unexpectedErrno(e),
-    };
-}
-
-// 封装 recv 系统调用，接收数据
-fn sys_recv(fd: std.posix.socket_t, buf: []u8, flags: u32) !usize {
-    const rc = system.recv(@intCast(fd), buf.ptr, buf.len, @intCast(flags));
-    const err = errno(rc);
-    if (err == .SUCCESS) return @intCast(rc);
-    return switch (err) {
-        .AGAIN => error.WouldBlock,
-        .BADF => error.BadFd,
-        .CONNREFUSED => error.ConnectionRefused,
-        .CONNRESET => error.ConnectionResetByPeer,
-        .FAULT => error.Fault,
-        .INTR => error.Interrupted,
-        .INVAL => error.InvalidValue,
-        .NOMEM => error.SystemResources,
-        .NOTCONN => error.SocketNotConnected,
-        .NOTSOCK => error.NotASocket,
-        .TIMEDOUT => error.Timeout,
-        else => |e| unexpectedErrno(e),
-    };
-}
-
-// 封装 getsockopt 系统调用，获取 socket 选项
-fn sys_getsockopt(fd: std.posix.socket_t, level: u32, optname: u32, optval: []u8, optlen: *std.posix.socklen_t) !void {
-    const rc = system.getsockopt(@intCast(fd), @intCast(level), @intCast(optname), optval.ptr, optlen);
-    const err = errno(rc);
-    if (err == .SUCCESS) return;
-    return switch (err) {
-        .BADF => error.BadFd,
-        .FAULT => error.Fault,
-        .INVAL => error.InvalidValue,
-        .NOPROTOOPT => error.ProtocolOptionNotAvailable,
-        .NOTSOCK => error.NotASocket,
-        else => |e| unexpectedErrno(e),
-    };
-}
-
-// 封装 epoll_create1 系统调用
-fn sys_epoll_create1(flags: u32) !std.posix.fd_t {
+// sys_* wrappers (thin wrappers over linux syscalls)
+fn sys_epoll_create1(flags: u32) !i32 {
     const rc = std.os.linux.epoll_create1(flags);
-    const err = errno(rc);
-    if (err == .SUCCESS) return @intCast(rc);
-    return switch (err) {
-        .INVAL => error.InvalidValue,
-        .MFILE => error.ProcessFdQuotaExceeded,
-        .NFILE => error.SystemFdQuotaExceeded,
-        .NOMEM => error.SystemResources,
-        else => |e| unexpectedErrno(e),
+    const err = std.os.linux.errno(rc);
+    if (err != .SUCCESS) return error.SystemResources;
+    return @intCast(rc);
+}
+
+fn sys_socket(family: u32, socket_type: u32, protocol: u32) !i32 {
+    const rc = std.os.linux.socket(family, socket_type, protocol);
+    const err = std.os.linux.errno(rc);
+    if (err != .SUCCESS) return error.SystemResources;
+    return @intCast(rc);
+}
+
+fn sys_bind(fd: i32, addr: *const anyopaque, len: u32) !void {
+    const rc = std.os.linux.bind(fd, @ptrCast(@alignCast(addr)), len);
+    const err = std.os.linux.errno(rc);
+    if (err != .SUCCESS) return error.AddressInUse;
+}
+
+fn sys_listen(fd: i32, backlog: u32) !void {
+    const rc = std.os.linux.listen(fd, backlog);
+    const err = std.os.linux.errno(rc);
+    if (err != .SUCCESS) return error.SystemResources;
+}
+
+fn sys_accept(l_fd: i32, addr: *anyopaque, addr_len: *u32, flags: u32) !i32 {
+    _ = flags;
+    const rc = std.os.linux.accept(l_fd, @ptrCast(@alignCast(addr)), addr_len, 0);
+    const err = std.os.linux.errno(rc);
+    if (err != .SUCCESS) return switch (err) {
+        .AGAIN, .WOULDBLOCK => error.WouldBlock,
+        else => error.SystemResources,
+    };
+    return @intCast(rc);
+}
+
+fn sys_close(fd: i32) void {
+    _ = std.os.linux.close(fd);
+}
+
+fn sys_send(fd: i32, buf: []const u8, flags: u32) !usize {
+    const rc = std.os.linux.sendto(fd, buf.ptr, buf.len, flags, null, 0);
+    const err = std.os.linux.errno(rc);
+    if (err != .SUCCESS) return error.SystemResources;
+    return rc;
+}
+
+fn sys_recv(fd: i32, out: []u8, flags: u32) !usize {
+    const rc = std.os.linux.recvfrom(fd, out.ptr, out.len, flags, null, null);
+    const err = std.os.linux.errno(rc);
+    if (err != .SUCCESS) return error.SystemResources;
+    return rc;
+}
+
+fn sys_connect(fd: i32, addr: *const anyopaque, addr_len: u32) !void {
+    const rc = std.os.linux.connect(fd, @ptrCast(@alignCast(addr)), addr_len);
+    const err = std.os.linux.errno(rc);
+    if (err != .SUCCESS) return switch (err) {
+        .INPROGRESS => error.WouldBlock,
+        .AGAIN, .WOULDBLOCK => error.WouldBlock,
+        .CONNREFUSED => error.ConnectionRefused,
+        else => error.SystemResources,
     };
 }
 
-// 封装 epoll_ctl 系统调用，控制 epoll 事件注册
-fn sys_epoll_ctl(epfd: std.posix.fd_t, op: u32, fd: std.posix.fd_t, event: ?*std.os.linux.epoll_event) !void {
-    const rc = std.os.linux.epoll_ctl(epfd, op, fd, event);
-    const err = errno(rc);
-    if (err == .SUCCESS) return;
-    return switch (err) {
-        .BADF => error.BadFd,
-        .EXIST => error.FileDescriptorAlreadyRegistered,
-        .INVAL => error.InvalidValue,
-        .LOOP => error.LoopDetected,
-        .NOENT => error.FileDescriptorNotRegistered,
-        .NOMEM => error.SystemResources,
-        .NOSPC => error.SystemResources,
-        .PERM => error.OperationNotSupported,
-        else => |e| unexpectedErrno(e),
-    };
+fn sys_epoll_ctl(epfd: i32, op: u32, fd: i32, ev: *const std.os.linux.epoll_event) !void {
+    const rc = std.os.linux.epoll_ctl(epfd, op, fd, ev);
+    const err = std.os.linux.errno(rc);
+    if (err != .SUCCESS) return error.SystemResources;
 }
 
-// 封装 epoll_wait 系统调用，等待 I/O 事件
-fn sys_epoll_wait(epfd: std.posix.fd_t, events: [*]std.os.linux.epoll_event, maxevents: u32, timeout: i32) !usize {
-    const rc = std.os.linux.epoll_wait(epfd, events, maxevents, timeout);
-    const err = errno(rc);
-    if (err == .SUCCESS) return rc;
-    return switch (err) {
-        .BADF => error.BadFd,
-        .FAULT => error.Fault,
-        .INTR => error.Interrupted,
-        .INVAL => error.InvalidValue,
-        else => |e| unexpectedErrno(e),
-    };
+fn sys_epoll_wait(epfd: i32, events: []std.os.linux.epoll_event, timeout: i32) !usize {
+    const rc = std.os.linux.epoll_wait(epfd, events.ptr, @intCast(events.len), timeout);
+    const err = std.os.linux.errno(rc);
+    if (err != .SUCCESS) return error.SystemResources;
+    return rc;
 }
 
-const Mutex = @import("../utils/mutex.zig").Mutex;
+fn sys_getsockopt(fd: i32, level: u32, optname: u32, optval: []u8, optlen: *u32) !void {
+    const rc = std.os.linux.getsockopt(fd, level, optname, optval.ptr, optlen);
+    const err = std.os.linux.errno(rc);
+    if (err != .SUCCESS) return error.SystemResources;
+}
 
 // 全局注册表，用于在 Worker 之间同步 listener 文件描述符
 const Registry = struct {
@@ -603,7 +476,7 @@ pub fn reapOn(worker_id: u16) ?SocketEvent {
 }
 
 // 批量发送多个请求
-pub fn sendBatchMulti(reqs: []const socket.SendRequest) !usize {
+pub fn sendBatchMulti(reqs: []const SendRequest) !usize {
     var sent: usize = 0;
     for (reqs) |req| {
         _ = sys_send(@intCast(req.conn_id), req.buf, 0) catch |err| {

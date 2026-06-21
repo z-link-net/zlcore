@@ -7,7 +7,7 @@
 //   - 当前默认实现走 zlstack_socket，未来可替换为 posix/内核 UDP
 
 const std = @import("std");
-const zlstack_socket = @import("../impl/zlstack_socket.zig");
+const zlstack_socket = @import("../backends/zlstack/socket.zig");
 
 /// UDP 句柄（u64 opaque，0 是 sentinel 表示无效）
 pub const Handle = zlstack_socket.UdpHandle;

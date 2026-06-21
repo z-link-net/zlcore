@@ -1,6 +1,6 @@
 // 默认缓冲区池实现：支持 HugePage 内存映射，提供缓冲区的获取和释放
 const std = @import("std");
-const traits = @import("../traits/buffer_pool.zig");
+const traits = @import("../../traits/buffer_pool.zig");
 
 // 默认缓冲区池，使用 mmap 分配（优先尝试 HugePage）
 pub const DefaultBufferPool = struct {

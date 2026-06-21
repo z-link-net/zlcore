@@ -1,7 +1,7 @@
 // 默认配置实现：基于内存 KV 存储（StringHashMap），支持观察者通知
 const std = @import("std");
-const traits = @import("../traits/config.zig");
-const Mutex = @import("../utils/mutex.zig").Mutex;
+const traits = @import("../../traits/config.zig");
+const Mutex = @import("../../utils/mutex.zig").Mutex;
 
 // 默认配置结构体，使用 StringHashMap 存储键值对，支持变更通知
 pub const DefaultConfig = struct {

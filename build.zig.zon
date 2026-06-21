@@ -4,12 +4,9 @@
     .fingerprint = 0xd704f1bb8ae2fed,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
-        .zlstack = .{
-            .path = "../zlstack",
-        },
-        .zlstack_abi = .{
-            .path = "../zlstack-abi",
-        },
+        // 只依赖 zlstack-abi（类型契约层）
+        // 不依赖 zlstack（通过接口抽象，编译时后端选择）
+        .zlstack_abi = .{ .path = "../zlstack-abi" },
     },
     .paths = .{
         "build.zig",

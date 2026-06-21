@@ -1,6 +1,6 @@
 // 基于内核分配器的缓冲区池实现：每次分配直接调用 allocator，不预分配内存池
 const std = @import("std");
-const traits = @import("../traits/buffer_pool.zig");
+const traits = @import("../../traits/buffer_pool.zig");
 
 // 内核缓冲区池，每次 acquire 直接从系统分配器分配内存
 pub const KernelBufferPool = struct {

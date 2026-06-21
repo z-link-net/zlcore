@@ -26,7 +26,6 @@ pub fn build(b: *std.Build) void {
     });
     zlcore_mod.addOptions("build_options", options);
 
-
     // v1 ABI 共享类型层（统一 handle 编码、事件类型、错误码、配置）
     const zabi_dep = b.dependency("zlstack_abi", .{
         .target = target,
@@ -35,7 +34,21 @@ pub fn build(b: *std.Build) void {
     lib_mod.addImport("zlstack_abi", zabi_dep.module("zlstack_abi"));
     zlcore_mod.addImport("zlstack_abi", zabi_dep.module("zlstack_abi"));
 
-
+    // 后端选择：zlstack 后端通过 extern 函数声明，链接时由 zlstack 提供实现
+    // 编译时不依赖 zlstack 模块（保持解耦）
+    if (backend == .zlstack) {
+        // zlstack 后端实现位于 backends/zlstack/socket.zig
+        // 通过 extern 函数声明调用 zlstack 运行时
+        // 注意：zlstack 必须预先编译并链接
+        const zlstack_backend_mod = b.createModule(.{
+            .root_source_file = b.path("src/backends/zlstack/socket.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        zlstack_backend_mod.addImport("zlstack_abi", zabi_dep.module("zlstack_abi"));
+        lib_mod.addImport("backends_zlstack", zlstack_backend_mod);
+    }
 
     const lib = b.addLibrary(.{
         .name = "zlcore",
