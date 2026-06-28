@@ -61,6 +61,11 @@ pub const impl = struct {
     pub const kernel_buffer_pool = @import("impl/kernel/kernel_buffer_pool.zig");
     // POSIX Socket：epoll 多路复用的 TCP socket
     pub const posix_socket = @import("impl/posix/socket.zig");
+    // 选择当前的 Socket 实现
+    pub const socket = if (build_options.enable_zlstack)
+        @import("backends/zlstack/socket.zig")
+    else
+        @import("impl/posix/socket.zig");
 };
 
 // 后端实现（独立目录，编译时通过 -Dbackend=zlstack 启用）

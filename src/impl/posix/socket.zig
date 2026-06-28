@@ -43,10 +43,10 @@ fn sys_listen(fd: i32, backlog: u32) !void {
 
 fn sys_accept(l_fd: i32, addr: *anyopaque, addr_len: *u32, flags: u32) !i32 {
     _ = flags;
-    const rc = std.os.linux.accept(l_fd, @ptrCast(@alignCast(addr)), addr_len, 0);
+    const rc = std.os.linux.accept(l_fd, @ptrCast(@alignCast(addr)), addr_len);
     const err = std.os.linux.errno(rc);
     if (err != .SUCCESS) return switch (err) {
-        .AGAIN, .WOULDBLOCK => error.WouldBlock,
+        .AGAIN => error.WouldBlock,
         else => error.SystemResources,
     };
     return @intCast(rc);
@@ -59,14 +59,20 @@ fn sys_close(fd: i32) void {
 fn sys_send(fd: i32, buf: []const u8, flags: u32) !usize {
     const rc = std.os.linux.sendto(fd, buf.ptr, buf.len, flags, null, 0);
     const err = std.os.linux.errno(rc);
-    if (err != .SUCCESS) return error.SystemResources;
+    if (err != .SUCCESS) return switch (err) {
+        .AGAIN => error.WouldBlock,
+        else => error.SystemResources,
+    };
     return rc;
 }
 
 fn sys_recv(fd: i32, out: []u8, flags: u32) !usize {
     const rc = std.os.linux.recvfrom(fd, out.ptr, out.len, flags, null, null);
     const err = std.os.linux.errno(rc);
-    if (err != .SUCCESS) return error.SystemResources;
+    if (err != .SUCCESS) return switch (err) {
+        .AGAIN => error.WouldBlock,
+        else => error.SystemResources,
+    };
     return rc;
 }
 
@@ -75,14 +81,14 @@ fn sys_connect(fd: i32, addr: *const anyopaque, addr_len: u32) !void {
     const err = std.os.linux.errno(rc);
     if (err != .SUCCESS) return switch (err) {
         .INPROGRESS => error.WouldBlock,
-        .AGAIN, .WOULDBLOCK => error.WouldBlock,
+        .AGAIN => error.WouldBlock,
         .CONNREFUSED => error.ConnectionRefused,
         else => error.SystemResources,
     };
 }
 
 fn sys_epoll_ctl(epfd: i32, op: u32, fd: i32, ev: *const std.os.linux.epoll_event) !void {
-    const rc = std.os.linux.epoll_ctl(epfd, op, fd, ev);
+    const rc = std.os.linux.epoll_ctl(epfd, op, fd, @as(?*std.os.linux.epoll_event, @constCast(ev)));
     const err = std.os.linux.errno(rc);
     if (err != .SUCCESS) return error.SystemResources;
 }
@@ -397,7 +403,7 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     _ = worker_id;
     if (tl_epoll_fd == -1) return 0;
     tl_ev_idx = 0;
-    const n = try sys_epoll_wait(tl_epoll_fd, &tl_events, tl_events.len, timeout_ms);
+    const n = try sys_epoll_wait(tl_epoll_fd, tl_events[0..], timeout_ms);
     tl_ev_count = n;
     return n;
 }
