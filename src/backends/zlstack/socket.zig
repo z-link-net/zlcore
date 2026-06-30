@@ -273,18 +273,53 @@ pub const UdpRecv = struct {
     conn_id: UdpHandle,
 };
 
+fn readCountFromConfig(allocator: std.mem.Allocator, section_name: []const u8, key_name: []const u8) ?usize {
+    const raw_path = std.c.getenv("ZLSTACK_CONFIG_FILE") orelse return null;
+    const path = std.mem.span(raw_path);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const data = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024)) catch return null;
+    defer allocator.free(data);
+
+    var in_section = false;
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (trimmed.len == 0 or trimmed[0] == '#') continue;
+
+        if (trimmed[0] == '[' and trimmed[trimmed.len - 1] == ']') {
+            const section = std.mem.trim(u8, trimmed, "[] ");
+            in_section = std.mem.eql(u8, section, section_name);
+            continue;
+        }
+
+        if (!in_section) continue;
+        const eq_idx = std.mem.indexOf(u8, trimmed, "=") orelse continue;
+        const key = std.mem.trim(u8, trimmed[0..eq_idx], " ");
+        if (!std.mem.eql(u8, key, key_name)) continue;
+
+        const raw_val = std.mem.trim(u8, trimmed[eq_idx + 1 ..], " \"");
+        return std.fmt.parseInt(usize, raw_val, 10) catch null;
+    }
+
+    return null;
+}
+
 pub fn getWorkersCount(allocator: std.mem.Allocator) usize {
-    _ = allocator;
     if (std.c.getenv("ZLSTACK_WORKERS")) |w_str| {
         return std.fmt.parseInt(usize, std.mem.span(w_str), 10) catch 1;
+    }
+    if (readCountFromConfig(allocator, "global", "workers")) |count| {
+        return count;
     }
     return 1;
 }
 
 pub fn getQueueCount(allocator: std.mem.Allocator) usize {
-    _ = allocator;
     if (std.c.getenv("ZLSTACK_QUEUES")) |q_str| {
         return std.fmt.parseInt(usize, std.mem.span(q_str), 10) catch 1;
+    }
+    if (readCountFromConfig(allocator, "af_xdp", "queue_count")) |count| {
+        return count;
     }
     return 1;
 }
