@@ -566,9 +566,18 @@ fn sendIpcRequest(fd: i32, comptime Req: type, msg_type: IpcMsgType, req: Req) v
 fn recvIpcResponse(fd: i32, comptime Resp: type) Resp {
     var header_bytes: [@sizeOf(IpcHeader)]u8 = undefined;
     readExact(fd, &header_bytes);
+    const header_ptr: *align(1) const IpcHeader = @ptrCast(&header_bytes);
+    const header = header_ptr.*;
+    if (header.magic != 0x5A4C5354) {
+        std.log.err("ZLCORE recvIpcResponse bad magic={x} type={s} len={d}", .{ header.magic, @typeName(Resp), header.len });
+        std.process.exit(1);
+    }
+    if (header.len != @sizeOf(Resp)) {
+        std.log.warn("ZLCORE recvIpcResponse size mismatch type={s} header_len={} expected={}", .{ @typeName(Resp), header.len, @sizeOf(Resp) });
+    }
     var resp_bytes: [@sizeOf(Resp)]u8 = undefined;
     readExact(fd, &resp_bytes);
-    std.log.err("ZLCORE recvIpcResponse type={s} size={d} raw={x}", .{ @typeName(Resp), @sizeOf(Resp), resp_bytes });
+    std.log.debug("ZLCORE recvIpcResponse type={s} size={d} raw={x}", .{ @typeName(Resp), @sizeOf(Resp), resp_bytes });
     const resp_ptr: *align(1) const Resp = @ptrCast(&resp_bytes);
     return resp_ptr.*;
 }
