@@ -53,10 +53,12 @@ extern fn zlstack_wait_on(worker_id: u16, timeout_ms: i32) usize;
 extern fn zlstack_reap_on(worker_id: u16) C_SocketEvent;
 extern fn zlstack_reap_on_batch(worker_id: u16, out: [*]C_SocketEvent, out_len: usize) usize;
 extern fn zlstack_drive_once() usize;
+extern fn __zlstack_runtime_ready() bool;
 
 // 控制面 IPC（通过 extern 函数间接调用，避免直接依赖 ipc 模块）
 extern fn zlstack_ipc_register_app(pid: i32, worker_count: u32) RegisterAppResp;
 extern fn zlstack_ipc_bind_port(port: u16) BindPortResp;
+extern fn zlstack_ipc_bind_port_all(port: u16) BindPortResp;
 extern fn zlstack_ipc_accept_conn(listener_id: u64) AcceptConnResp;
 extern fn zlstack_ipc_connect_req(remote_ip: u32, remote_port: u16) ConnectResp;
 extern fn zlstack_ipc_close_conn(conn_id: u64) void;
@@ -115,6 +117,7 @@ const IpcMsgType = enum(u8) {
     close_conn = 5,
     async_event = 6,
     register_async = 7,
+    bind_port_all = 8,
 };
 
 // IPC 消息头部（v1 ABI 内部类型，非公开 API）
@@ -188,23 +191,30 @@ const AsyncEvent = extern struct {
 // ============================================================================
 // 注意：此类型仅用于后端实现内部，不应出现在 v1 ABI 头文件中
 const ShmPoolHeader = extern struct {
-    magic: u32 = 0x5A4C5354, // "ZLST"
+    magic: u32 = 0x5A4C5350, // "ZLSP"
     version: u32 = 1,
-    pool_size: u64,
-    buffer_count: u32,
-    buffer_size: u32,
-    rx_write_index: std.atomic.Value(u64),
-    rx_read_index: std.atomic.Value(u64),
-    tx_write_index: std.atomic.Value(u64),
-    tx_read_index: std.atomic.Value(u64),
-    ring_capacity: u32,
+    pool_size: u64, // 内存池总大小 (字节)
+    buffer_count: u32, // 总 Buffer 数量
+    buffer_size: u32, // 单个 Buffer 字节大小 (如 2048)
+
+    // SPMC RX 环形队列控制指针 (Daemon -> App)
+    rx_write_index: std.atomic.Value(u64) align(64),
+    rx_read_index: std.atomic.Value(u64) align(64),
+
+    // MPSC TX 环形队列控制指针 (App -> Daemon)
+    tx_write_index: std.atomic.Value(u64) align(64),
+    tx_read_index: std.atomic.Value(u64) align(64),
+
+    ring_capacity: u32 align(64),
     ring_mask: u32,
-    alloc_lock: std.atomic.Value(bool),
+
+    // 分配锁
+    alloc_lock: std.atomic.Value(bool) align(64),
     free_stack_top: u32,
 };
 
 const ShmSlot = extern struct {
-    sequence: std.atomic.Value(u64),
+    sequence: std.atomic.Value(u64) align(64),
     desc: ShmDescriptor,
 };
 
@@ -212,7 +222,8 @@ const ShmSlot = extern struct {
 // 全局状态
 // ============================================================================
 
-var is_initialized = std.atomic.Value(bool).init(false);
+const InitState = enum(u8) { uninit = 0, initing = 1, ready = 2, failed = 3 };
+var init_state = std.atomic.Value(u8).init(@intFromEnum(InitState.uninit));
 var uds_fd: i32 = -1;
 var uds_async_fd: i32 = -1;
 var control_mutex = Mutex{};
@@ -242,6 +253,8 @@ const Connection = struct {
 
 var conns_mutex = Mutex{};
 var conns = std.AutoHashMap(u64, *Connection).init(std.heap.c_allocator);
+var pending_rx_mutex = Mutex{};
+var pending_rx = std.AutoHashMap(u64, std.ArrayList(ShmDescriptor)).init(std.heap.c_allocator);
 
 // Worker thread events
 const WorkerState = struct {
@@ -326,7 +339,18 @@ pub fn getQueueCount(allocator: std.mem.Allocator) usize {
 
 /// 初始化运行时
 pub fn initRuntime() void {
-    if (is_initialized.swap(true, .seq_cst)) return;
+    const state = @as(InitState, @enumFromInt(init_state.load(.acquire)));
+    if (state == .ready) return;
+    if (state == .failed) std.process.exit(1);
+    if (init_state.cmpxchgStrong(@intFromEnum(InitState.uninit), @intFromEnum(InitState.initing), .acq_rel, .acquire)) |observed| {
+        switch (@as(InitState, @enumFromInt(observed))) {
+            .ready => return,
+            .failed => std.process.exit(1),
+            .initing => while (@as(InitState, @enumFromInt(init_state.load(.acquire))) == .initing) std.Thread.yield() catch {},
+            .uninit => {},
+        }
+        return;
+    }
 
     // Load worker count
     g_worker_count = getWorkersCount(std.heap.c_allocator);
@@ -459,6 +483,7 @@ pub fn initRuntime() void {
     g_buffer_count = buffer_count;
     g_buffer_size = header_ptr.buffer_size;
 
+    init_state.store(@intFromEnum(InitState.ready), .release);
     std.log.info("SDK client initialized successfully with pool_size={} MB, buffers={d}", .{ resp.pool_size / (1024 * 1024), buffer_count });
 
     // 后台线程持续读取 zlstackd 通过 UDS 推送的 async_event 消息，
@@ -466,18 +491,15 @@ pub fn initRuntime() void {
     // accept_ready / connected / closed 永远到不了 zlwebserver。
     const reader = std.Thread.spawn(.{}, udsAsyncEventLoop, .{}) catch |err| {
         std.log.err("initRuntime: spawn udsAsyncEventLoop failed: {any}", .{err});
+        init_state.store(@intFromEnum(InitState.failed), .release);
         return;
     };
     reader.detach();
 }
 
-// Drain async_event notifications from the UDS control socket and enqueue them on
-// the matching worker's event_queue. Without this loop, zlstackd's forwardShmTraffic
-// sendAsyncEvent calls would never be observed by zlwebserver, so accept/connected
-// events would silently disappear and the HTTP path would never start.
 fn udsAsyncEventLoop() void {
     // 等待 async 通道 fd 就绪
-    while (!is_initialized.load(.acquire)) {
+    while (@as(InitState, @enumFromInt(init_state.load(.acquire))) == .initing) {
         _ = std.os.linux.nanosleep(&.{ .sec = 0, .nsec = 1 * std.time.ns_per_ms }, null);
     }
     // 再多等一拍确保 initRuntime 完成 uds_async_fd 设置
@@ -487,34 +509,39 @@ fn udsAsyncEventLoop() void {
         wait_count += 1;
     }
     if (uds_async_fd == -1) {
-        std.log.err("udsAsyncEventLoop: uds_async_fd never set, aborting", .{});
+        std.debug.print("udsAsyncEventLoop: uds_async_fd never set, aborting\n", .{});
         return;
     }
-    std.log.info("udsAsyncEventLoop: starting on fd={}", .{uds_async_fd});
+    std.debug.print("udsAsyncEventLoop: starting on fd={}\n", .{uds_async_fd});
 
-    while (is_initialized.load(.acquire)) {
+    while (@as(InitState, @enumFromInt(init_state.load(.acquire))) == .ready) {
         var header: IpcHeader = undefined;
-        const hdr_n = std.os.linux.read(uds_async_fd, std.mem.asBytes(&header), @sizeOf(IpcHeader));
-        if (hdr_n <= 0) {
-            if (hdr_n == -1) {
-                const e = std.os.linux.errno(hdr_n);
+        const rc = std.os.linux.read(uds_async_fd, std.mem.asBytes(&header), @sizeOf(IpcHeader));
+        const signed_rc = @as(isize, @bitCast(rc));
+        if (signed_rc <= 0) {
+            if (signed_rc < 0) {
+                const e = std.os.linux.errno(rc);
                 if (e != .AGAIN and e != .INTR) {
-                    std.log.warn("udsAsyncEventLoop: read header failed errno={any}", .{e});
+                    std.debug.print("udsAsyncEventLoop: read header failed errno={any}\n", .{e});
                 }
+            } else {
+                std.debug.print("udsAsyncEventLoop: read header returned 0 (EOF/Connection closed by peer)\n", .{});
+                _ = std.os.linux.nanosleep(&.{ .sec = 1, .nsec = 0 }, null);
             }
             _ = std.os.linux.nanosleep(&.{ .sec = 0, .nsec = 5 * std.time.ns_per_ms }, null);
             continue;
         }
-        if (hdr_n != @sizeOf(IpcHeader)) {
-            std.log.warn("udsAsyncEventLoop: short header read {} / {}", .{ hdr_n, @sizeOf(IpcHeader) });
+        if (@as(usize, @intCast(signed_rc)) != @sizeOf(IpcHeader)) {
+            std.debug.print("udsAsyncEventLoop: short header read {} / {}\n", .{ signed_rc, @sizeOf(IpcHeader) });
             continue;
         }
         if (header.magic != 0x5A4C5354) {
-            std.log.warn("udsAsyncEventLoop: bad magic={x} raw_header_bytes={x}", .{ header.magic, std.mem.asBytes(&header) });
+            std.debug.print("udsAsyncEventLoop: bad magic={x} raw_header_bytes={x}\n", .{ header.magic, std.mem.asBytes(&header) });
             continue;
         }
 
         if (header.msg_type != .async_event) {
+            std.debug.print("udsAsyncEventLoop: non-async message type={any} len={}\n", .{ header.msg_type, header.len });
             // async 通道理论上只承载 async_event；其它消息丢弃
             if (header.len > 0) {
                 var discard: [256]u8 = undefined;
@@ -522,17 +549,25 @@ fn udsAsyncEventLoop() void {
                 while (left > 0) {
                     const want = @min(discard.len, left);
                     const k = std.os.linux.read(uds_async_fd, &discard, want);
-                    if (k <= 0) break;
-                    left -= @intCast(k);
+                    const signed_k = @as(isize, @bitCast(k));
+                    if (signed_k <= 0) break;
+                    left -= @as(usize, @intCast(signed_k));
                 }
             }
             continue;
         }
 
-        if (header.len < @sizeOf(AsyncEvent)) continue;
+        if (header.len < @sizeOf(AsyncEvent)) {
+            std.debug.print("udsAsyncEventLoop: header.len={} < sizeOf(AsyncEvent)={}\n", .{ header.len, @sizeOf(AsyncEvent) });
+            continue;
+        }
         var async: AsyncEvent = undefined;
         const body_n = std.os.linux.read(uds_async_fd, std.mem.asBytes(&async), @sizeOf(AsyncEvent));
-        if (body_n != @sizeOf(AsyncEvent)) continue;
+        const signed_body_n = @as(isize, @bitCast(body_n));
+        if (signed_body_n != @sizeOf(AsyncEvent)) {
+            std.debug.print("udsAsyncEventLoop: short body read {} / {}\n", .{ signed_body_n, @sizeOf(AsyncEvent) });
+            continue;
+        }
 
         const event_type: EventType = switch (async.event_type) {
             .accept_ready => .accept_ready,
@@ -550,13 +585,16 @@ fn udsAsyncEventLoop() void {
         else
             decodeShard(async.handle) % g_worker_count;
 
-        if (async.event_type == .send_ready) {
-            std.log.info("ZLCORE udsAsyncEventLoop: send_ready handle={} -> worker={}", .{ async.handle, target_worker });
-        }
+        std.debug.print("udsAsyncEventLoop: recv async_event typ={any} handle={} -> worker={} is_accept={}\n", .{ event_type, async.handle, target_worker, is_accept });
 
         const ws = &g_worker_states[target_worker];
+        std.debug.print("udsAsyncEventLoop: ws ptr={*}\n", .{ws});
         ws.mutex.lock();
-        ws.event_queue.ensureTotalCapacity(std.heap.c_allocator, ws.event_queue.items.len + 1) catch {};
+        std.debug.print("udsAsyncEventLoop: locked\n", .{});
+        ws.event_queue.ensureTotalCapacity(std.heap.c_allocator, ws.event_queue.items.len + 1) catch |err| {
+            std.debug.print("udsAsyncEventLoop: ensureTotalCapacity failed: {any}\n", .{err});
+        };
+        std.debug.print("udsAsyncEventLoop: capacity_ensured\n", .{});
         ws.event_queue.appendAssumeCapacity(.{
             .typ = event_type,
             .conn_id = if (is_accept) null else async.handle,
@@ -564,7 +602,9 @@ fn udsAsyncEventLoop() void {
             .data = null,
             .data_len = 0,
         });
+        std.debug.print("udsAsyncEventLoop: appended\n", .{});
         ws.mutex.unlock();
+        std.debug.print("udsAsyncEventLoop: unlocked\n", .{});
         std.log.debug("ZLCORE async_event: typ={any} handle={} -> worker={}", .{ event_type, async.handle, target_worker });
     }
 }
@@ -573,7 +613,14 @@ fn writeAll(fd: i32, data: []const u8) void {
     var pos: usize = 0;
     while (pos < data.len) {
         const n = std.os.linux.write(fd, data[pos..].ptr, data[pos..].len);
-        pos += @intCast(n);
+        const signed_rc = @as(isize, @bitCast(n));
+        if (signed_rc < 0) {
+            const err = std.os.linux.errno(n);
+            if (err == .INTR or err == .AGAIN) continue;
+            std.log.err("writeAll: write failed errno={any}", .{err});
+            std.process.exit(1);
+        }
+        pos += @as(usize, @intCast(signed_rc));
     }
 }
 
@@ -581,11 +628,18 @@ fn readExact(fd: i32, buf: []u8) void {
     var pos: usize = 0;
     while (pos < buf.len) {
         const n = std.os.linux.read(fd, buf[pos..].ptr, buf[pos..].len);
-        if (n == 0) {
+        const signed_rc = @as(isize, @bitCast(n));
+        if (signed_rc < 0) {
+            const err = std.os.linux.errno(n);
+            if (err == .INTR or err == .AGAIN) continue;
+            std.log.err("readExact: read failed errno={any}", .{err});
+            std.process.exit(1);
+        }
+        if (signed_rc == 0) {
             std.log.err("readExact: unexpected EOF", .{});
             std.process.exit(1);
         }
-        pos += @intCast(n);
+        pos += @as(usize, @intCast(signed_rc));
     }
 }
 
@@ -598,9 +652,104 @@ fn sendIpcRequest(fd: i32, comptime Req: type, msg_type: IpcMsgType, req: Req) v
     writeAll(fd, std.mem.asBytes(&req));
 }
 
+fn appendPendingRx(conn_id: u64, desc: ShmDescriptor) void {
+    pending_rx_mutex.lock();
+    defer pending_rx_mutex.unlock();
+
+    const gop = pending_rx.getOrPut(conn_id) catch {
+        std.log.warn("ZLCORE appendPendingRx: getOrPut failed conn_id={}", .{conn_id});
+        zlstack_buf_release(@ptrFromInt(desc.buf_index));
+        return;
+    };
+    if (!gop.found_existing) {
+        gop.value_ptr.* = std.ArrayList(ShmDescriptor).initCapacity(std.heap.c_allocator, 0) catch {
+            std.log.warn("ZLCORE appendPendingRx: init list failed conn_id={}", .{conn_id});
+            zlstack_buf_release(@ptrFromInt(desc.buf_index));
+            return;
+        };
+    }
+    gop.value_ptr.append(std.heap.c_allocator, desc) catch {
+        std.log.warn("ZLCORE appendPendingRx: append failed conn_id={}", .{conn_id});
+        zlstack_buf_release(@ptrFromInt(desc.buf_index));
+    };
+}
+
+fn replayPendingRxForConn(conn_id: u64) void {
+    pending_rx_mutex.lock();
+    defer pending_rx_mutex.unlock();
+
+    var entry = pending_rx.fetchRemove(conn_id) orelse return;
+    defer entry.value.deinit(std.heap.c_allocator);
+
+    conns_mutex.lock();
+    defer conns_mutex.unlock();
+
+    const conn = conns.get(conn_id) orelse {
+        for (entry.value.items) |desc| {
+            zlstack_buf_release(@ptrFromInt(desc.buf_index));
+        }
+        return;
+    };
+
+    conn.mutex.lock();
+    defer conn.mutex.unlock();
+
+    conn.rx_descs.ensureTotalCapacity(std.heap.c_allocator, conn.rx_descs.items.len + entry.value.items.len) catch {
+        for (entry.value.items) |desc| {
+            zlstack_buf_release(@ptrFromInt(desc.buf_index));
+        }
+        return;
+    };
+
+    for (entry.value.items) |desc| {
+        conn.rx_descs.appendAssumeCapacity(desc);
+    }
+}
+
 fn recvIpcResponse(fd: i32, comptime Resp: type) Resp {
+    return recvIpcResponseWithFds(fd, Resp, null, null);
+}
+
+fn recvIpcResponseWithFds(fd: i32, comptime Resp: type, rx_fd_out: ?*i32, tx_fd_out: ?*i32) Resp {
     var header_bytes: [@sizeOf(IpcHeader)]u8 = undefined;
-    readExact(fd, &header_bytes);
+    var resp_bytes: [@sizeOf(Resp)]u8 = undefined;
+    var control_buf: [128]u8 align(@alignOf(std.os.linux.cmsghdr)) = undefined;
+    @memset(control_buf[0..], 0);
+
+    var iov = [2]std.posix.iovec{
+        .{ .base = @ptrCast(&header_bytes), .len = @sizeOf(IpcHeader) },
+        .{ .base = @ptrCast(&resp_bytes), .len = @sizeOf(Resp) },
+    };
+
+    var msg = std.os.linux.msghdr{
+        .name = null,
+        .namelen = 0,
+        .iov = &iov,
+        .iovlen = 2,
+        .control = &control_buf[0],
+        .controllen = control_buf.len,
+        .flags = 0,
+    };
+
+    const rc = std.os.linux.syscall3(std.os.linux.SYS.recvmsg, @intCast(fd), @intFromPtr(&msg), 0);
+    const signed_rc = @as(isize, @bitCast(rc));
+    if (signed_rc < 0) {
+        const err = std.os.linux.errno(rc);
+        std.log.err("ZLCORE recvIpcResponse recvmsg failed err={any}", .{err});
+        std.process.exit(1);
+    }
+
+    const total_read: usize = @intCast(signed_rc);
+    if (total_read < @sizeOf(IpcHeader)) {
+        readExact(fd, header_bytes[total_read..]);
+        readExact(fd, &resp_bytes);
+    } else {
+        const body_read = @min(total_read - @sizeOf(IpcHeader), @sizeOf(Resp));
+        if (body_read < @sizeOf(Resp)) {
+            readExact(fd, resp_bytes[body_read..]);
+        }
+    }
+
     const header_ptr: *align(1) const IpcHeader = @ptrCast(&header_bytes);
     const header = header_ptr.*;
     if (header.magic != 0x5A4C5354) {
@@ -610,8 +759,19 @@ fn recvIpcResponse(fd: i32, comptime Resp: type) Resp {
     if (header.len != @sizeOf(Resp)) {
         std.log.warn("ZLCORE recvIpcResponse size mismatch type={s} header_len={} expected={}", .{ @typeName(Resp), header.len, @sizeOf(Resp) });
     }
-    var resp_bytes: [@sizeOf(Resp)]u8 = undefined;
-    readExact(fd, &resp_bytes);
+
+    if (rx_fd_out != null or tx_fd_out != null) {
+        const cmsg: *align(1) const std.os.linux.cmsghdr = @ptrCast(&control_buf[0]);
+        if (cmsg.len >= @sizeOf(std.os.linux.cmsghdr) + 2 * @sizeOf(i32) and cmsg.level == std.os.linux.SOL.SOCKET and cmsg.type == 1) {
+            const fd_ptr: [*]const i32 = @ptrCast(@alignCast(&control_buf[@sizeOf(std.os.linux.cmsghdr)]));
+            if (rx_fd_out) |out| out.* = fd_ptr[0];
+            if (tx_fd_out) |out| out.* = fd_ptr[1];
+        } else {
+            if (rx_fd_out) |out| out.* = -1;
+            if (tx_fd_out) |out| out.* = -1;
+        }
+    }
+
     std.log.debug("ZLCORE recvIpcResponse type={s} size={d} raw={x}", .{ @typeName(Resp), @sizeOf(Resp), resp_bytes });
     const resp_ptr: *align(1) const Resp = @ptrCast(&resp_bytes);
     return resp_ptr.*;
@@ -660,7 +820,22 @@ pub fn listen(port: u16) !u64 {
 }
 
 pub fn listenOnAllShards(port: u16) !void {
-    _ = try listen(port);
+    initRuntime();
+
+    control_mutex.lock();
+    defer control_mutex.unlock();
+
+    const req = BindPortReq{ .port = port };
+    sendIpcRequest(uds_fd, BindPortReq, .bind_port_all, req);
+    const resp: BindPortResp = recvIpcResponse(uds_fd, BindPortResp);
+
+    if (resp.status != 0) {
+        std.log.err("ZLCORE listenOnAllShards: bind_port_all resp.status={d}", .{resp.status});
+        return mapIpcError(resp.status);
+    }
+
+    // Broadcast listen does not produce a single stable listener handle.
+    // The app receives listener_id from accept_ready events.
 }
 
 pub fn accept(listener_id: u64) !u64 {
@@ -673,7 +848,9 @@ pub fn accept(listener_id: u64) !u64 {
 
     const req = AcceptConnReq{ .listener_id = listener_id };
     sendIpcRequest(uds_fd, AcceptConnReq, .accept_conn, req);
-    const resp: AcceptConnResp = recvIpcResponse(uds_fd, AcceptConnResp);
+    var rx_fd: i32 = -1;
+    var tx_fd: i32 = -1;
+    const resp: AcceptConnResp = recvIpcResponseWithFds(uds_fd, AcceptConnResp, &rx_fd, &tx_fd);
     if (resp.status != 0) return mapIpcError(resp.status);
 
     conns_mutex.lock();
@@ -683,13 +860,17 @@ pub fn accept(listener_id: u64) !u64 {
     conn.* = .{
         .conn_id = resp.conn_id,
         .state = .connected,
-        .rx_eventfd = -1, // TODO: get from IPC response
-        .tx_eventfd = -1,
+        .rx_eventfd = rx_fd,
+        .tx_eventfd = tx_fd,
         .partial_desc = null,
         .rx_descs = std.ArrayList(ShmDescriptor).initCapacity(std.heap.c_allocator, 0) catch unreachable,
         .mutex = .{},
     };
+    if (rx_fd < 0 or tx_fd < 0) {
+        std.log.warn("ZLCORE accept: missing eventfds for conn_id={} rx_fd={} tx_fd={}", .{ resp.conn_id, rx_fd, tx_fd });
+    }
     try conns.put(resp.conn_id, conn);
+    replayPendingRxForConn(resp.conn_id);
 
     return resp.conn_id;
 }
@@ -736,20 +917,35 @@ pub fn send(conn_id: u64, buf: []const u8) !usize {
 
     if (conn.state == .closed) return error.ConnectionResetByPeer;
 
-    // Use extern function for buffer allocation
-    const buf_ptr = zlstack_buf_alloc() orelse {
-        return error.WouldBlock;
+    // Allocate buffer from SHM free_stack directly (works in both daemon and client process)
+    const header = g_pool_header orelse return error.WouldBlock;
+    const free_stack = g_free_stack orelse return error.WouldBlock;
+    const buffers = g_buffers orelse return error.WouldBlock;
+
+    // Spin-lock to allocate a buffer index from the shared free stack
+    while (header.alloc_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
+    }
+    const buf_idx: u32 = blk: {
+        if (header.free_stack_top == 0) {
+            header.alloc_lock.store(false, .release);
+            return error.WouldBlock;
+        }
+        header.free_stack_top -= 1;
+        const idx = free_stack[header.free_stack_top];
+        header.alloc_lock.store(false, .release);
+        break :blk idx;
     };
 
-    // Copy data to buffer
-    const buf_idx = @intFromPtr(buf_ptr);
-    const slice = if (g_buffers) |buffers| buffers[buf_idx * g_buffer_size .. buf_idx * g_buffer_size + g_buffer_size] else return error.WouldBlock;
+    // Copy data into the SHM buffer
+    const buf_offset = @as(usize, buf_idx) * @as(usize, g_buffer_size);
+    const slice = buffers[buf_offset .. buf_offset + g_buffer_size];
     const write_len = @min(slice.len, buf.len);
     @memcpy(slice[0..write_len], buf[0..write_len]);
 
     const desc = ShmDescriptor{
         .conn_id = conn_id,
-        .buf_index = @intCast(buf_idx),
+        .buf_index = buf_idx,
         .offset = 0,
         .len = @intCast(write_len),
         .flags = 0,
@@ -757,9 +953,19 @@ pub fn send(conn_id: u64, buf: []const u8) !usize {
 
     // Push to TX ring
     if (!txPush(desc)) {
-        zlstack_buf_release(buf_ptr);
+        // Release buffer back to free_stack on TX ring full
+        while (header.alloc_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+        if (header.free_stack_top < header.buffer_count) {
+            free_stack[header.free_stack_top] = buf_idx;
+            header.free_stack_top += 1;
+        }
+        header.alloc_lock.store(false, .release);
         return error.WouldBlock;
     }
+
+    std.log.info("socket.send: conn_id={} buf_idx={} len={} pushed to TX ring", .{ conn_id, buf_idx, write_len });
 
     const val: u64 = 1;
     if (conn.tx_eventfd >= 0) {
@@ -912,18 +1118,35 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
 
     const ws = &g_worker_states[worker_id];
     ws.mutex.lock();
-    const current_len = ws.event_queue.items.len;
+    const initial_len = ws.event_queue.items.len;
     ws.mutex.unlock();
 
-    if (current_len > 0 or timeout_ms == 0) {
-        return current_len;
+    if (initial_len > 0 or timeout_ms == 0) {
+        return initial_len;
     }
 
-    // Use extern function for waiting
-    const count = zlstack_wait_on(worker_id, timeout_ms);
-    _ = drainRxRing();
+    var elapsed_ms: i32 = 0;
+    const poll_interval_ns = 100_000; // 100 微秒
+    while (true) {
+        _ = drainRxRing();
 
-    return count;
+        ws.mutex.lock();
+        const current_len = ws.event_queue.items.len;
+        ws.mutex.unlock();
+
+        if (current_len > 0) {
+            return current_len;
+        }
+
+        if (timeout_ms >= 0 and elapsed_ms >= timeout_ms) {
+            return 0;
+        }
+
+        _ = std.os.linux.nanosleep(&.{ .sec = 0, .nsec = poll_interval_ns }, null);
+
+        // 粗略累加时间，每 10 次 100微秒的 nanosleep 约为 1 毫秒
+        elapsed_ms += 1;
+    }
 }
 
 pub fn driveOnce() !usize {
@@ -945,19 +1168,21 @@ pub fn reapOn(worker_id: u16) ?SocketEvent {
     // 1. 先从 zlstack 完成事件队列获取事件（connected/recv_ready/send_ready/closed）
     //    zlstack_reap_on 返回 sentinel (conn_id=0, listener_id=0) 表示无事件
     {
-        const c_ev = zlstack_reap_on(worker_id);
-        if (c_ev.conn_id != 0 or c_ev.listener_id != 0) {
-            const ev = SocketEvent{
-                .typ = c_ev.typ,
-                .conn_id = c_ev.conn_id,
-                .listener_id = c_ev.listener_id,
-                .data = if (c_ev.data_ptr) |ptr| @as([*]const u8, @ptrCast(ptr))[0..c_ev.data_len] else null,
-                .data_len = @intCast(c_ev.data_len),
-            };
-            std.log.debug("reapOn: zlstack event worker={} typ={any} conn_id={?} listener_id={?}", .{
-                worker_id, ev.typ, ev.conn_id, ev.listener_id,
-            });
-            return ev;
+        if (__zlstack_runtime_ready()) {
+            const c_ev = zlstack_reap_on(worker_id);
+            if (c_ev.conn_id != 0 or c_ev.listener_id != 0) {
+                const ev = SocketEvent{
+                    .typ = c_ev.typ,
+                    .conn_id = c_ev.conn_id,
+                    .listener_id = c_ev.listener_id,
+                    .data = if (c_ev.data_ptr) |ptr| @as([*]const u8, @ptrCast(ptr))[0..c_ev.data_len] else null,
+                    .data_len = @intCast(c_ev.data_len),
+                };
+                std.log.debug("reapOn: zlstack event worker={} typ={any} conn_id={?} listener_id={?}", .{
+                    worker_id, ev.typ, ev.conn_id, ev.listener_id,
+                });
+                return ev;
+            }
         }
     }
 
@@ -965,7 +1190,13 @@ pub fn reapOn(worker_id: u16) ?SocketEvent {
     const ws = &g_worker_states[worker_id];
     ws.mutex.lock();
     defer ws.mutex.unlock();
-    return if (ws.event_queue.items.len > 0) ws.event_queue.orderedRemove(0) else null;
+    std.debug.print("reapOn: worker_id={} ws ptr={*} len={}\n", .{ worker_id, ws, ws.event_queue.items.len });
+    if (ws.event_queue.items.len > 0) {
+        const ev = ws.event_queue.orderedRemove(0);
+        std.debug.print("reapOn: returning event typ={any} conn_id={?} listener_id={?}\n", .{ ev.typ, ev.conn_id, ev.listener_id });
+        return ev;
+    }
+    return null;
 }
 
 pub fn reapOnBatch(worker_id: u16, out: []SocketEvent) usize {
@@ -973,7 +1204,11 @@ pub fn reapOnBatch(worker_id: u16, out: []SocketEvent) usize {
 
     // 1. 先从 zlstack 完成事件队列批量获取事件
     var c_scratch: [64]C_SocketEvent = undefined;
-    const c_count = zlstack_reap_on_batch(worker_id, &c_scratch, @min(out.len, c_scratch.len));
+    const c_count = if (__zlstack_runtime_ready())
+        zlstack_reap_on_batch(worker_id, &c_scratch, @min(out.len, c_scratch.len))
+    else
+        0;
+
     if (c_count > 0) {
         for (c_scratch[0..c_count], out[0..c_count]) |c_ev, *ev| {
             ev.* = .{
@@ -1211,7 +1446,7 @@ fn poolRxPop(out_desc: *ShmDescriptor) bool {
 }
 
 fn drainRxRing() usize {
-    if (!is_initialized.load(.acquire)) return 0;
+    if (@as(InitState, @enumFromInt(init_state.load(.acquire))) != .ready) return 0;
 
     var count: usize = 0;
     var desc: ShmDescriptor = undefined;
@@ -1253,7 +1488,11 @@ fn drainRxRing() usize {
             });
             ws.mutex.unlock();
         } else {
-            zlstack_buf_release(@ptrFromInt(desc.buf_index));
+            if (desc.len > 0 and desc.flags == 0) {
+                appendPendingRx(desc.conn_id, desc);
+            } else {
+                zlstack_buf_release(@ptrFromInt(desc.buf_index));
+            }
         }
     }
     return count;
