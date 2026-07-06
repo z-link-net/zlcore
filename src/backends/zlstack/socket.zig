@@ -118,6 +118,7 @@ const IpcMsgType = enum(u8) {
     async_event = 6,
     register_async = 7,
     bind_port_all = 8,
+    register_worker = 9,
 };
 
 // IPC 消息头部（v1 ABI 内部类型，非公开 API）
@@ -400,6 +401,8 @@ pub fn initRuntime() void {
         std.log.err("initRuntime: register app failed, status: {d}", .{resp.status});
         std.process.exit(1);
     }
+
+    std.log.err("initRuntime SUCCESS: uds_fd={} uds_async_fd={} worker_count={}", .{ uds_fd, uds_async_fd, g_worker_count });
 
     // === 第二条 UDS 连接：专用 async_event 通道 ===
     // 关键：sync 控制面流量与 worker sendAsyncEvent 不能共用同一 fd，
@@ -778,8 +781,24 @@ fn recvIpcResponseWithFds(fd: i32, comptime Resp: type, rx_fd_out: ?*i32, tx_fd_
 }
 
 pub fn registerWorker(config: WorkerConfig) !u32 {
-    _ = config;
-    return 0;
+    control_mutex.lock();
+    defer control_mutex.unlock();
+
+    const req = zabi.ipc.RegisterWorkerReq{
+        .worker_id = config.worker_id,
+        .numa_node = config.numa_node,
+        .cpu_id = config.cpu_id,
+    };
+
+    sendIpcRequest(uds_fd, zabi.ipc.RegisterWorkerReq, .register_worker, req);
+    const resp: zabi.ipc.RegisterWorkerResp = recvIpcResponse(uds_fd, zabi.ipc.RegisterWorkerResp);
+
+    if (resp.status != 0) {
+        std.log.err("registerWorker: IPC failed, status={d}", .{resp.status});
+        return 0;
+    }
+
+    return resp.queue_id;
 }
 
 pub fn unregisterWorker(queue_id: u32) void {
@@ -820,6 +839,7 @@ pub fn listen(port: u16) !u64 {
 }
 
 pub fn listenOnAllShards(port: u16) !void {
+    std.log.err("listenOnAllShards ENTRY: port={} uds_fd={}", .{ port, uds_fd });
     initRuntime();
 
     control_mutex.lock();
@@ -829,10 +849,14 @@ pub fn listenOnAllShards(port: u16) !void {
     sendIpcRequest(uds_fd, BindPortReq, .bind_port_all, req);
     const resp: BindPortResp = recvIpcResponse(uds_fd, BindPortResp);
 
+    std.log.err("listenOnAllShards RESP: port={} status={} listener_id={}", .{ port, resp.status, resp.listener_id });
+
     if (resp.status != 0) {
         std.log.err("ZLCORE listenOnAllShards: bind_port_all resp.status={d}", .{resp.status});
         return mapIpcError(resp.status);
     }
+
+    std.log.err("listenOnAllShards SUCCESS: port={} listener_id={}", .{ port, resp.listener_id });
 
     // Broadcast listen does not produce a single stable listener handle.
     // The app receives listener_id from accept_ready events.
@@ -1125,6 +1149,9 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
         return initial_len;
     }
 
+    // zlwebserver 进程不持有 zlstack runtime，不能直接调用 zlstack_wait_on
+    // zlstackd 进程会独立驱动 backend.poll()
+    // zlwebserver 只需等待共享内存 ring 中的事件
     var elapsed_ms: i32 = 0;
     const poll_interval_ns = 100_000; // 100 微秒
     while (true) {
@@ -1144,7 +1171,6 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
 
         _ = std.os.linux.nanosleep(&.{ .sec = 0, .nsec = poll_interval_ns }, null);
 
-        // 粗略累加时间，每 10 次 100微秒的 nanosleep 约为 1 毫秒
         elapsed_ms += 1;
     }
 }
@@ -1190,10 +1216,10 @@ pub fn reapOn(worker_id: u16) ?SocketEvent {
     const ws = &g_worker_states[worker_id];
     ws.mutex.lock();
     defer ws.mutex.unlock();
-    std.debug.print("reapOn: worker_id={} ws ptr={*} len={}\n", .{ worker_id, ws, ws.event_queue.items.len });
+    // 移除高频 debug.print，仅在异常情况输出
     if (ws.event_queue.items.len > 0) {
         const ev = ws.event_queue.orderedRemove(0);
-        std.debug.print("reapOn: returning event typ={any} conn_id={?} listener_id={?}\n", .{ ev.typ, ev.conn_id, ev.listener_id });
+        std.log.info("reapOn: worker_id={} event typ={any} conn_id={?} listener_id={?}", .{ worker_id, ev.typ, ev.conn_id, ev.listener_id });
         return ev;
     }
     return null;
