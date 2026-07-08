@@ -328,14 +328,34 @@ pub fn getWorkersCount(allocator: std.mem.Allocator) usize {
     return 1;
 }
 
-pub fn getQueueCount(allocator: std.mem.Allocator) usize {
-    if (std.c.getenv("ZLSTACK_QUEUES")) |q_str| {
-        return std.fmt.parseInt(usize, std.mem.span(q_str), 10) catch 1;
+fn connectUnixStream(path: []const u8) !i32 {
+    const fd_raw = std.os.linux.socket(std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM, 0);
+    const signed_fd = @as(isize, @bitCast(fd_raw));
+    if (signed_fd < 0) return error.SocketCreateFailed;
+    const fd: i32 = @intCast(signed_fd);
+
+    var addr = std.os.linux.sockaddr.un{
+        .path = undefined,
+    };
+    @memcpy(addr.path[0..path.len], path);
+    addr.path[path.len] = 0;
+
+    const connect_rc = std.os.linux.connect(fd, @ptrCast(&addr), @sizeOf(std.os.linux.sockaddr.un));
+    if (std.os.linux.errno(connect_rc) != .SUCCESS) {
+        _ = std.os.linux.close(fd);
+        return error.SocketConnectFailed;
     }
-    if (readCountFromConfig(allocator, "af_xdp", "queue_count")) |count| {
-        return count;
-    }
-    return 1;
+
+    return fd;
+}
+
+fn registerAppOnFd(fd: i32, msg_type: IpcMsgType, pid: i32, worker_count: u32) !RegisterAppResp {
+    const req = RegisterAppReq{
+        .pid = pid,
+        .worker_count = worker_count,
+    };
+    sendIpcRequest(fd, RegisterAppReq, msg_type, req);
+    return recvIpcResponse(fd, RegisterAppResp);
 }
 
 /// 初始化运行时
@@ -365,37 +385,19 @@ pub fn initRuntime() void {
     }
 
     // Connect to UDS Socket
-    const fd_raw = std.os.linux.socket(std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM, 0);
-    const signed_fd = @as(isize, @bitCast(fd_raw));
-    if (signed_fd < 0) {
-        std.log.err("initRuntime: socket create failed", .{});
+    uds_fd = connectUnixStream("/var/run/zlstack.sock") catch |err| {
+        std.log.err("initRuntime: connect to zlstackd failed: {any}", .{err});
         std.process.exit(1);
-    }
-    uds_fd = @intCast(signed_fd);
-
-    var addr = std.os.linux.sockaddr.un{
-        .path = undefined,
     };
-    const path = "/var/run/zlstack.sock";
-    @memcpy(addr.path[0..path.len], path);
-    addr.path[path.len] = 0;
-
-    const connect_rc = std.os.linux.connect(uds_fd, @ptrCast(&addr), @sizeOf(std.os.linux.sockaddr.un));
-    if (std.os.linux.errno(connect_rc) != .SUCCESS) {
-        std.log.err("initRuntime: connect to zlstackd failed, path: {s}", .{path});
-        std.process.exit(1);
-    }
 
     // Register application via UDS IPC
     control_mutex.lock();
     defer control_mutex.unlock();
 
-    const req = RegisterAppReq{
-        .pid = std.os.linux.getpid(),
-        .worker_count = @intCast(g_worker_count),
+    const resp = registerAppOnFd(uds_fd, .register_app, std.os.linux.getpid(), @intCast(g_worker_count)) catch |err| {
+        std.log.err("initRuntime: register app failed: {any}", .{err});
+        std.process.exit(1);
     };
-    sendIpcRequest(uds_fd, RegisterAppReq, .register_app, req);
-    const resp: RegisterAppResp = recvIpcResponse(uds_fd, RegisterAppResp);
 
     if (resp.status != 0) {
         std.log.err("initRuntime: register app failed, status: {d}", .{resp.status});
@@ -409,30 +411,21 @@ pub fn initRuntime() void {
     // 否则两个 reader (main thread & udsAsyncEventLoop) 会从同一 socket 抢字节，
     // 导致 sync 响应与 async_event 互相错位。
     {
-        const fd_raw2 = std.os.linux.socket(std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM, 0);
-        const signed_fd2 = @as(isize, @bitCast(fd_raw2));
-        if (signed_fd2 < 0) {
-            std.log.err("initRuntime: async socket create failed", .{});
+        uds_async_fd = connectUnixStream("/var/run/zlstack.sock") catch |err| {
+            std.log.err("initRuntime: async connect to zlstackd failed: {any}", .{err});
             std.process.exit(1);
-        }
-        uds_async_fd = @intCast(signed_fd2);
-        const connect_rc2 = std.os.linux.connect(uds_async_fd, @ptrCast(&addr), @sizeOf(std.os.linux.sockaddr.un));
-        if (std.os.linux.errno(connect_rc2) != .SUCCESS) {
-            std.log.err("initRuntime: async connect to zlstackd failed", .{});
-            std.process.exit(1);
-        }
-        const async_req = RegisterAppReq{
-            .pid = std.os.linux.getpid(),
-            .worker_count = 0,
         };
-        sendIpcRequest(uds_async_fd, RegisterAppReq, .register_async, async_req);
-        const async_resp: RegisterAppResp = recvIpcResponse(uds_async_fd, RegisterAppResp);
+        const async_resp = registerAppOnFd(uds_async_fd, .register_async, std.os.linux.getpid(), 0) catch |err| {
+            std.log.err("initRuntime: register_async failed: {any}", .{err});
+            std.process.exit(1);
+        };
         if (async_resp.status != 0) {
             std.log.err("initRuntime: register_async failed, status: {d}", .{async_resp.status});
             std.process.exit(1);
         }
         std.log.info("initRuntime: async channel registered (fd={})", .{uds_async_fd});
     }
+
 
     // mmap the HugePage pool file
     const hugepage_path_len = std.mem.indexOfScalar(u8, &resp.hugepage_path, 0) orelse resp.hugepage_path.len;
@@ -580,35 +573,13 @@ fn udsAsyncEventLoop() void {
             .send_ready => .send_ready,
         };
 
-        // accept_ready 事件没有 conn_id，仅 listener_id；
-        // 其他事件用 handle 编码的 shard 索引路由到目标 worker。
+        // 控制面事件现在以 zlstack 完成队列为稳定落点，
+        // 这里的 async 读循环只负责兼容通道 drain，避免再把同一事件复制进 ws.event_queue。
         const is_accept = async.event_type == .accept_ready;
-        const target_worker: usize = if (is_accept)
-            0
-        else
-            decodeShard(async.handle) % g_worker_count;
+        const target_worker: usize = decodeShard(async.handle) % g_worker_count;
 
-        std.debug.print("udsAsyncEventLoop: recv async_event typ={any} handle={} -> worker={} is_accept={}\n", .{ event_type, async.handle, target_worker, is_accept });
-
-        const ws = &g_worker_states[target_worker];
-        std.debug.print("udsAsyncEventLoop: ws ptr={*}\n", .{ws});
-        ws.mutex.lock();
-        std.debug.print("udsAsyncEventLoop: locked\n", .{});
-        ws.event_queue.ensureTotalCapacity(std.heap.c_allocator, ws.event_queue.items.len + 1) catch |err| {
-            std.debug.print("udsAsyncEventLoop: ensureTotalCapacity failed: {any}\n", .{err});
-        };
-        std.debug.print("udsAsyncEventLoop: capacity_ensured\n", .{});
-        ws.event_queue.appendAssumeCapacity(.{
-            .typ = event_type,
-            .conn_id = if (is_accept) null else async.handle,
-            .listener_id = if (is_accept) async.handle else null,
-            .data = null,
-            .data_len = 0,
-        });
-        std.debug.print("udsAsyncEventLoop: appended\n", .{});
-        ws.mutex.unlock();
-        std.debug.print("udsAsyncEventLoop: unlocked\n", .{});
-        std.log.debug("ZLCORE async_event: typ={any} handle={} -> worker={}", .{ event_type, async.handle, target_worker });
+        std.debug.print("udsAsyncEventLoop: drained async_event typ={any} handle={} -> worker={} is_accept={}\n", .{ event_type, async.handle, target_worker, is_accept });
+        std.log.debug("ZLCORE async_event: drained typ={any} handle={} -> worker={}", .{ event_type, async.handle, target_worker });
     }
 }
 
@@ -661,19 +632,20 @@ fn appendPendingRx(conn_id: u64, desc: ShmDescriptor) void {
 
     const gop = pending_rx.getOrPut(conn_id) catch {
         std.log.warn("ZLCORE appendPendingRx: getOrPut failed conn_id={}", .{conn_id});
-        zlstack_buf_release(@ptrFromInt(desc.buf_index));
+        // buf_index==0 是 FIN/RST 哨兵值，不是真实 buffer，不能释放
+        if (desc.len > 0) zlstack_buf_release(@ptrFromInt(desc.buf_index));
         return;
     };
     if (!gop.found_existing) {
         gop.value_ptr.* = std.ArrayList(ShmDescriptor).initCapacity(std.heap.c_allocator, 0) catch {
             std.log.warn("ZLCORE appendPendingRx: init list failed conn_id={}", .{conn_id});
-            zlstack_buf_release(@ptrFromInt(desc.buf_index));
+            if (desc.len > 0) zlstack_buf_release(@ptrFromInt(desc.buf_index));
             return;
         };
     }
     gop.value_ptr.append(std.heap.c_allocator, desc) catch {
         std.log.warn("ZLCORE appendPendingRx: append failed conn_id={}", .{conn_id});
-        zlstack_buf_release(@ptrFromInt(desc.buf_index));
+        if (desc.len > 0) zlstack_buf_release(@ptrFromInt(desc.buf_index));
     };
 }
 
@@ -689,7 +661,8 @@ fn replayPendingRxForConn(conn_id: u64) void {
 
     const conn = conns.get(conn_id) orelse {
         for (entry.value.items) |desc| {
-            zlstack_buf_release(@ptrFromInt(desc.buf_index));
+            // buf_index==0 是 FIN/RST 哨兵值，不是真实 buffer
+            if (desc.len > 0) zlstack_buf_release(@ptrFromInt(desc.buf_index));
         }
         return;
     };
@@ -1138,41 +1111,24 @@ pub fn getStateById(conn_id: u64) ConnState {
 pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     initRuntime();
 
+    // PRIORITY FIX: zlwebserver 进程持有 zlstack runtime（通过链接时 extern 函数）
+    // 必须调用 zlstack_wait_on extern 函数以启用 SPMC fan-out 逻辑
+    // 之前的注释"zlwebserver 不持有 zlstack runtime"是错误的
+    const count = zlstack_wait_on(worker_id, timeout_ms);
+
+    // Drain local event queue after zlstack driver (兼容旧逻辑)
     _ = drainRxRing();
 
     const ws = &g_worker_states[worker_id];
     ws.mutex.lock();
-    const initial_len = ws.event_queue.items.len;
+    const local_len = ws.event_queue.items.len;
     ws.mutex.unlock();
 
-    if (initial_len > 0 or timeout_ms == 0) {
-        return initial_len;
+    if (local_len > 0) {
+        _ = global_stage_stats.completion_send_ready_calls.fetchAdd(@intCast(local_len), .monotonic);
     }
 
-    // zlwebserver 进程不持有 zlstack runtime，不能直接调用 zlstack_wait_on
-    // zlstackd 进程会独立驱动 backend.poll()
-    // zlwebserver 只需等待共享内存 ring 中的事件
-    var elapsed_ms: i32 = 0;
-    const poll_interval_ns = 100_000; // 100 微秒
-    while (true) {
-        _ = drainRxRing();
-
-        ws.mutex.lock();
-        const current_len = ws.event_queue.items.len;
-        ws.mutex.unlock();
-
-        if (current_len > 0) {
-            return current_len;
-        }
-
-        if (timeout_ms >= 0 and elapsed_ms >= timeout_ms) {
-            return 0;
-        }
-
-        _ = std.os.linux.nanosleep(&.{ .sec = 0, .nsec = poll_interval_ns }, null);
-
-        elapsed_ms += 1;
-    }
+    return count + local_len;
 }
 
 pub fn driveOnce() !usize {
@@ -1217,11 +1173,15 @@ pub fn reapOn(worker_id: u16) ?SocketEvent {
     ws.mutex.lock();
     defer ws.mutex.unlock();
     // 移除高频 debug.print，仅在异常情况输出
-    if (ws.event_queue.items.len > 0) {
-        const ev = ws.event_queue.orderedRemove(0);
-        std.log.info("reapOn: worker_id={} event typ={any} conn_id={?} listener_id={?}", .{ worker_id, ev.typ, ev.conn_id, ev.listener_id });
-        return ev;
-    }
+        if (ws.event_queue.items.len > 0) {
+            const ev = ws.event_queue.orderedRemove(0);
+            if (ev.typ == .send_ready) {
+                _ = global_stage_stats.completion_send_ready_calls.fetchAdd(1, .monotonic);
+            }
+            std.log.info("reapOn: worker_id={} event typ={any} conn_id={?} listener_id={?} qlen_before={}", .{ worker_id, ev.typ, ev.conn_id, ev.listener_id, ws.event_queue.items.len + 1 });
+            return ev;
+        }
+
     return null;
 }
 
@@ -1237,6 +1197,9 @@ pub fn reapOnBatch(worker_id: u16, out: []SocketEvent) usize {
 
     if (c_count > 0) {
         for (c_scratch[0..c_count], out[0..c_count]) |c_ev, *ev| {
+            if (c_ev.typ == .send_ready) {
+                _ = global_stage_stats.completion_send_ready_calls.fetchAdd(1, .monotonic);
+            }
             ev.* = .{
                 .typ = c_ev.typ,
                 .conn_id = c_ev.conn_id,
@@ -1514,11 +1477,10 @@ fn drainRxRing() usize {
             });
             ws.mutex.unlock();
         } else {
-            if (desc.len > 0 and desc.flags == 0) {
-                appendPendingRx(desc.conn_id, desc);
-            } else {
-                zlstack_buf_release(@ptrFromInt(desc.buf_index));
-            }
+            // 缓存孤儿帧（包括 FIN/RST），待 accept() 后在 replayPendingRxForConn 中回放。
+            // FIN/RST 帧 desc.len==0、buf_index==0（哨兵），appendPendingRx 内部已做保护。
+            // 不再直接丢弃 FIN/RST，否则 app 永远看不到连接关闭信号。
+            appendPendingRx(desc.conn_id, desc);
         }
     }
     return count;

@@ -119,7 +119,7 @@ test "SocketEvent field set matches v1 ABI contract" {
 // ============================================================================
 
 // 任何 reapOn 产出的事件都必须能通过 7 种事件类型的 SocketEvent 构造
-test "SocketEvent all 7 variants are constructible (reapOn contract)" {
+test "SocketEvent all 7 variants are constructible (control-plane contract)" {
     const cases = [_]SocketEvent{
         .{ .typ = .accept_ready, .listener_id = 1, .data = null, .data_len = 0 },
         .{ .typ = .recv_ready, .conn_id = 2, .data = "x", .data_len = 1 },
