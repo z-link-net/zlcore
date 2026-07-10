@@ -5,6 +5,16 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     const backend = b.option(enum { posix, zlstack }, "backend", "Network backend type") orelse .posix;
+    var test_filters: []const []const u8 = &.{};
+    if (b.args) |args| {
+        var index: usize = 0;
+        while (index + 1 < args.len) : (index += 1) {
+            if (std.mem.eql(u8, args[index], "--test-filter")) {
+                test_filters = args[index + 1 .. index + 2];
+                break;
+            }
+        }
+    }
 
     const options = b.addOptions();
     options.addOption(bool, "enable_zlstack", backend == .zlstack);
@@ -58,9 +68,33 @@ pub fn build(b: *std.Build) void {
 
     const main_tests = b.addTest(.{
         .root_module = lib_mod,
+        .filters = test_filters,
     });
 
     const run_main_tests = b.addRunArtifact(main_tests);
     const test_step = b.step("test", "Run library tests");
     test_step.dependOn(&run_main_tests.step);
+
+    if (backend == .zlstack) {
+        const backend_test_lib_mod = b.createModule(.{
+            .root_source_file = b.path("src/lib.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        backend_test_lib_mod.addOptions("build_options", options);
+        backend_test_lib_mod.addImport("zlstack_abi", zabi_dep.module("zlstack_abi"));
+        const backend_test_mod = b.createModule(.{
+            .root_source_file = b.path("src/backends/zlstack/socket_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        backend_test_mod.addImport("zlstack_abi", zabi_dep.module("zlstack_abi"));
+        backend_test_mod.addImport("zlcore_backend_test", backend_test_lib_mod);
+        const backend_tests = b.addTest(.{ .root_module = backend_test_mod });
+        backend_tests.filters = test_filters;
+        const run_backend_tests = b.addRunArtifact(backend_tests);
+        test_step.dependOn(&run_backend_tests.step);
+    }
 }

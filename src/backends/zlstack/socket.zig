@@ -61,19 +61,9 @@ extern fn zlstack_ipc_accept_conn(listener_id: u64) AcceptConnResp;
 extern fn zlstack_ipc_connect_req(remote_ip: u32, remote_port: u16) ConnectResp;
 extern fn zlstack_ipc_close_conn(conn_id: u64) void;
 
-// 共享内存池描述符类型（v1 ABI 内部类型，非公开 API）
-// 注意：此类型仅用于后端实现内部，不应出现在 v1 ABI 头文件中
-const ShmDescriptor = extern struct {
-    conn_id: u64,
-    buf_index: u32,
-    offset: u32,
-    len: u32,
-    flags: u32,
-
-    pub const FLAG_FIN: u32 = 1;
-    pub const FLAG_RST: u32 = 2;
-    pub const FLAG_ERR: u32 = 4;
-};
+// IPC wire types are defined by zlstack-abi.  Keep no local mirror: a mirror
+// can silently drift while the daemon and this client are upgraded separately.
+const ShmDescriptor = zabi.ipc.ShmDescriptor;
 
 // 阶段统计结构（用于 decouple.zig 全局状态）
 pub const StageStats = struct {
@@ -106,85 +96,24 @@ pub fn globalStageStats() *StageStats {
     return &global_stage_stats;
 }
 
-// IPC 消息类型（v1 ABI 内部类型，非公开 API）
-const IpcMsgType = enum(u8) {
-    register_app = 1,
-    bind_port = 2,
-    connect_req = 3,
-    accept_conn = 4,
-    close_conn = 5,
-    async_event = 6,
-    bind_port_all = 8,
-    register_worker = 9,
-};
-
-// IPC 消息头部（v1 ABI 内部类型，非公开 API）
-const IpcHeader = extern struct {
-    magic: u32 = 0x5A4C5354, // "ZLST"
-    msg_type: IpcMsgType,
-    reserved: u8 = 0,
-    len: u16,
-};
-
-// IPC 请求/响应结构（v1 ABI 内部类型，非公开 API）
-const RegisterAppReq = extern struct {
-    pid: i32,
-    worker_count: u32,
-};
-
-const RegisterAppResp = extern struct {
-    status: i32,
-    hugepage_path: [128]u8,
-    pool_size: u64,
-    rx_ring_offset: u64,
-    tx_ring_offset: u64,
-};
-
-const BindPortReq = extern struct {
-    port: u16,
-};
-
-const BindPortResp = extern struct {
-    status: i32,
-    listener_id: u64,
-};
-
-const ConnectReq = extern struct {
-    remote_ip: u32,
-    remote_port: u16,
-};
-
-const ConnectResp = extern struct {
-    status: i32,
-    conn_id: u64,
-};
-
-const AcceptConnReq = extern struct {
-    listener_id: u64,
-};
-
-const AcceptConnResp = extern struct {
-    status: i32,
-    conn_id: u64,
-};
-
-const CloseConnReq = extern struct {
-    conn_id: u64,
-};
-
-const CloseConnResp = extern struct {
-    status: i32,
-};
+const IpcMsgType = zabi.ipc.IpcMsgType;
+const IpcHeader = zabi.ipc.IpcHeader;
+const RegisterAppReq = zabi.ipc.RegisterAppReq;
+const RegisterAppResp = zabi.ipc.RegisterAppResp;
+const BindPortReq = zabi.ipc.BindPortReq;
+const BindPortResp = zabi.ipc.BindPortResp;
+const ConnectReq = zabi.ipc.ConnectReq;
+const ConnectResp = zabi.ipc.ConnectResp;
+const AcceptConnReq = zabi.ipc.AcceptConnReq;
+const AcceptConnResp = zabi.ipc.AcceptConnResp;
+const CloseConnReq = zabi.ipc.CloseConnReq;
+const CloseConnResp = zabi.ipc.CloseConnResp;
 
 // 注意：必须使用 AsyncEventType (u8)，不是 EventType (c_int=4B)。
 // zlstackd 写入的 AsyncEvent 体布局是 1B type + 7B reserved + 8B handle = 16B
 // 该结构仅用于 accept_ready 的旧 UDS async 路径（兼容保留）。
 const AsyncEventType = zabi.ipc.AsyncEventType;
-const AsyncEvent = extern struct {
-    event_type: AsyncEventType,
-    reserved: [7]u8 = [_]u8{0} ** 7,
-    handle: u64,
-};
+const AsyncEvent = zabi.ipc.AsyncEvent;
 
 
 // ============================================================================
@@ -227,6 +156,47 @@ const InitState = enum(u8) { uninit = 0, initing = 1, ready = 2, failed = 3 };
 var init_state = std.atomic.Value(u8).init(@intFromEnum(InitState.uninit));
 var uds_fd: i32 = -1;
 var control_mutex = Mutex{};
+var ipc_connected = false;
+
+const max_record_fds = 2;
+const ipc_header_len = @sizeOf(IpcHeader);
+const max_ipc_payload_len = zabi.ipc.MAX_IPC_RECORD_BYTES - ipc_header_len;
+const ipc_control_len = std.mem.alignForward(
+    usize,
+    @sizeOf(std.os.linux.cmsghdr) + max_record_fds * @sizeOf(i32),
+    @alignOf(std.os.linux.cmsghdr),
+);
+
+const IpcRecord = struct {
+    header: IpcHeader,
+    payload: [max_ipc_payload_len]u8 = undefined,
+    payload_len: usize,
+    fds: [max_record_fds]i32 = .{ -1, -1 },
+    fd_count: u8 = 0,
+
+    fn payloadSlice(self: *const IpcRecord) []const u8 {
+        return self.payload[0..self.payload_len];
+    }
+
+    fn closeFds(self: *IpcRecord) void {
+        for (self.fds[0..self.fd_count]) |fd| {
+            if (fd >= 0) _ = std.os.linux.close(fd);
+        }
+        self.fds = .{ -1, -1 };
+        self.fd_count = 0;
+    }
+};
+
+const PendingCommand = struct {
+    expected_type: IpcMsgType,
+    response: ?IpcRecord = null,
+};
+
+var in_flight_command: ?*PendingCommand = null;
+var test_pending_command: PendingCommand = undefined;
+var backend_epoll_fd: i32 = -1;
+var queue_eventfd: i32 = -1;
+var rx_drain_mutex = Mutex{};
 
 // 共享内存池映射（通过 extern 函数间接访问）
 var g_pool_header: ?*ShmPoolHeader = null;
@@ -249,6 +219,8 @@ const Connection = struct {
     partial_desc: ?ShmDescriptor = null,
     rx_descs: std.ArrayList(ShmDescriptor),
     mutex: Mutex,
+    ipc_owned: bool = false,
+    direct_mode: bool = false,
 };
 
 var conns_mutex = Mutex{};
@@ -260,6 +232,7 @@ var pending_rx = std.AutoHashMap(u64, std.ArrayList(ShmDescriptor)).init(std.hea
 const WorkerState = struct {
     event_queue: std.ArrayList(SocketEvent),
     mutex: Mutex,
+    wait_mutex: Mutex,
 };
 var g_worker_states: [128]WorkerState = undefined;
 
@@ -327,8 +300,12 @@ pub fn getWorkersCount(allocator: std.mem.Allocator) usize {
     return 1;
 }
 
-fn connectUnixStream(path: []const u8) !i32 {
-    const fd_raw = std.os.linux.socket(std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM, 0);
+fn connectUnixSeqpacket(path: []const u8) !i32 {
+    const fd_raw = std.os.linux.socket(
+        std.os.linux.AF.UNIX,
+        std.os.linux.SOCK.SEQPACKET | std.os.linux.SOCK.NONBLOCK,
+        0,
+    );
     const signed_fd = @as(isize, @bitCast(fd_raw));
     if (signed_fd < 0) return error.SocketCreateFailed;
     const fd: i32 = @intCast(signed_fd);
@@ -353,8 +330,52 @@ fn registerAppOnFd(fd: i32, msg_type: IpcMsgType, pid: i32, worker_count: u32) !
         .pid = pid,
         .worker_count = worker_count,
     };
-    sendIpcRequest(fd, RegisterAppReq, msg_type, req);
-    return recvIpcResponse(fd, RegisterAppResp);
+    return issueIpcCommand(fd, RegisterAppResp, msg_type, req, null, null);
+}
+
+fn epollAdd(fd: i32, events: u32) !void {
+    if (backend_epoll_fd < 0) return error.EpollUnavailable;
+    var event = std.os.linux.epoll_event{ .events = events, .data = .{ .fd = fd } };
+    const rc = std.os.linux.syscall4(
+        std.os.linux.SYS.epoll_ctl,
+        @intCast(backend_epoll_fd),
+        std.os.linux.EPOLL.CTL_ADD,
+        @intCast(fd),
+        @intFromPtr(&event),
+    );
+    if (std.os.linux.errno(rc) != .SUCCESS) return error.EpollAddFailed;
+}
+
+fn epollDel(fd: i32) void {
+    if (backend_epoll_fd < 0 or fd < 0) return;
+    _ = std.os.linux.syscall4(
+        std.os.linux.SYS.epoll_ctl,
+        @intCast(backend_epoll_fd),
+        std.os.linux.EPOLL.CTL_DEL,
+        @intCast(fd),
+        0,
+    );
+}
+
+fn createBackendPoller() !void {
+    if (backend_epoll_fd >= 0) return;
+    const epoll_raw = std.os.linux.syscall1(std.os.linux.SYS.epoll_create1, 0);
+    if (std.os.linux.errno(epoll_raw) != .SUCCESS) return error.EpollCreateFailed;
+    backend_epoll_fd = @intCast(epoll_raw);
+    errdefer {
+        _ = std.os.linux.close(backend_epoll_fd);
+        backend_epoll_fd = -1;
+    }
+
+    const efd_raw = std.os.linux.eventfd(0, std.os.linux.EFD.NONBLOCK | std.os.linux.EFD.CLOEXEC);
+    if (std.os.linux.errno(efd_raw) != .SUCCESS) return error.EventFdCreateFailed;
+    queue_eventfd = @intCast(efd_raw);
+    errdefer {
+        _ = std.os.linux.close(queue_eventfd);
+        queue_eventfd = -1;
+    }
+    try epollAdd(queue_eventfd, std.os.linux.EPOLL.IN);
+    try epollAdd(uds_fd, std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP);
 }
 
 /// 初始化运行时
@@ -380,14 +401,20 @@ pub fn initRuntime() void {
         g_worker_states[i] = .{
             .event_queue = std.ArrayList(SocketEvent).initCapacity(std.heap.c_allocator, 0) catch unreachable,
             .mutex = .{},
+            .wait_mutex = .{},
         };
     }
 
-    // Connect to UDS Socket
-    uds_fd = connectUnixStream("/var/run/zlstack.sock") catch |err| {
+    // The daemon only accepts strict nonblocking SOCK_SEQPACKET records.
+    uds_fd = connectUnixSeqpacket("/var/run/zlstack.sock") catch |err| {
         std.log.err("initRuntime: connect to zlstackd failed: {any}", .{err});
         std.process.exit(1);
     };
+    createBackendPoller() catch |err| {
+        std.log.err("initRuntime: backend epoll setup failed: {any}", .{err});
+        std.process.exit(1);
+    };
+    ipc_connected = true;
 
     // Register application via UDS IPC
     control_mutex.lock();
@@ -461,47 +488,275 @@ pub fn initRuntime() void {
     std.log.info("SDK client initialized successfully with pool_size={} MB, buffers={d}", .{ resp.pool_size / (1024 * 1024), buffer_count });
 }
 
-fn writeAll(fd: i32, data: []const u8) void {
-    var pos: usize = 0;
-    while (pos < data.len) {
-        const n = std.os.linux.write(fd, data[pos..].ptr, data[pos..].len);
-        const signed_rc = @as(isize, @bitCast(n));
-        if (signed_rc < 0) {
-            const err = std.os.linux.errno(n);
-            if (err == .INTR or err == .AGAIN) continue;
-            std.log.err("writeAll: write failed errno={any}", .{err});
-            std.process.exit(1);
-        }
-        pos += @as(usize, @intCast(signed_rc));
+fn closeIpcConnection() void {
+    if (uds_fd >= 0) {
+        epollDel(uds_fd);
+        _ = std.os.linux.close(uds_fd);
     }
+    uds_fd = -1;
+    ipc_connected = false;
+    if (in_flight_command) |pending| pending.response = null;
 }
 
-fn readExact(fd: i32, buf: []u8) void {
-    var pos: usize = 0;
-    while (pos < buf.len) {
-        const n = std.os.linux.read(fd, buf[pos..].ptr, buf[pos..].len);
-        const signed_rc = @as(isize, @bitCast(n));
-        if (signed_rc < 0) {
-            const err = std.os.linux.errno(n);
-            if (err == .INTR or err == .AGAIN) continue;
-            std.log.err("readExact: read failed errno={any}", .{err});
-            std.process.exit(1);
-        }
-        if (signed_rc == 0) {
-            std.log.err("readExact: unexpected EOF", .{});
-            std.process.exit(1);
-        }
-        pos += @as(usize, @intCast(signed_rc));
-    }
-}
-
-fn sendIpcRequest(fd: i32, comptime Req: type, msg_type: IpcMsgType, req: Req) void {
-    const header = IpcHeader{
-        .msg_type = msg_type,
-        .len = @sizeOf(Req),
+fn sendIpcRecord(fd: i32, msg_type: IpcMsgType, payload: []const u8) !void {
+    if (payload.len + ipc_header_len > zabi.ipc.MAX_IPC_RECORD_BYTES) return error.RecordTooLarge;
+    const header = IpcHeader{ .msg_type = msg_type, .reserved = 0, .len = @intCast(payload.len) };
+    var iov = [2]std.posix.iovec{
+        .{ .base = @ptrCast(@constCast(&header)), .len = ipc_header_len },
+        .{ .base = @constCast(payload.ptr), .len = payload.len },
     };
-    writeAll(fd, std.mem.asBytes(&header));
-    writeAll(fd, std.mem.asBytes(&req));
+    var msg = std.os.linux.msghdr{
+        .name = null,
+        .namelen = 0,
+        .iov = &iov,
+        .iovlen = iov.len,
+        .control = null,
+        .controllen = 0,
+        .flags = 0,
+    };
+    const rc = std.os.linux.syscall3(std.os.linux.SYS.sendmsg, @intCast(fd), @intFromPtr(&msg), std.os.linux.MSG.DONTWAIT);
+    const errno = std.os.linux.errno(rc);
+    if (errno != .SUCCESS) return if (errno == .AGAIN) error.WouldBlock else error.SendFailed;
+    if (rc != ipc_header_len + payload.len) return error.PartialRecord;
+}
+
+fn decodeIpcMsgType(raw: u8) ?IpcMsgType {
+    return switch (raw) {
+        @intFromEnum(IpcMsgType.register_app) => .register_app,
+        @intFromEnum(IpcMsgType.bind_port) => .bind_port,
+        @intFromEnum(IpcMsgType.connect_req) => .connect_req,
+        @intFromEnum(IpcMsgType.accept_conn) => .accept_conn,
+        @intFromEnum(IpcMsgType.close_conn) => .close_conn,
+        @intFromEnum(IpcMsgType.async_event) => .async_event,
+        @intFromEnum(IpcMsgType.bind_port_all) => .bind_port_all,
+        @intFromEnum(IpcMsgType.register_worker) => .register_worker,
+        else => null,
+    };
+}
+
+fn expectedResponseLen(msg_type: IpcMsgType) ?usize {
+    return switch (msg_type) {
+        .register_app => @sizeOf(RegisterAppResp),
+        .bind_port, .bind_port_all => @sizeOf(BindPortResp),
+        .connect_req => @sizeOf(ConnectResp),
+        .accept_conn => @sizeOf(AcceptConnResp),
+        .close_conn => @sizeOf(CloseConnResp),
+        .register_worker => @sizeOf(zabi.ipc.RegisterWorkerResp),
+        .async_event => @sizeOf(AsyncEvent),
+        .register_async => null,
+    };
+}
+
+fn responseRequiresFds(record: *const IpcRecord) bool {
+    return switch (record.header.msg_type) {
+        .accept_conn, .connect_req => std.mem.readInt(i32, record.payload[0..@sizeOf(i32)], .little) == @intFromEnum(Error.SUCCESS),
+        else => false,
+    };
+}
+
+fn validateReceivedFd(fd: i32) bool {
+    if (fd < 0) return false;
+    const rc = std.os.linux.fcntl(fd, std.os.linux.F.GETFD, 0);
+    return std.os.linux.errno(rc) == .SUCCESS;
+}
+
+fn recvIpcRecordNonBlocking(fd: i32) !?IpcRecord {
+    var raw: [zabi.ipc.MAX_IPC_RECORD_BYTES]u8 = undefined;
+    var control: [ipc_control_len]u8 align(@alignOf(std.os.linux.cmsghdr)) = undefined;
+    var iov = [1]std.posix.iovec{.{ .base = &raw, .len = raw.len }};
+    var msg = std.os.linux.msghdr{
+        .name = null,
+        .namelen = 0,
+        .iov = &iov,
+        .iovlen = iov.len,
+        .control = &control[0],
+        .controllen = control.len,
+        .flags = 0,
+    };
+    const rc = std.os.linux.syscall3(std.os.linux.SYS.recvmsg, @intCast(fd), @intFromPtr(&msg), std.os.linux.MSG.DONTWAIT | std.os.linux.MSG.CMSG_CLOEXEC);
+    const errno = std.os.linux.errno(rc);
+    if (errno != .SUCCESS) return if (errno == .AGAIN) null else error.ReceiveFailed;
+    if (rc == 0) return error.Eof;
+
+    const total_len: usize = @intCast(rc);
+    var record = IpcRecord{ .header = undefined, .payload_len = 0 };
+    errdefer record.closeFds();
+    if ((msg.flags & (std.os.linux.MSG.TRUNC | std.os.linux.MSG.CTRUNC)) != 0) return error.TruncatedRecord;
+    if (total_len < ipc_header_len) return error.InvalidHeader;
+    const msg_type = decodeIpcMsgType(raw[4]) orelse return error.InvalidHeader;
+    record.header = .{
+        .magic = std.mem.readInt(u32, raw[0..4], .little),
+        .msg_type = msg_type,
+        .reserved = raw[5],
+        .len = std.mem.readInt(u16, raw[6..8], .little),
+    };
+    if (record.header.magic != 0x5A4C5354 or record.header.reserved != 0) return error.InvalidHeader;
+    record.payload_len = total_len - ipc_header_len;
+    if (record.header.len != record.payload_len or total_len != ipc_header_len + record.header.len) return error.InvalidHeader;
+    @memcpy(record.payload[0..record.payload_len], raw[ipc_header_len..total_len]);
+
+    if (msg.controllen != 0) {
+        if (msg.controllen < @sizeOf(std.os.linux.cmsghdr)) return error.InvalidControlMessage;
+        const cmsg: *align(1) const std.os.linux.cmsghdr = @ptrCast(&control[0]);
+        const cmsg_len = cmsg.len;
+        if (cmsg.level != std.os.linux.SOL.SOCKET or cmsg.type != std.os.linux.SCM.RIGHTS or
+            cmsg_len < @sizeOf(std.os.linux.cmsghdr) or cmsg_len > msg.controllen)
+            return error.InvalidControlMessage;
+        const fd_bytes = cmsg_len - @sizeOf(std.os.linux.cmsghdr);
+        if (fd_bytes % @sizeOf(i32) != 0 or fd_bytes / @sizeOf(i32) > max_record_fds) return error.InvalidControlMessage;
+        const received: [*]align(1) const i32 = @ptrCast(&control[@sizeOf(std.os.linux.cmsghdr)]);
+        record.fd_count = @intCast(fd_bytes / @sizeOf(i32));
+        for (record.fds[0..record.fd_count], 0..) |*out, idx| out.* = received[idx];
+        for (record.fds[0..record.fd_count]) |received_fd| {
+            if (!validateReceivedFd(received_fd)) return error.InvalidReceivedFd;
+        }
+    }
+
+    const expected_len = expectedResponseLen(record.header.msg_type) orelse return error.InvalidHeader;
+    if (record.payload_len != expected_len) return error.InvalidHeader;
+    const expected_fds: u8 = if (responseRequiresFds(&record)) max_record_fds else 0;
+    if (record.fd_count != expected_fds) return error.UnexpectedFdCount;
+    return record;
+}
+
+fn enqueueLocalEvent(worker_id: u16, event: SocketEvent) !void {
+    const ws = &g_worker_states[worker_id % g_worker_states.len];
+    ws.mutex.lock();
+    defer ws.mutex.unlock();
+    try ws.event_queue.append(std.heap.c_allocator, event);
+    if (queue_eventfd >= 0) {
+        const one: u64 = 1;
+        _ = std.os.linux.write(queue_eventfd, @ptrCast(&one), @sizeOf(u64));
+    }
+}
+
+fn dequeueLocalEvent(worker_id: u16) ?SocketEvent {
+    const ws = &g_worker_states[worker_id % g_worker_states.len];
+    ws.mutex.lock();
+    defer ws.mutex.unlock();
+    if (ws.event_queue.items.len == 0) return null;
+    return ws.event_queue.orderedRemove(0);
+}
+
+/// Test-only hooks keep transport regression coverage local to zlcore.  They
+/// do not reach into the daemon or bypass the record parser.
+fn initTestWorkers() void {
+    for (0..g_worker_states.len) |i| {
+        g_worker_states[i] = .{
+            .event_queue = std.ArrayList(SocketEvent).initCapacity(std.heap.c_allocator, 0) catch unreachable,
+            .mutex = .{},
+            .wait_mutex = .{},
+        };
+    }
+}
+
+pub fn testPrepareIpcPump(fd: i32, expected_type: IpcMsgType) void {
+    initTestWorkers();
+    uds_fd = fd;
+    ipc_connected = true;
+    queue_eventfd = -1;
+    test_pending_command = .{ .expected_type = expected_type };
+    in_flight_command = &test_pending_command;
+}
+
+pub fn testPumpIpc() !void {
+    _ = try pumpIpc();
+}
+
+pub fn testTakeResponse(comptime Resp: type) !Resp {
+    var record = test_pending_command.response orelse return error.MissingResponse;
+    test_pending_command.response = null;
+    defer record.closeFds();
+    if (record.payload_len != @sizeOf(Resp)) return error.InvalidResponse;
+    const response: *align(1) const Resp = @ptrCast(record.payload[0..@sizeOf(Resp)].ptr);
+    return response.*;
+}
+
+pub fn testQueueShmEvent(worker_id: u16, event: SocketEvent) !void {
+    initTestWorkers();
+    try enqueueLocalEvent(worker_id, event);
+}
+
+pub fn testFinishIpcPump() void {
+    if (test_pending_command.response) |*record| record.closeFds();
+    test_pending_command.response = null;
+    in_flight_command = null;
+    uds_fd = -1;
+    ipc_connected = false;
+}
+
+fn queueAsyncEvent(record: *const IpcRecord) !void {
+    if (record.payload_len != @sizeOf(AsyncEvent) or record.fd_count != 0) return error.InvalidAsyncEvent;
+    const event: *align(1) const AsyncEvent = @ptrCast(record.payload[0..@sizeOf(AsyncEvent)].ptr);
+    if (!std.mem.allEqual(u8, &event.reserved, 0) or event.event_type != .accept_ready or event.handle == 0) return error.InvalidAsyncEvent;
+    try enqueueLocalEvent(zabi.Handle.decodeShard(event.handle), .{
+        .typ = .accept_ready,
+        .listener_id = event.handle,
+    });
+}
+
+/// Drains every queued seqpacket record.  The caller owns control_mutex.
+fn pumpIpc() !bool {
+    if (!ipc_connected or uds_fd < 0) return error.NotConnected;
+    var read_any = false;
+    while (try recvIpcRecordNonBlocking(uds_fd)) |record_value| {
+        var record = record_value;
+        read_any = true;
+        if (record.header.msg_type == .async_event) {
+            queueAsyncEvent(&record) catch |err| {
+                record.closeFds();
+                return err;
+            };
+            continue;
+        }
+        const pending = in_flight_command orelse {
+            record.closeFds();
+            return error.UnexpectedResponse;
+        };
+        if (record.header.msg_type != pending.expected_type or pending.response != null) {
+            record.closeFds();
+            return error.UnexpectedResponse;
+        }
+        pending.response = record;
+    }
+    return read_any;
+}
+
+fn waitForIpcResponse(pending: *PendingCommand) !void {
+    var events: [4]std.os.linux.epoll_event = undefined;
+    while (pending.response == null) {
+        const rc = std.os.linux.syscall4(std.os.linux.SYS.epoll_wait, @intCast(backend_epoll_fd), @intFromPtr(&events), events.len, 5000);
+        if (std.os.linux.errno(rc) != .SUCCESS) return error.IpcWaitFailed;
+        if (rc == 0) return error.IpcTimeout;
+        _ = try pumpIpc();
+    }
+}
+
+fn issueIpcCommand(fd: i32, comptime Resp: type, msg_type: IpcMsgType, req: anytype, rx_fd_out: ?*i32, tx_fd_out: ?*i32) !Resp {
+    if (!ipc_connected or fd != uds_fd or in_flight_command != null) return error.NotConnected;
+    var pending = PendingCommand{ .expected_type = msg_type };
+    in_flight_command = &pending;
+    defer {
+        if (pending.response) |*record| record.closeFds();
+        in_flight_command = null;
+    }
+    sendIpcRecord(fd, msg_type, std.mem.asBytes(&req)) catch |err| {
+        closeIpcConnection();
+        return err;
+    };
+    waitForIpcResponse(&pending) catch |err| {
+        closeIpcConnection();
+        return err;
+    };
+    var record = pending.response orelse return error.MissingResponse;
+    pending.response = null;
+    defer record.closeFds();
+    if (record.payload_len != @sizeOf(Resp)) return error.InvalidResponse;
+    if (rx_fd_out) |out| out.* = if (record.fd_count == 2) record.fds[0] else -1;
+    if (tx_fd_out) |out| out.* = if (record.fd_count == 2) record.fds[1] else -1;
+    if (record.fd_count == 2) record.fd_count = 0; // caller owns validated eventfds.
+    const response: *align(1) const Resp = @ptrCast(record.payload[0..@sizeOf(Resp)].ptr);
+    return response.*;
 }
 
 fn appendPendingRx(conn_id: u64, desc: ShmDescriptor) void {
@@ -566,77 +821,6 @@ fn replayPendingRxForConn(conn_id: u64) void {
     }
 }
 
-fn recvIpcResponse(fd: i32, comptime Resp: type) Resp {
-    return recvIpcResponseWithFds(fd, Resp, null, null);
-}
-
-fn recvIpcResponseWithFds(fd: i32, comptime Resp: type, rx_fd_out: ?*i32, tx_fd_out: ?*i32) Resp {
-    var header_bytes: [@sizeOf(IpcHeader)]u8 = undefined;
-    var resp_bytes: [@sizeOf(Resp)]u8 = undefined;
-    var control_buf: [128]u8 align(@alignOf(std.os.linux.cmsghdr)) = undefined;
-    @memset(control_buf[0..], 0);
-
-    var iov = [2]std.posix.iovec{
-        .{ .base = @ptrCast(&header_bytes), .len = @sizeOf(IpcHeader) },
-        .{ .base = @ptrCast(&resp_bytes), .len = @sizeOf(Resp) },
-    };
-
-    var msg = std.os.linux.msghdr{
-        .name = null,
-        .namelen = 0,
-        .iov = &iov,
-        .iovlen = 2,
-        .control = &control_buf[0],
-        .controllen = control_buf.len,
-        .flags = 0,
-    };
-
-    const rc = std.os.linux.syscall3(std.os.linux.SYS.recvmsg, @intCast(fd), @intFromPtr(&msg), 0);
-    const signed_rc = @as(isize, @bitCast(rc));
-    if (signed_rc < 0) {
-        const err = std.os.linux.errno(rc);
-        std.log.err("ZLCORE recvIpcResponse recvmsg failed err={any}", .{err});
-        std.process.exit(1);
-    }
-
-    const total_read: usize = @intCast(signed_rc);
-    if (total_read < @sizeOf(IpcHeader)) {
-        readExact(fd, header_bytes[total_read..]);
-        readExact(fd, &resp_bytes);
-    } else {
-        const body_read = @min(total_read - @sizeOf(IpcHeader), @sizeOf(Resp));
-        if (body_read < @sizeOf(Resp)) {
-            readExact(fd, resp_bytes[body_read..]);
-        }
-    }
-
-    const header_ptr: *align(1) const IpcHeader = @ptrCast(&header_bytes);
-    const header = header_ptr.*;
-    if (header.magic != 0x5A4C5354) {
-        std.log.err("ZLCORE recvIpcResponse bad magic={x} type={s} len={d}", .{ header.magic, @typeName(Resp), header.len });
-        std.process.exit(1);
-    }
-    if (header.len != @sizeOf(Resp)) {
-        std.log.warn("ZLCORE recvIpcResponse size mismatch type={s} header_len={} expected={}", .{ @typeName(Resp), header.len, @sizeOf(Resp) });
-    }
-
-    if (rx_fd_out != null or tx_fd_out != null) {
-        const cmsg: *align(1) const std.os.linux.cmsghdr = @ptrCast(&control_buf[0]);
-        if (cmsg.len >= @sizeOf(std.os.linux.cmsghdr) + 2 * @sizeOf(i32) and cmsg.level == std.os.linux.SOL.SOCKET and cmsg.type == 1) {
-            const fd_ptr: [*]const i32 = @ptrCast(@alignCast(&control_buf[@sizeOf(std.os.linux.cmsghdr)]));
-            if (rx_fd_out) |out| out.* = fd_ptr[0];
-            if (tx_fd_out) |out| out.* = fd_ptr[1];
-        } else {
-            if (rx_fd_out) |out| out.* = -1;
-            if (tx_fd_out) |out| out.* = -1;
-        }
-    }
-
-    std.log.debug("ZLCORE recvIpcResponse type={s} size={d} raw={x}", .{ @typeName(Resp), @sizeOf(Resp), resp_bytes });
-    const resp_ptr: *align(1) const Resp = @ptrCast(&resp_bytes);
-    return resp_ptr.*;
-}
-
 pub fn registerWorker(config: WorkerConfig) !u32 {
     control_mutex.lock();
     defer control_mutex.unlock();
@@ -647,8 +831,7 @@ pub fn registerWorker(config: WorkerConfig) !u32 {
         .cpu_id = config.cpu_id,
     };
 
-    sendIpcRequest(uds_fd, zabi.ipc.RegisterWorkerReq, .register_worker, req);
-    const resp: zabi.ipc.RegisterWorkerResp = recvIpcResponse(uds_fd, zabi.ipc.RegisterWorkerResp);
+    const resp = try issueIpcCommand(uds_fd, zabi.ipc.RegisterWorkerResp, .register_worker, req, null, null);
 
     if (resp.status != 0) {
         std.log.err("registerWorker: IPC failed, status={d}", .{resp.status});
@@ -669,8 +852,7 @@ pub fn listen(port: u16) !u64 {
     defer control_mutex.unlock();
 
     const req = BindPortReq{ .port = port };
-    sendIpcRequest(uds_fd, BindPortReq, .bind_port, req);
-    const resp: BindPortResp = recvIpcResponse(uds_fd, BindPortResp);
+    const resp = try issueIpcCommand(uds_fd, BindPortResp, .bind_port, req, null, null);
 
     if (resp.status != 0) {
         std.log.err("ZLCORE listen: bind_port resp.status={d} listener_id={}", .{ resp.status, resp.listener_id });
@@ -689,6 +871,7 @@ pub fn listen(port: u16) !u64 {
         .partial_desc = null,
         .rx_descs = std.ArrayList(ShmDescriptor).initCapacity(std.heap.c_allocator, 0) catch unreachable,
         .mutex = .{},
+        .ipc_owned = true,
     };
     try conns.put(resp.listener_id, conn);
 
@@ -703,8 +886,7 @@ pub fn listenOnAllShards(port: u16) !void {
     defer control_mutex.unlock();
 
     const req = BindPortReq{ .port = port };
-    sendIpcRequest(uds_fd, BindPortReq, .bind_port_all, req);
-    const resp: BindPortResp = recvIpcResponse(uds_fd, BindPortResp);
+    const resp = try issueIpcCommand(uds_fd, BindPortResp, .bind_port_all, req, null, null);
 
     std.log.err("listenOnAllShards RESP: port={} status={} listener_id={}", .{ port, resp.status, resp.listener_id });
 
@@ -728,16 +910,25 @@ pub fn accept(listener_id: u64) !u64 {
     if (uds_fd == -1) return error.NotConnected;
 
     const req = AcceptConnReq{ .listener_id = listener_id };
-    sendIpcRequest(uds_fd, AcceptConnReq, .accept_conn, req);
     var rx_fd: i32 = -1;
     var tx_fd: i32 = -1;
-    const resp: AcceptConnResp = recvIpcResponseWithFds(uds_fd, AcceptConnResp, &rx_fd, &tx_fd);
+    const resp = try issueIpcCommand(uds_fd, AcceptConnResp, .accept_conn, req, &rx_fd, &tx_fd);
+    errdefer {
+        epollDel(rx_fd);
+        if (rx_fd >= 0) _ = std.os.linux.close(rx_fd);
+        if (tx_fd >= 0) _ = std.os.linux.close(tx_fd);
+    }
     if (resp.status != 0) return mapIpcError(resp.status);
 
     conns_mutex.lock();
     defer conns_mutex.unlock();
 
     const conn = std.heap.c_allocator.create(Connection) catch unreachable;
+    var conn_installed = false;
+    errdefer if (!conn_installed) {
+        conn.rx_descs.deinit(std.heap.c_allocator);
+        std.heap.c_allocator.destroy(conn);
+    };
     conn.* = .{
         .conn_id = resp.conn_id,
         .state = .connected,
@@ -746,11 +937,23 @@ pub fn accept(listener_id: u64) !u64 {
         .partial_desc = null,
         .rx_descs = std.ArrayList(ShmDescriptor).initCapacity(std.heap.c_allocator, 0) catch unreachable,
         .mutex = .{},
+        .ipc_owned = true,
     };
     if (rx_fd < 0 or tx_fd < 0) {
         std.log.warn("ZLCORE accept: missing eventfds for conn_id={} rx_fd={} tx_fd={}", .{ resp.conn_id, rx_fd, tx_fd });
+    } else {
+        epollAdd(rx_fd, std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP) catch |err| {
+            _ = std.os.linux.close(rx_fd);
+            _ = std.os.linux.close(tx_fd);
+            rx_fd = -1;
+            tx_fd = -1;
+            return err;
+        };
     }
     try conns.put(resp.conn_id, conn);
+    conn_installed = true;
+    rx_fd = -1;
+    tx_fd = -1;
     if (hasPendingRx(resp.conn_id)) {
         replayPendingRxForConn(resp.conn_id);
     }
@@ -763,7 +966,17 @@ pub fn connect(host: []const u8, port: u16) !u64 {
 
     const ip = try resolveHost(host);
 
-    const resp = zlstack_ipc_connect_req(ip, port);
+    control_mutex.lock();
+    defer control_mutex.unlock();
+    const req = ConnectReq{ .remote_ip = ip, .remote_port = port };
+    var rx_fd: i32 = -1;
+    var tx_fd: i32 = -1;
+    const resp = try issueIpcCommand(uds_fd, ConnectResp, .connect_req, req, &rx_fd, &tx_fd);
+    errdefer {
+        epollDel(rx_fd);
+        if (rx_fd >= 0) _ = std.os.linux.close(rx_fd);
+        if (tx_fd >= 0) _ = std.os.linux.close(tx_fd);
+    }
 
     if (resp.status != 0) {
         return mapIpcError(resp.status);
@@ -773,16 +986,26 @@ pub fn connect(host: []const u8, port: u16) !u64 {
     defer conns_mutex.unlock();
 
     const conn = std.heap.c_allocator.create(Connection) catch unreachable;
+    var conn_installed = false;
+    errdefer if (!conn_installed) {
+        conn.rx_descs.deinit(std.heap.c_allocator);
+        std.heap.c_allocator.destroy(conn);
+    };
     conn.* = .{
         .conn_id = resp.conn_id,
         .state = .connecting,
-        .rx_eventfd = -1,
-        .tx_eventfd = -1,
+        .rx_eventfd = rx_fd,
+        .tx_eventfd = tx_fd,
         .partial_desc = null,
         .rx_descs = std.ArrayList(ShmDescriptor).initCapacity(std.heap.c_allocator, 0) catch unreachable,
         .mutex = .{},
+        .ipc_owned = true,
     };
+    if (rx_fd >= 0) try epollAdd(rx_fd, std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP);
     try conns.put(resp.conn_id, conn);
+    conn_installed = true;
+    rx_fd = -1;
+    tx_fd = -1;
 
     return resp.conn_id;
 }
@@ -967,12 +1190,20 @@ pub fn close(conn_id: u64) !void {
     conn.state = .closed;
     conn.mutex.unlock();
 
-    zlstack_ipc_close_conn(conn_id);
+    if (conn.ipc_owned) {
+        control_mutex.lock();
+        defer control_mutex.unlock();
+        const req = CloseConnReq{ .conn_id = conn_id };
+        _ = issueIpcCommand(uds_fd, CloseConnResp, .close_conn, req, null, null) catch {};
+    } else {
+        zlstack_ipc_close_conn(conn_id);
+    }
 
     conns_mutex.lock();
     _ = conns.remove(conn_id);
     conns_mutex.unlock();
 
+    epollDel(conn.rx_eventfd);
     if (conn.rx_eventfd != -1) _ = std.os.linux.close(conn.rx_eventfd);
     if (conn.tx_eventfd != -1) _ = std.os.linux.close(conn.tx_eventfd);
 
@@ -996,16 +1227,41 @@ pub fn getStateById(conn_id: u64) ConnState {
 
 pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     initRuntime();
+    const ws = &g_worker_states[worker_id % g_worker_states.len];
+    ws.wait_mutex.lock();
+    defer ws.wait_mutex.unlock();
 
-    // PRIORITY FIX: zlwebserver 进程持有 zlstack runtime（通过链接时 extern 函数）
-    // 必须调用 zlstack_wait_on extern 函数以启用 SPMC fan-out 逻辑
-    // 之前的注释"zlwebserver 不持有 zlstack runtime"是错误的
-    const count = zlstack_wait_on(worker_id, timeout_ms);
+    var events: [32]std.os.linux.epoll_event = undefined;
+    const rc = std.os.linux.syscall4(
+        std.os.linux.SYS.epoll_wait,
+        @intCast(backend_epoll_fd),
+        @intFromPtr(&events),
+        events.len,
+        timeout_ms,
+    );
+    if (std.os.linux.errno(rc) != .SUCCESS) return error.EpollWaitFailed;
+    var count: usize = 0;
+    for (events[0..@intCast(rc)]) |event| {
+        const fd = event.data.fd;
+        if (fd == queue_eventfd) {
+            drainEventfd(fd);
+        } else if (fd == uds_fd) {
+            control_mutex.lock();
+            defer control_mutex.unlock();
+            if (in_flight_command == null) {
+                pumpIpc() catch |err| {
+                    closeIpcConnection();
+                    return err;
+                };
+            }
+        } else {
+            drainEventfd(fd);
+            count += drainRxRing();
+        }
+    }
 
-    // Drain local event queue after zlstack driver (兼容旧逻辑)
-    _ = drainRxRing();
-
-    const ws = &g_worker_states[worker_id];
+    // A ready eventfd can be coalesced, so always make one nonblocking drain.
+    count += drainRxRing();
     ws.mutex.lock();
     const local_len = ws.event_queue.items.len;
     ws.mutex.unlock();
@@ -1031,9 +1287,12 @@ pub fn driveAndPublishOn(worker_id: u16) !usize {
 }
 
 pub fn reapOn(worker_id: u16) ?SocketEvent {
+    if (dequeueLocalEvent(worker_id)) |event| return event;
     if (!__zlstack_runtime_ready()) return null;
     const c_ev = zlstack_reap_on(worker_id);
     if (c_ev.conn_id == 0 and c_ev.listener_id == 0) return null;
+    const handle = if (c_ev.conn_id != 0) c_ev.conn_id else c_ev.listener_id;
+    if (isIpcOwned(handle)) return null;
     return SocketEvent{
         .typ = c_ev.typ,
         .conn_id = c_ev.conn_id,
@@ -1044,19 +1303,28 @@ pub fn reapOn(worker_id: u16) ?SocketEvent {
 }
 
 pub fn reapOnBatch(worker_id: u16, out: []SocketEvent) usize {
+    var count: usize = 0;
+    while (count < out.len) {
+        out[count] = dequeueLocalEvent(worker_id) orelse break;
+        count += 1;
+    }
+    if (count == out.len or !__zlstack_runtime_ready()) return count;
     var c_scratch: [64]C_SocketEvent = undefined;
-    if (!__zlstack_runtime_ready()) return 0;
     const c_count = zlstack_reap_on_batch(worker_id, &c_scratch, @min(out.len, c_scratch.len));
-    for (c_scratch[0..c_count], out[0..c_count]) |c_ev, *ev| {
-        ev.* = .{
+    for (c_scratch[0..c_count]) |c_ev| {
+        if (count == out.len) break;
+        const handle = if (c_ev.conn_id != 0) c_ev.conn_id else c_ev.listener_id;
+        if (isIpcOwned(handle)) continue;
+        out[count] = .{
             .typ = c_ev.typ,
             .conn_id = c_ev.conn_id,
             .listener_id = c_ev.listener_id,
             .data = if (c_ev.data_ptr) |ptr| @as([*]const u8, @ptrCast(ptr))[0..c_ev.data_len] else null,
             .data_len = @intCast(c_ev.data_len),
         };
+        count += 1;
     }
-    return c_count;
+    return count;
 }
 
 pub fn sendBatchMulti(reqs: []const SendRequest) !usize {
@@ -1220,7 +1488,24 @@ pub fn recvZc(handle: UdpHandle) !ZcBuffer {
 // ============================================================================
 
 fn decodeShard(handle: u64) u16 {
-    return @intCast((handle >> 48) & 0xFFFF);
+    return zabi.Handle.decodeShard(handle);
+}
+
+fn isIpcOwned(handle: u64) bool {
+    conns_mutex.lock();
+    defer conns_mutex.unlock();
+    return if (conns.get(handle)) |conn| conn.ipc_owned else false;
+}
+
+fn drainEventfd(fd: i32) void {
+    var counter: u64 = undefined;
+    while (true) {
+        const rc = std.os.linux.read(fd, @ptrCast(&counter), @sizeOf(u64));
+        const errno = std.os.linux.errno(rc);
+        if (errno == .SUCCESS) continue;
+        if (errno == .AGAIN) return;
+        return;
+    }
 }
 
 fn resolveHost(host: []const u8) !u32 {
@@ -1273,10 +1558,12 @@ fn poolRxPop(out_desc: *ShmDescriptor) bool {
 
 fn drainRxRing() usize {
     if (@as(InitState, @enumFromInt(init_state.load(.acquire))) != .ready) return 0;
+    rx_drain_mutex.lock();
+    defer rx_drain_mutex.unlock();
 
     // FLAG_CONNECTED / FLAG_SEND_READY \u5b9a\u4e49\u5fc5\u987b\u4e0e zlstack-abi/src/ipc.zig \u4e2d\u4fdd\u6301\u4e00\u81f4
-    const FLAG_CONNECTED: u32 = 8;
-    const FLAG_SEND_READY: u32 = 16;
+    const FLAG_CONNECTED = ShmDescriptor.FLAG_CONNECTED;
+    const FLAG_SEND_READY = ShmDescriptor.FLAG_SEND_READY;
 
     var count: usize = 0;
     var desc: ShmDescriptor = undefined;
@@ -1289,18 +1576,13 @@ fn drainRxRing() usize {
         // \u76f4\u63a5\u628a\u5bf9\u5e94\u7684 SocketEvent \u63a8\u5165 ws.event_queue\u3002
         if (desc.len == 0 and (desc.flags & FLAG_CONNECTED != 0 or desc.flags & FLAG_SEND_READY != 0)) {
             const event_type: EventType = if (desc.flags & FLAG_CONNECTED != 0) .connected else .send_ready;
-            const target_worker = decodeShard(desc.conn_id) % g_worker_count;
-            const ws = &g_worker_states[target_worker];
-            ws.mutex.lock();
-            ws.event_queue.ensureTotalCapacity(std.heap.c_allocator, ws.event_queue.items.len + 1) catch {};
-            ws.event_queue.appendAssumeCapacity(.{
+            enqueueLocalEvent(decodeShard(desc.conn_id), .{
                 .typ = event_type,
                 .conn_id = desc.conn_id,
                 .listener_id = null,
                 .data = null,
                 .data_len = 0,
-            });
-            ws.mutex.unlock();
+            }) catch {};
             std.log.debug("drainRxRing: control event typ={any} conn_id={}", .{ event_type, desc.conn_id });
             continue;
         }
@@ -1320,24 +1602,22 @@ fn drainRxRing() usize {
                 if (desc.flags & ShmDescriptor.FLAG_FIN != 0) {
                     event_type = .closed;
                     conn.state = .closing;
-                } else if (desc.flags & (ShmDescriptor.FLAG_RST | ShmDescriptor.FLAG_ERR) != 0) {
+                } else if (desc.flags & ShmDescriptor.FLAG_RST != 0) {
+                    event_type = .reset;
+                    conn.state = .closed;
+                } else if (desc.flags & ShmDescriptor.FLAG_ERR != 0) {
                     event_type = .err;
                     conn.state = .closed;
                 }
             }
 
-            const target_worker = decodeShard(desc.conn_id) % g_worker_count;
-            const ws = &g_worker_states[target_worker];
-            ws.mutex.lock();
-            ws.event_queue.ensureTotalCapacity(std.heap.c_allocator, ws.event_queue.items.len + 1) catch {};
-            ws.event_queue.appendAssumeCapacity(.{
+            enqueueLocalEvent(decodeShard(desc.conn_id), .{
                 .typ = event_type,
                 .conn_id = desc.conn_id,
                 .listener_id = null,
                 .data = null,
                 .data_len = 0,
-            });
-            ws.mutex.unlock();
+            }) catch {};
         } else {
             // \u7f13\u5b58\u5b64\u513f\u5e27\uff08\u5305\u62ec FIN/RST\uff09\uff0c\u5f85 accept() \u540e\u5728 replayPendingRxForConn \u4e2d\u56de\u653e\u3002
             // FIN/RST \u5e27 desc.len==0\u3001buf_index==0\uff08\u54e8\u5175\uff09\uff0cappendPendingRx \u5185\u90e8\u5df2\u505a\u4fdd\u62a4\u3002
