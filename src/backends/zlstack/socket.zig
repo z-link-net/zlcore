@@ -17,12 +17,10 @@ const std = @import("std");
 const socket_traits = @import("../../traits/socket.zig");
 const zabi = @import("zlstack_abi");
 const Mutex = @import("../../utils/mutex.zig").Mutex;
-
 // v1 ABI 类型（来自 zlstack-abi 契约层）
 const SocketEvent = socket_traits.SocketEvent;
 const WorkerConfig = socket_traits.WorkerConfig;
 const SendRequest = socket_traits.SendRequest;
-const AsyncEventType = zabi.ipc.AsyncEventType;
 pub const Error = zabi.Error;
 pub const EventType = zabi.EventType;
 
@@ -116,7 +114,6 @@ const IpcMsgType = enum(u8) {
     accept_conn = 4,
     close_conn = 5,
     async_event = 6,
-    register_async = 7,
     bind_port_all = 8,
     register_worker = 9,
 };
@@ -181,11 +178,14 @@ const CloseConnResp = extern struct {
 
 // 注意：必须使用 AsyncEventType (u8)，不是 EventType (c_int=4B)。
 // zlstackd 写入的 AsyncEvent 体布局是 1B type + 7B reserved + 8B handle = 16B
+// 该结构仅用于 accept_ready 的旧 UDS async 路径（兼容保留）。
+const AsyncEventType = zabi.ipc.AsyncEventType;
 const AsyncEvent = extern struct {
     event_type: AsyncEventType,
     reserved: [7]u8 = [_]u8{0} ** 7,
     handle: u64,
 };
+
 
 // ============================================================================
 // 共享内存池描述符类型（内部使用）
@@ -226,7 +226,6 @@ const ShmSlot = extern struct {
 const InitState = enum(u8) { uninit = 0, initing = 1, ready = 2, failed = 3 };
 var init_state = std.atomic.Value(u8).init(@intFromEnum(InitState.uninit));
 var uds_fd: i32 = -1;
-var uds_async_fd: i32 = -1;
 var control_mutex = Mutex{};
 
 // 共享内存池映射（通过 extern 函数间接访问）
@@ -404,28 +403,7 @@ pub fn initRuntime() void {
         std.process.exit(1);
     }
 
-    std.log.err("initRuntime SUCCESS: uds_fd={} uds_async_fd={} worker_count={}", .{ uds_fd, uds_async_fd, g_worker_count });
-
-    // === 第二条 UDS 连接：专用 async_event 通道 ===
-    // 关键：sync 控制面流量与 worker sendAsyncEvent 不能共用同一 fd，
-    // 否则两个 reader (main thread & udsAsyncEventLoop) 会从同一 socket 抢字节，
-    // 导致 sync 响应与 async_event 互相错位。
-    {
-        uds_async_fd = connectUnixStream("/var/run/zlstack.sock") catch |err| {
-            std.log.err("initRuntime: async connect to zlstackd failed: {any}", .{err});
-            std.process.exit(1);
-        };
-        const async_resp = registerAppOnFd(uds_async_fd, .register_async, std.os.linux.getpid(), 0) catch |err| {
-            std.log.err("initRuntime: register_async failed: {any}", .{err});
-            std.process.exit(1);
-        };
-        if (async_resp.status != 0) {
-            std.log.err("initRuntime: register_async failed, status: {d}", .{async_resp.status});
-            std.process.exit(1);
-        }
-        std.log.info("initRuntime: async channel registered (fd={})", .{uds_async_fd});
-    }
-
+    std.log.err("initRuntime SUCCESS: uds_fd={} worker_count={}", .{ uds_fd, g_worker_count });
 
     // mmap the HugePage pool file
     const hugepage_path_len = std.mem.indexOfScalar(u8, &resp.hugepage_path, 0) orelse resp.hugepage_path.len;
@@ -481,106 +459,6 @@ pub fn initRuntime() void {
 
     init_state.store(@intFromEnum(InitState.ready), .release);
     std.log.info("SDK client initialized successfully with pool_size={} MB, buffers={d}", .{ resp.pool_size / (1024 * 1024), buffer_count });
-
-    // 后台线程持续读取 zlstackd 通过 UDS 推送的 async_event 消息，
-    // 解析后入队到对应 worker 的 event_queue。缺少这一步会导致
-    // accept_ready / connected / closed 永远到不了 zlwebserver。
-    const reader = std.Thread.spawn(.{}, udsAsyncEventLoop, .{}) catch |err| {
-        std.log.err("initRuntime: spawn udsAsyncEventLoop failed: {any}", .{err});
-        init_state.store(@intFromEnum(InitState.failed), .release);
-        return;
-    };
-    reader.detach();
-}
-
-fn udsAsyncEventLoop() void {
-    // 等待 async 通道 fd 就绪
-    while (@as(InitState, @enumFromInt(init_state.load(.acquire))) == .initing) {
-        _ = std.os.linux.nanosleep(&.{ .sec = 0, .nsec = 1 * std.time.ns_per_ms }, null);
-    }
-    // 再多等一拍确保 initRuntime 完成 uds_async_fd 设置
-    var wait_count: u32 = 0;
-    while (uds_async_fd == -1 and wait_count < 1000) {
-        _ = std.os.linux.nanosleep(&.{ .sec = 0, .nsec = 1 * std.time.ns_per_ms }, null);
-        wait_count += 1;
-    }
-    if (uds_async_fd == -1) {
-        std.debug.print("udsAsyncEventLoop: uds_async_fd never set, aborting\n", .{});
-        return;
-    }
-    std.debug.print("udsAsyncEventLoop: starting on fd={}\n", .{uds_async_fd});
-
-    while (@as(InitState, @enumFromInt(init_state.load(.acquire))) == .ready) {
-        var header: IpcHeader = undefined;
-        const rc = std.os.linux.read(uds_async_fd, std.mem.asBytes(&header), @sizeOf(IpcHeader));
-        const signed_rc = @as(isize, @bitCast(rc));
-        if (signed_rc <= 0) {
-            if (signed_rc < 0) {
-                const e = std.os.linux.errno(rc);
-                if (e != .AGAIN and e != .INTR) {
-                    std.debug.print("udsAsyncEventLoop: read header failed errno={any}\n", .{e});
-                }
-            } else {
-                std.debug.print("udsAsyncEventLoop: read header returned 0 (EOF/Connection closed by peer)\n", .{});
-                _ = std.os.linux.nanosleep(&.{ .sec = 1, .nsec = 0 }, null);
-            }
-            _ = std.os.linux.nanosleep(&.{ .sec = 0, .nsec = 5 * std.time.ns_per_ms }, null);
-            continue;
-        }
-        if (@as(usize, @intCast(signed_rc)) != @sizeOf(IpcHeader)) {
-            std.debug.print("udsAsyncEventLoop: short header read {} / {}\n", .{ signed_rc, @sizeOf(IpcHeader) });
-            continue;
-        }
-        if (header.magic != 0x5A4C5354) {
-            std.debug.print("udsAsyncEventLoop: bad magic={x} raw_header_bytes={x}\n", .{ header.magic, std.mem.asBytes(&header) });
-            continue;
-        }
-
-        if (header.msg_type != .async_event) {
-            std.debug.print("udsAsyncEventLoop: non-async message type={any} len={}\n", .{ header.msg_type, header.len });
-            // async 通道理论上只承载 async_event；其它消息丢弃
-            if (header.len > 0) {
-                var discard: [256]u8 = undefined;
-                var left: usize = header.len;
-                while (left > 0) {
-                    const want = @min(discard.len, left);
-                    const k = std.os.linux.read(uds_async_fd, &discard, want);
-                    const signed_k = @as(isize, @bitCast(k));
-                    if (signed_k <= 0) break;
-                    left -= @as(usize, @intCast(signed_k));
-                }
-            }
-            continue;
-        }
-
-        if (header.len < @sizeOf(AsyncEvent)) {
-            std.debug.print("udsAsyncEventLoop: header.len={} < sizeOf(AsyncEvent)={}\n", .{ header.len, @sizeOf(AsyncEvent) });
-            continue;
-        }
-        var async: AsyncEvent = undefined;
-        const body_n = std.os.linux.read(uds_async_fd, std.mem.asBytes(&async), @sizeOf(AsyncEvent));
-        const signed_body_n = @as(isize, @bitCast(body_n));
-        if (signed_body_n != @sizeOf(AsyncEvent)) {
-            std.debug.print("udsAsyncEventLoop: short body read {} / {}\n", .{ signed_body_n, @sizeOf(AsyncEvent) });
-            continue;
-        }
-
-        const event_type: EventType = switch (async.event_type) {
-            .accept_ready => .accept_ready,
-            .connected => .connected,
-            .closed => .closed,
-            .err => .err,
-            .send_ready => .send_ready,
-        };
-
-        // 控制面事件现在以 zlstack 完成队列为稳定落点，
-        // 这里的 async 读循环只负责兼容通道 drain，避免再把同一事件复制进 ws.event_queue。
-        const is_accept = async.event_type == .accept_ready;
-        const target_worker: usize = decodeShard(async.handle) % g_worker_count;
-
-        std.debug.print("udsAsyncEventLoop: drained async_event typ={any} handle={} -> worker={} is_accept={}\n", .{ event_type, async.handle, target_worker, is_accept });
-        std.log.debug("ZLCORE async_event: drained typ={any} handle={} -> worker={}", .{ event_type, async.handle, target_worker });
-    }
 }
 
 fn writeAll(fd: i32, data: []const u8) void {
@@ -647,6 +525,12 @@ fn appendPendingRx(conn_id: u64, desc: ShmDescriptor) void {
         std.log.warn("ZLCORE appendPendingRx: append failed conn_id={}", .{conn_id});
         if (desc.len > 0) zlstack_buf_release(@ptrFromInt(desc.buf_index));
     };
+}
+
+fn hasPendingRx(conn_id: u64) bool {
+    pending_rx_mutex.lock();
+    defer pending_rx_mutex.unlock();
+    return pending_rx.contains(conn_id);
 }
 
 fn replayPendingRxForConn(conn_id: u64) void {
@@ -867,7 +751,9 @@ pub fn accept(listener_id: u64) !u64 {
         std.log.warn("ZLCORE accept: missing eventfds for conn_id={} rx_fd={} tx_fd={}", .{ resp.conn_id, rx_fd, tx_fd });
     }
     try conns.put(resp.conn_id, conn);
-    replayPendingRxForConn(resp.conn_id);
+    if (hasPendingRx(resp.conn_id)) {
+        replayPendingRxForConn(resp.conn_id);
+    }
 
     return resp.conn_id;
 }
@@ -1145,81 +1031,32 @@ pub fn driveAndPublishOn(worker_id: u16) !usize {
 }
 
 pub fn reapOn(worker_id: u16) ?SocketEvent {
-    _ = drainRxRing();
-
-    // 1. 先从 zlstack 完成事件队列获取事件（connected/recv_ready/send_ready/closed）
-    //    zlstack_reap_on 返回 sentinel (conn_id=0, listener_id=0) 表示无事件
-    {
-        if (__zlstack_runtime_ready()) {
-            const c_ev = zlstack_reap_on(worker_id);
-            if (c_ev.conn_id != 0 or c_ev.listener_id != 0) {
-                const ev = SocketEvent{
-                    .typ = c_ev.typ,
-                    .conn_id = c_ev.conn_id,
-                    .listener_id = c_ev.listener_id,
-                    .data = if (c_ev.data_ptr) |ptr| @as([*]const u8, @ptrCast(ptr))[0..c_ev.data_len] else null,
-                    .data_len = @intCast(c_ev.data_len),
-                };
-                std.log.debug("reapOn: zlstack event worker={} typ={any} conn_id={?} listener_id={?}", .{
-                    worker_id, ev.typ, ev.conn_id, ev.listener_id,
-                });
-                return ev;
-            }
-        }
-    }
-
-    // 2. 再从 UDS 事件队列获取事件（accept 等控制面事件）
-    const ws = &g_worker_states[worker_id];
-    ws.mutex.lock();
-    defer ws.mutex.unlock();
-    // 移除高频 debug.print，仅在异常情况输出
-        if (ws.event_queue.items.len > 0) {
-            const ev = ws.event_queue.orderedRemove(0);
-            if (ev.typ == .send_ready) {
-                _ = global_stage_stats.completion_send_ready_calls.fetchAdd(1, .monotonic);
-            }
-            std.log.info("reapOn: worker_id={} event typ={any} conn_id={?} listener_id={?} qlen_before={}", .{ worker_id, ev.typ, ev.conn_id, ev.listener_id, ws.event_queue.items.len + 1 });
-            return ev;
-        }
-
-    return null;
+    if (!__zlstack_runtime_ready()) return null;
+    const c_ev = zlstack_reap_on(worker_id);
+    if (c_ev.conn_id == 0 and c_ev.listener_id == 0) return null;
+    return SocketEvent{
+        .typ = c_ev.typ,
+        .conn_id = c_ev.conn_id,
+        .listener_id = c_ev.listener_id,
+        .data = if (c_ev.data_ptr) |ptr| @as([*]const u8, @ptrCast(ptr))[0..c_ev.data_len] else null,
+        .data_len = @intCast(c_ev.data_len),
+    };
 }
 
 pub fn reapOnBatch(worker_id: u16, out: []SocketEvent) usize {
-    _ = drainRxRing();
-
-    // 1. 先从 zlstack 完成事件队列批量获取事件
     var c_scratch: [64]C_SocketEvent = undefined;
-    const c_count = if (__zlstack_runtime_ready())
-        zlstack_reap_on_batch(worker_id, &c_scratch, @min(out.len, c_scratch.len))
-    else
-        0;
-
-    if (c_count > 0) {
-        for (c_scratch[0..c_count], out[0..c_count]) |c_ev, *ev| {
-            if (c_ev.typ == .send_ready) {
-                _ = global_stage_stats.completion_send_ready_calls.fetchAdd(1, .monotonic);
-            }
-            ev.* = .{
-                .typ = c_ev.typ,
-                .conn_id = c_ev.conn_id,
-                .listener_id = c_ev.listener_id,
-                .data = if (c_ev.data_ptr) |ptr| @as([*]const u8, @ptrCast(ptr))[0..c_ev.data_len] else null,
-                .data_len = @intCast(c_ev.data_len),
-            };
-        }
-        return c_count;
+    if (!__zlstack_runtime_ready()) return 0;
+    const c_count = zlstack_reap_on_batch(worker_id, &c_scratch, @min(out.len, c_scratch.len));
+    for (c_scratch[0..c_count], out[0..c_count]) |c_ev, *ev| {
+        ev.* = .{
+            .typ = c_ev.typ,
+            .conn_id = c_ev.conn_id,
+            .listener_id = c_ev.listener_id,
+            .data = if (c_ev.data_ptr) |ptr| @as([*]const u8, @ptrCast(ptr))[0..c_ev.data_len] else null,
+            .data_len = @intCast(c_ev.data_len),
+        };
     }
-
-    // 2. 再从 UDS 事件队列获取事件
-    const ws = &g_worker_states[worker_id];
-    ws.mutex.lock();
-    defer ws.mutex.unlock();
-
-    const count = @min(out.len, ws.event_queue.items.len);
-    @memcpy(out[0..count], ws.event_queue.items[0..count]);
-    ws.event_queue.items = ws.event_queue.items[count..];
-    return count;
+    return c_count;
 }
 
 pub fn sendBatchMulti(reqs: []const SendRequest) !usize {
@@ -1437,11 +1274,36 @@ fn poolRxPop(out_desc: *ShmDescriptor) bool {
 fn drainRxRing() usize {
     if (@as(InitState, @enumFromInt(init_state.load(.acquire))) != .ready) return 0;
 
+    // FLAG_CONNECTED / FLAG_SEND_READY \u5b9a\u4e49\u5fc5\u987b\u4e0e zlstack-abi/src/ipc.zig \u4e2d\u4fdd\u6301\u4e00\u81f4
+    const FLAG_CONNECTED: u32 = 8;
+    const FLAG_SEND_READY: u32 = 16;
+
     var count: usize = 0;
     var desc: ShmDescriptor = undefined;
 
     while (poolRxPop(&desc)) {
         count += 1;
+
+        // Phase 1: \u63a7\u5236\u9762\u901a\u77e5\u5e27\uff08connected / send_ready\uff09\u3002
+        // len==0 \u4e14 flags \u5339\u914d\u63a7\u5236\u6807\u5fd7\u65f6\uff0c\u4e0d\u5411 conn.rx_descs \u8ffd\u52a0\uff08\u6ca1\u6709\u6570\u636e payload\uff09\uff0c
+        // \u76f4\u63a5\u628a\u5bf9\u5e94\u7684 SocketEvent \u63a8\u5165 ws.event_queue\u3002
+        if (desc.len == 0 and (desc.flags & FLAG_CONNECTED != 0 or desc.flags & FLAG_SEND_READY != 0)) {
+            const event_type: EventType = if (desc.flags & FLAG_CONNECTED != 0) .connected else .send_ready;
+            const target_worker = decodeShard(desc.conn_id) % g_worker_count;
+            const ws = &g_worker_states[target_worker];
+            ws.mutex.lock();
+            ws.event_queue.ensureTotalCapacity(std.heap.c_allocator, ws.event_queue.items.len + 1) catch {};
+            ws.event_queue.appendAssumeCapacity(.{
+                .typ = event_type,
+                .conn_id = desc.conn_id,
+                .listener_id = null,
+                .data = null,
+                .data_len = 0,
+            });
+            ws.mutex.unlock();
+            std.log.debug("drainRxRing: control event typ={any} conn_id={}", .{ event_type, desc.conn_id });
+            continue;
+        }
 
         conns_mutex.lock();
         const conn_opt = conns.get(desc.conn_id);
@@ -1477,9 +1339,9 @@ fn drainRxRing() usize {
             });
             ws.mutex.unlock();
         } else {
-            // 缓存孤儿帧（包括 FIN/RST），待 accept() 后在 replayPendingRxForConn 中回放。
-            // FIN/RST 帧 desc.len==0、buf_index==0（哨兵），appendPendingRx 内部已做保护。
-            // 不再直接丢弃 FIN/RST，否则 app 永远看不到连接关闭信号。
+            // \u7f13\u5b58\u5b64\u513f\u5e27\uff08\u5305\u62ec FIN/RST\uff09\uff0c\u5f85 accept() \u540e\u5728 replayPendingRxForConn \u4e2d\u56de\u653e\u3002
+            // FIN/RST \u5e27 desc.len==0\u3001buf_index==0\uff08\u54e8\u5175\uff09\uff0cappendPendingRx \u5185\u90e8\u5df2\u505a\u4fdd\u62a4\u3002
+            // \u4e0d\u518d\u76f4\u63a5\u4e22\u5f03 FIN/RST\uff0c\u5426\u5219 app \u6c38\u8fdc\u770b\u4e0d\u5230\u8fde\u63a5\u5173\u95ed\u4fe1\u53f7\u3002
             appendPendingRx(desc.conn_id, desc);
         }
     }
