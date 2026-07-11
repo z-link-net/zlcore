@@ -1218,6 +1218,11 @@ pub fn close(conn_id: u64) !void {
 
     while (conn.rx_descs.items.len > 0) {
         const desc = conn.rx_descs.orderedRemove(0);
+        // 防御：buf_index=0 表示未初始化的描述符，跳过避免空指针 panic
+        if (desc.buf_index == 0) {
+            std.log.warn("ZLCORE close: skipping uninitialized rx_desc (conn_id={} buf_index=0 len={})", .{ conn_id, desc.len });
+            continue;
+        }
         zlstack_buf_release(@ptrFromInt(desc.buf_index));
     }
     conn.rx_descs.deinit(std.heap.c_allocator);
@@ -1602,23 +1607,32 @@ fn drainRxRing() usize {
 
         if (conn_opt) |conn| {
             conn.mutex.lock();
-            conn.rx_descs.ensureTotalCapacity(std.heap.c_allocator, conn.rx_descs.items.len + 1) catch {};
-            conn.rx_descs.appendAssumeCapacity(desc);
-            conn.mutex.unlock();
 
             var event_type: EventType = .recv_ready;
+            var is_close_event = false;
             if (desc.len == 0) {
                 if (desc.flags & ShmDescriptor.FLAG_FIN != 0) {
                     event_type = .closed;
                     conn.state = .closing;
+                    is_close_event = true;
                 } else if (desc.flags & ShmDescriptor.FLAG_RST != 0) {
                     event_type = .reset;
                     conn.state = .closed;
+                    is_close_event = true;
                 } else if (desc.flags & ShmDescriptor.FLAG_ERR != 0) {
                     event_type = .err;
                     conn.state = .closed;
+                    is_close_event = true;
                 }
             }
+
+            // 关闭事件 (FIN/RST/ERR, len=0, buf_index=0) 不应 append 到 rx_descs
+            // 否则 close() 中遍历 rx_descs 会遇到 buf_index=0 触发空指针 panic
+            if (!is_close_event) {
+                conn.rx_descs.ensureTotalCapacity(std.heap.c_allocator, conn.rx_descs.items.len + 1) catch {};
+                conn.rx_descs.appendAssumeCapacity(desc);
+            }
+            conn.mutex.unlock();
 
             enqueueLocalEvent(decodeShard(desc.conn_id), .{
                 .typ = event_type,
