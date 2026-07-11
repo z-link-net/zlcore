@@ -115,7 +115,6 @@ const CloseConnResp = zabi.ipc.CloseConnResp;
 const AsyncEventType = zabi.ipc.AsyncEventType;
 const AsyncEvent = zabi.ipc.AsyncEvent;
 
-
 // ============================================================================
 // 共享内存池描述符类型（内部使用）
 // ============================================================================
@@ -295,6 +294,16 @@ pub fn getWorkersCount(allocator: std.mem.Allocator) usize {
         return std.fmt.parseInt(usize, std.mem.span(w_str), 10) catch 1;
     }
     if (readCountFromConfig(allocator, "global", "workers")) |count| {
+        return count;
+    }
+    return 1;
+}
+
+pub fn getQueueCount(allocator: std.mem.Allocator) usize {
+    if (std.c.getenv("ZLSTACK_AF_XDP_QUEUE_COUNT")) |count_str| {
+        return std.fmt.parseInt(usize, std.mem.span(count_str), 10) catch 1;
+    }
+    if (readCountFromConfig(allocator, "af_xdp", "queue_count")) |count| {
         return count;
     }
     return 1;
@@ -1237,7 +1246,7 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
         @intCast(backend_epoll_fd),
         @intFromPtr(&events),
         events.len,
-        timeout_ms,
+        @intCast(@max(timeout_ms, 0)),
     );
     if (std.os.linux.errno(rc) != .SUCCESS) return error.EpollWaitFailed;
     var count: usize = 0;
@@ -1249,7 +1258,7 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
             control_mutex.lock();
             defer control_mutex.unlock();
             if (in_flight_command == null) {
-                pumpIpc() catch |err| {
+                _ = pumpIpc() catch |err| {
                     closeIpcConnection();
                     return err;
                 };
