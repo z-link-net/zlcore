@@ -289,6 +289,45 @@ fn readCountFromConfig(allocator: std.mem.Allocator, section_name: []const u8, k
     return null;
 }
 
+fn isManyToMany(allocator: std.mem.Allocator) bool {
+    const raw_path = std.c.getenv("ZLSTACK_CONFIG_FILE") orelse return false;
+    const path = std.mem.span(raw_path);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const data = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024)) catch return false;
+    defer allocator.free(data);
+
+    var in_section = false;
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (trimmed.len == 0 or trimmed[0] == '#') continue;
+
+        if (trimmed[0] == '[' and trimmed[trimmed.len - 1] == ']') {
+            const section = std.mem.trim(u8, trimmed, "[] ");
+            in_section = std.mem.eql(u8, section, "global");
+            continue;
+        }
+
+        if (!in_section) continue;
+        const eq_idx = std.mem.indexOf(u8, trimmed, "=") orelse continue;
+        const key = std.mem.trim(u8, trimmed[0..eq_idx], " ");
+        if (!std.mem.eql(u8, key, "worker_mode")) continue;
+
+        const raw_val = std.mem.trim(u8, trimmed[eq_idx + 1 ..], " \"");
+        return std.mem.eql(u8, raw_val, "many_to_many") or std.mem.eql(u8, raw_val, "adaptive");
+    }
+
+    return false;
+}
+
+fn getActualWorkerId(worker_id: u16) u16 {
+    if (isManyToMany(std.heap.c_allocator)) {
+        const q_count = getQueueCount(std.heap.c_allocator);
+        return @intCast(q_count + worker_id);
+    }
+    return worker_id;
+}
+
 pub fn getWorkersCount(allocator: std.mem.Allocator) usize {
     if (std.c.getenv("ZLSTACK_WORKERS")) |w_str| {
         return std.fmt.parseInt(usize, std.mem.span(w_str), 10) catch 1;
@@ -640,7 +679,8 @@ fn enqueueLocalEvent(worker_id: u16, event: SocketEvent) !void {
 }
 
 fn dequeueLocalEvent(worker_id: u16) ?SocketEvent {
-    const ws = &g_worker_states[worker_id % g_worker_states.len];
+    const actual_id = getActualWorkerId(worker_id);
+    const ws = &g_worker_states[actual_id % g_worker_states.len];
     ws.mutex.lock();
     defer ws.mutex.unlock();
     if (ws.event_queue.items.len == 0) return null;
@@ -825,8 +865,44 @@ fn replayPendingRxForConn(conn_id: u64) void {
         return;
     };
 
+    var has_data = false;
+    var close_evt: ?EventType = null;
     for (entry.value.items) |desc| {
         conn.rx_descs.appendAssumeCapacity(desc);
+        if (desc.len > 0) {
+            has_data = true;
+        } else {
+            if (desc.flags & ShmDescriptor.FLAG_FIN != 0) {
+                close_evt = .closed;
+                conn.state = .closing;
+            } else if (desc.flags & ShmDescriptor.FLAG_RST != 0) {
+                close_evt = .reset;
+                conn.state = .closed;
+            } else if (desc.flags & ShmDescriptor.FLAG_ERR != 0) {
+                close_evt = .err;
+                conn.state = .closed;
+            }
+        }
+    }
+
+    const shard_idx = decodeShard(conn_id);
+    if (has_data) {
+        enqueueLocalEvent(shard_idx, .{
+            .typ = .recv_ready,
+            .conn_id = conn_id,
+            .listener_id = null,
+            .data = null,
+            .data_len = 0,
+        }) catch {};
+    }
+    if (close_evt) |evt| {
+        enqueueLocalEvent(shard_idx, .{
+            .typ = evt,
+            .conn_id = conn_id,
+            .listener_id = null,
+            .data = null,
+            .data_len = 0,
+        }) catch {};
     }
 }
 
@@ -1241,7 +1317,8 @@ pub fn getStateById(conn_id: u64) ConnState {
 
 pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     initRuntime();
-    const ws = &g_worker_states[worker_id % g_worker_states.len];
+    const actual_id = getActualWorkerId(worker_id);
+    const ws = &g_worker_states[actual_id % g_worker_states.len];
     ws.wait_mutex.lock();
     defer ws.wait_mutex.unlock();
 
