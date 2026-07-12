@@ -478,7 +478,7 @@ pub fn initRuntime() void {
         std.process.exit(1);
     }
 
-    std.log.err("initRuntime SUCCESS: uds_fd={} worker_count={}", .{ uds_fd, g_worker_count });
+    std.log.info("initRuntime SUCCESS: uds_fd={} worker_count={}", .{ uds_fd, g_worker_count });
 
     // mmap the HugePage pool file
     const hugepage_path_len = std.mem.indexOfScalar(u8, &resp.hugepage_path, 0) orelse resp.hugepage_path.len;
@@ -964,7 +964,7 @@ pub fn listen(port: u16) !u64 {
 }
 
 pub fn listenOnAllShards(port: u16) !void {
-    std.log.err("listenOnAllShards ENTRY: port={} uds_fd={}", .{ port, uds_fd });
+    std.log.debug("listenOnAllShards ENTRY: port={} uds_fd={}", .{ port, uds_fd });
     initRuntime();
 
     control_mutex.lock();
@@ -973,14 +973,14 @@ pub fn listenOnAllShards(port: u16) !void {
     const req = BindPortReq{ .port = port };
     const resp = try issueIpcCommand(uds_fd, BindPortResp, .bind_port_all, req, null, null);
 
-    std.log.err("listenOnAllShards RESP: port={} status={} listener_id={}", .{ port, resp.status, resp.listener_id });
+    std.log.debug("listenOnAllShards RESP: port={} status={} listener_id={}", .{ port, resp.status, resp.listener_id });
 
     if (resp.status != 0) {
         std.log.err("ZLCORE listenOnAllShards: bind_port_all resp.status={d}", .{resp.status});
         return mapIpcError(resp.status);
     }
 
-    std.log.err("listenOnAllShards SUCCESS: port={} listener_id={}", .{ port, resp.listener_id });
+    std.log.info("listenOnAllShards SUCCESS: port={} listener_id={}", .{ port, resp.listener_id });
 
     // Broadcast listen does not produce a single stable listener handle.
     // The app receives listener_id from accept_ready events.
