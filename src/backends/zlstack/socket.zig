@@ -208,6 +208,8 @@ var g_buffer_count: u32 = 0;
 var g_buffer_size: u32 = 0;
 
 var g_worker_count: usize = 1;
+var g_is_many_to_many: bool = false;
+var g_queue_count: usize = 1;
 
 // Global Connection Map
 const Connection = struct {
@@ -236,6 +238,7 @@ const WorkerState = struct {
 var g_worker_states: [128]WorkerState = undefined;
 
 // Connection tracker
+pub const SHARD_SHIFT = zabi.Handle.SHARD_SHIFT;
 pub const ConnState = enum {
     init,
     bound,
@@ -289,7 +292,7 @@ fn readCountFromConfig(allocator: std.mem.Allocator, section_name: []const u8, k
     return null;
 }
 
-fn isManyToMany(allocator: std.mem.Allocator) bool {
+fn isManyToManyFromFile(allocator: std.mem.Allocator) bool {
     const raw_path = std.c.getenv("ZLSTACK_CONFIG_FILE") orelse return false;
     const path = std.mem.span(raw_path);
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -320,6 +323,11 @@ fn isManyToMany(allocator: std.mem.Allocator) bool {
     return false;
 }
 
+fn isManyToMany(allocator: std.mem.Allocator) bool {
+    _ = allocator;
+    return g_is_many_to_many;
+}
+
 fn getActualWorkerId(worker_id: u16) u16 {
     if (isManyToMany(std.heap.c_allocator)) {
         const q_count = getQueueCount(std.heap.c_allocator);
@@ -338,7 +346,7 @@ pub fn getWorkersCount(allocator: std.mem.Allocator) usize {
     return 1;
 }
 
-pub fn getQueueCount(allocator: std.mem.Allocator) usize {
+fn getQueueCountFromFile(allocator: std.mem.Allocator) usize {
     if (std.c.getenv("ZLSTACK_AF_XDP_QUEUE_COUNT")) |count_str| {
         return std.fmt.parseInt(usize, std.mem.span(count_str), 10) catch 1;
     }
@@ -346,6 +354,11 @@ pub fn getQueueCount(allocator: std.mem.Allocator) usize {
         return count;
     }
     return 1;
+}
+
+pub fn getQueueCount(allocator: std.mem.Allocator) usize {
+    _ = allocator;
+    return g_queue_count;
 }
 
 fn connectUnixSeqpacket(path: []const u8) !i32 {
@@ -441,8 +454,10 @@ pub fn initRuntime() void {
         return;
     }
 
-    // Load worker count
+    // Load worker count and configurations
     g_worker_count = getWorkersCount(std.heap.c_allocator);
+    g_is_many_to_many = isManyToManyFromFile(std.heap.c_allocator);
+    g_queue_count = getQueueCountFromFile(std.heap.c_allocator);
 
     // Initialize worker states
     for (0..128) |i| {
@@ -668,7 +683,10 @@ fn recvIpcRecordNonBlocking(fd: i32) !?IpcRecord {
 }
 
 fn enqueueLocalEvent(worker_id: u16, event: SocketEvent) !void {
-    const ws = &g_worker_states[worker_id % g_worker_states.len];
+    const q_count = getQueueCount(std.heap.c_allocator);
+    const queue_idx = worker_id % q_count;
+    const actual_id = getActualWorkerId(@intCast(queue_idx));
+    const ws = &g_worker_states[actual_id % g_worker_states.len];
     ws.mutex.lock();
     defer ws.mutex.unlock();
     try ws.event_queue.append(std.heap.c_allocator, event);
@@ -815,19 +833,19 @@ fn appendPendingRx(conn_id: u64, desc: ShmDescriptor) void {
     const gop = pending_rx.getOrPut(conn_id) catch {
         std.log.warn("ZLCORE appendPendingRx: getOrPut failed conn_id={}", .{conn_id});
         // buf_index==0 是 FIN/RST 哨兵值，不是真实 buffer，不能释放
-        if (desc.len > 0) zlstack_buf_release(@ptrFromInt(desc.buf_index));
+        if (desc.len > 0) shmReleaseBuffer(desc.buf_index);
         return;
     };
     if (!gop.found_existing) {
         gop.value_ptr.* = std.ArrayList(ShmDescriptor).initCapacity(std.heap.c_allocator, 0) catch {
             std.log.warn("ZLCORE appendPendingRx: init list failed conn_id={}", .{conn_id});
-            if (desc.len > 0) zlstack_buf_release(@ptrFromInt(desc.buf_index));
+            if (desc.len > 0) shmReleaseBuffer(desc.buf_index);
             return;
         };
     }
     gop.value_ptr.append(std.heap.c_allocator, desc) catch {
         std.log.warn("ZLCORE appendPendingRx: append failed conn_id={}", .{conn_id});
-        if (desc.len > 0) zlstack_buf_release(@ptrFromInt(desc.buf_index));
+        if (desc.len > 0) shmReleaseBuffer(desc.buf_index);
     };
 }
 
@@ -850,7 +868,7 @@ fn replayPendingRxForConn(conn_id: u64) void {
     const conn = conns.get(conn_id) orelse {
         for (entry.value.items) |desc| {
             // buf_index==0 是 FIN/RST 哨兵值，不是真实 buffer
-            if (desc.len > 0) zlstack_buf_release(@ptrFromInt(desc.buf_index));
+            if (desc.len > 0) shmReleaseBuffer(desc.buf_index);
         }
         return;
     };
@@ -860,7 +878,7 @@ fn replayPendingRxForConn(conn_id: u64) void {
 
     conn.rx_descs.ensureTotalCapacity(std.heap.c_allocator, conn.rx_descs.items.len + entry.value.items.len) catch {
         for (entry.value.items) |desc| {
-            zlstack_buf_release(@ptrFromInt(desc.buf_index));
+            if (desc.len > 0) shmReleaseBuffer(desc.buf_index);
         }
         return;
     };
@@ -1108,25 +1126,9 @@ pub fn send(conn_id: u64, buf: []const u8) !usize {
 
     if (conn.state == .closed) return error.ConnectionResetByPeer;
 
-    // Allocate buffer from SHM free_stack directly (works in both daemon and client process)
-    const header = g_pool_header orelse return error.WouldBlock;
-    const free_stack = g_free_stack orelse return error.WouldBlock;
+    // The daemon releases this ownership after consuming the TX descriptor.
     const buffers = g_buffers orelse return error.WouldBlock;
-
-    // Spin-lock to allocate a buffer index from the shared free stack
-    while (header.alloc_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-        std.atomic.spinLoopHint();
-    }
-    const buf_idx: u32 = blk: {
-        if (header.free_stack_top == 0) {
-            header.alloc_lock.store(false, .release);
-            return error.WouldBlock;
-        }
-        header.free_stack_top -= 1;
-        const idx = free_stack[header.free_stack_top];
-        header.alloc_lock.store(false, .release);
-        break :blk idx;
-    };
+    const buf_idx = shmAllocBuffer() orelse return error.WouldBlock;
 
     // Copy data into the SHM buffer
     const buf_offset = @as(usize, buf_idx) * @as(usize, g_buffer_size);
@@ -1144,15 +1146,7 @@ pub fn send(conn_id: u64, buf: []const u8) !usize {
 
     // Push to TX ring
     if (!txPush(desc)) {
-        // Release buffer back to free_stack on TX ring full
-        while (header.alloc_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-            std.atomic.spinLoopHint();
-        }
-        if (header.free_stack_top < header.buffer_count) {
-            free_stack[header.free_stack_top] = buf_idx;
-            header.free_stack_top += 1;
-        }
-        header.alloc_lock.store(false, .release);
+        shmReleaseBuffer(buf_idx);
         return error.WouldBlock;
     }
 
@@ -1210,7 +1204,7 @@ pub fn recv(conn_id: u64, out: []u8) !usize {
         remaining_desc.len -= @intCast(read_len);
         conn.partial_desc = remaining_desc;
     } else {
-        zlstack_buf_release(@ptrFromInt(desc.buf_index));
+        shmReleaseBuffer(desc.buf_index);
     }
 
     return read_len;
@@ -1255,7 +1249,7 @@ pub fn recvZcTcp(conn_id: u64) !ZcBuffer {
 pub fn releaseZcBuffer(handle: *anyopaque) void {
     const val = @intFromPtr(handle);
     if (val > 1) {
-        zlstack_buf_release(handle);
+        shmReleaseBuffer(@intCast(val - 2));
     }
 }
 
@@ -1299,7 +1293,7 @@ pub fn close(conn_id: u64) !void {
             std.log.warn("ZLCORE close: skipping uninitialized rx_desc (conn_id={} buf_index=0 len={})", .{ conn_id, desc.len });
             continue;
         }
-        zlstack_buf_release(@ptrFromInt(desc.buf_index));
+        shmReleaseBuffer(desc.buf_index);
     }
     conn.rx_descs.deinit(std.heap.c_allocator);
 
@@ -1516,8 +1510,7 @@ pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8)
     // Encode destination address into conn_id
     const encoded_conn_id: u64 = @as(u64, dst_ip) << 32 | @as(u64, dst_port) << 16 | (handle & 0xFFFF);
 
-    const buf_idx = zlstack_buf_alloc() orelse return error.WouldBlock;
-    const buf_ptr_idx = @intFromPtr(buf_idx);
+    const buf_ptr_idx = shmAllocBuffer() orelse return error.WouldBlock;
     const slice = if (g_buffers) |buffers| buffers[buf_ptr_idx * g_buffer_size .. buf_ptr_idx * g_buffer_size + g_buffer_size] else return error.WouldBlock;
     const write_len = @min(slice.len, buf.len);
     @memcpy(slice[0..write_len], buf[0..write_len]);
@@ -1531,7 +1524,7 @@ pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8)
     };
 
     if (!txPush(desc)) {
-        zlstack_buf_release(buf_idx);
+        shmReleaseBuffer(buf_ptr_idx);
         return error.WouldBlock;
     }
 
@@ -1549,7 +1542,7 @@ pub fn udpRecv(handle: UdpHandle, out: []u8) !UdpRecv {
         const read_len = @min(out.len, desc.len);
         const slice = if (g_buffers) |buffers| buffers[desc.buf_index * g_buffer_size .. desc.buf_index * g_buffer_size + desc.len] else return error.WouldBlock;
         @memcpy(out[0..read_len], slice[desc.offset .. desc.offset + read_len]);
-        zlstack_buf_release(@ptrFromInt(desc.buf_index));
+        shmReleaseBuffer(desc.buf_index);
         return .{ .n = read_len, .conn_id = handle };
     }
 
@@ -1604,7 +1597,48 @@ fn resolveHost(host: []const u8) !u32 {
     return std.mem.readInt(u32, &addr.bytes, .big);
 }
 
-// TX ring push (using extern function)
+fn shmAllocBuffer() ?u32 {
+    const header = g_pool_header orelse return null;
+    const free_stack = g_free_stack orelse return null;
+    const ref_counts = g_ref_counts orelse return null;
+
+    while (header.alloc_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
+    }
+    defer header.alloc_lock.store(false, .release);
+    if (header.free_stack_top == 0) return null;
+    header.free_stack_top -= 1;
+    const buf_idx = free_stack[header.free_stack_top];
+    if (buf_idx == 0 or buf_idx >= header.buffer_count) return null;
+    ref_counts[buf_idx].store(1, .release);
+    return buf_idx;
+}
+
+fn shmReleaseBuffer(buf_idx: u32) void {
+    const header = g_pool_header orelse return;
+    const free_stack = g_free_stack orelse return;
+    const ref_counts = g_ref_counts orelse return;
+    if (buf_idx == 0 or buf_idx >= header.buffer_count) return;
+
+    while (true) {
+        const current = ref_counts[buf_idx].load(.acquire);
+        if (current == 0) return;
+        if (ref_counts[buf_idx].cmpxchgWeak(current, current - 1, .acq_rel, .acquire) == null) {
+            if (current != 1) return;
+            while (header.alloc_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+                std.atomic.spinLoopHint();
+            }
+            if (header.free_stack_top < header.buffer_count - 1) {
+                free_stack[header.free_stack_top] = buf_idx;
+                header.free_stack_top += 1;
+            }
+            header.alloc_lock.store(false, .release);
+            return;
+        }
+    }
+}
+
+// TX ring push follows the ABI MPSC sequence protocol.
 fn txPush(desc: ShmDescriptor) bool {
     if (g_tx_ring == null or g_pool_header == null) return false;
 
@@ -1612,17 +1646,22 @@ fn txPush(desc: ShmDescriptor) bool {
     const header = g_pool_header.?;
     const mask = header.ring_mask;
 
-    const w = header.tx_write_index.load(.monotonic);
-    const slot = &ring[w & mask];
-    const seq = slot.sequence.load(.acquire);
-
-    if (seq == w) {
-        slot.desc = desc;
-        slot.sequence.store(w + 1, .release);
-        header.tx_write_index.store(w + 1, .release);
-        return true;
+    while (true) {
+        const w = header.tx_write_index.load(.monotonic);
+        const slot = &ring[w & mask];
+        const seq = slot.sequence.load(.acquire);
+        if (seq == w) {
+            if (header.tx_write_index.cmpxchgWeak(w, w + 1, .acq_rel, .acquire) == null) {
+                slot.desc = desc;
+                slot.sequence.store(w + 1, .release);
+                return true;
+            }
+            continue;
+        }
+        const r = header.tx_read_index.load(.monotonic);
+        if (w -% r >= header.ring_capacity) return false;
+        std.atomic.spinLoopHint();
     }
-    return false;
 }
 
 // RX ring pop (using extern function)

@@ -1,15 +1,16 @@
-// 自旋互斥锁，基于 std.atomic.Mutex 实现忙等待加锁
-// 加锁失败时主动调用 Thread.yield 让出 CPU，避免忙等浪费处理周期
+// 自旋互斥锁，基于 std.atomic.Mutex 实现忙等待加锁。
 const std = @import("std");
 
-// 自旋互斥锁，加锁失败时让出 CPU 后重试
+// Short critical sections dominate the IPC path. sched_yield() causes an
+// expensive context switch on every collision, so use the CPU pause hint while
+// waiting for the owner to release the lock.
 pub const Mutex = struct {
     m: std.atomic.Mutex = .unlocked,
 
     // 尝试加锁，失败则让出 CPU 后重试
     pub fn lock(self: *Mutex) void {
         while (!self.m.tryLock()) {
-            std.Thread.yield() catch {};
+            std.atomic.spinLoopHint();
         }
     }
 

@@ -1,6 +1,14 @@
 // zlcore 核心库入口文件
 // 统一导出三层模块：traits（抽象接口）、impl（默认实现）、utils（通用工具）
+const std = @import("std");
 const build_options = @import("build_options");
+
+/// 全局日志选项：err 级别过滤
+/// zlcore 作为共享库编译时，必须设置此项以抑制热路径中的 info/debug 日志
+/// 否则 socket.send 等热路径函数每次调用都会输出日志，严重影响 QPS
+pub const std_options: std.Options = .{
+    .log_level = .err,
+};
 
 // v1 ABI 共享类型层（统一 handle 编码、事件类型、错误码、配置）
 // 上层应用（zlwebserver / zlquic 等）通过 zlcore 间接访问 zlstack-abi，
