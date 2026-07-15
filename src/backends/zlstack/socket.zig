@@ -1113,10 +1113,31 @@ pub fn connect(host: []const u8, port: u16) !u64 {
     return resp.conn_id;
 }
 
+// P0-IPC诊断: 发送链路各级计数器
+pub var ipc_send_calls: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var ipc_send_badfd: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var ipc_tx_push_ok: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var ipc_tx_push_fail: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var ipc_tx_eventfd_write: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var ipc_rx_pop_count: std.atomic.Value(u64) = .{ .raw = 0 };
+
+pub fn ipcDiagStats() struct { calls: u64, badfd: u64, tx_push_ok: u64, tx_push_fail: u64, tx_eventfd: u64, rx_pop: u64 } {
+    return .{
+        .calls = ipc_send_calls.load(.monotonic),
+        .badfd = ipc_send_badfd.load(.monotonic),
+        .tx_push_ok = ipc_tx_push_ok.load(.monotonic),
+        .tx_push_fail = ipc_tx_push_fail.load(.monotonic),
+        .tx_eventfd = ipc_tx_eventfd_write.load(.monotonic),
+        .rx_pop = ipc_rx_pop_count.load(.monotonic),
+    };
+}
+
 pub fn send(conn_id: u64, buf: []const u8) !usize {
+    _ = ipc_send_calls.fetchAdd(1, .monotonic);
     conns_mutex.lock();
     const conn = conns.get(conn_id) orelse {
         conns_mutex.unlock();
+        _ = ipc_send_badfd.fetchAdd(1, .monotonic);
         return error.BadFd;
     };
     conns_mutex.unlock();
@@ -1147,14 +1168,17 @@ pub fn send(conn_id: u64, buf: []const u8) !usize {
     // Push to TX ring
     if (!txPush(desc)) {
         shmReleaseBuffer(buf_idx);
+        _ = ipc_tx_push_fail.fetchAdd(1, .monotonic);
         return error.WouldBlock;
     }
+    _ = ipc_tx_push_ok.fetchAdd(1, .monotonic);
 
     std.log.info("socket.send: conn_id={} buf_idx={} len={} pushed to TX ring", .{ conn_id, buf_idx, write_len });
 
     const val: u64 = 1;
     if (conn.tx_eventfd >= 0) {
         _ = std.os.linux.write(conn.tx_eventfd, @ptrCast(&val), 8);
+        _ = ipc_tx_eventfd_write.fetchAdd(1, .monotonic);
     }
 
     return write_len;
@@ -1353,6 +1377,17 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
 
     if (local_len > 0) {
         _ = global_stage_stats.completion_send_ready_calls.fetchAdd(@intCast(local_len), .monotonic);
+    }
+
+    // P0-IPC诊断: 每 4096 次输出各级计数器
+    {
+        const tick = ipc_rx_pop_count.load(.monotonic);
+        if (tick % 4096 == 0 and tick > 0) {
+            const d = ipcDiagStats();
+            std.log.warn("IPC_DIAG worker={} | send_calls={} badfd={} tx_push_ok={} tx_push_fail={} tx_eventfd={} rx_pop={}", .{
+                worker_id, d.calls, d.badfd, d.tx_push_ok, d.tx_push_fail, d.tx_eventfd, d.rx_pop,
+            });
+        }
     }
 
     return count + local_len;
@@ -1699,6 +1734,7 @@ fn drainRxRing() usize {
     var desc: ShmDescriptor = undefined;
 
     while (poolRxPop(&desc)) {
+        _ = ipc_rx_pop_count.fetchAdd(1, .monotonic);
         count += 1;
 
         // Phase 1: \u63a7\u5236\u9762\u901a\u77e5\u5e27\uff08connected / send_ready\uff09\u3002
