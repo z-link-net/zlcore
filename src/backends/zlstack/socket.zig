@@ -1112,13 +1112,19 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
             ipc.drainEventfd(fd);
         } else if (fd == ipc.uds_fd) {
             _ = stats.g_poll_wake_uds.fetchAdd(1, .monotonic);
-            lockControlMutex();
-            defer control_mutex.unlock();
+            // P0-修复: Double-checked locking — 先检查 in_flight_command 再决定是否锁 mutex。
+            // 修复前：即使 control 线程正在处理 IPC close（in_flight_command != null），
+            // Worker 0 的 waitOn 也会阻塞在 lockControlMutex() 上，导致 drainRxRing
+            // 无法执行，SHM RX ring 中的 closed/recv_ready 事件积压，服务冻结。
             if (in_flight_command == null) {
-                _ = pumpIpc() catch |err| {
-                    closeIpcConnection();
-                    return err;
-                };
+                lockControlMutex();
+                defer control_mutex.unlock();
+                if (in_flight_command == null) {
+                    _ = pumpIpc() catch |err| {
+                        closeIpcConnection();
+                        return err;
+                    };
+                }
             }
         } else {
             _ = stats.g_poll_wake_rx.fetchAdd(1, .monotonic);
