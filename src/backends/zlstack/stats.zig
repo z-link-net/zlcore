@@ -1,0 +1,163 @@
+const std = @import("std");
+
+pub const StageStats = struct {
+    rx_pkts: u64 = 0,
+    tx_pkts: u64 = 0,
+    rx_bytes: u64 = 0,
+    tx_bytes: u64 = 0,
+    rx_drops: u64 = 0,
+    tx_drops: u64 = 0,
+    app_pipeline_steps: std.atomic.Value(u64) = .init(0),
+    app_recv_calls: std.atomic.Value(u64) = .init(0),
+    app_recv_ns: std.atomic.Value(u64) = .init(0),
+    app_parse_calls: std.atomic.Value(u64) = .init(0),
+    app_parse_ns: std.atomic.Value(u64) = .init(0),
+    app_handler_calls: std.atomic.Value(u64) = .init(0),
+    app_handler_ns: std.atomic.Value(u64) = .init(0),
+    app_send_attempts: std.atomic.Value(u64) = .init(0),
+    app_send_wouldblock: std.atomic.Value(u64) = .init(0),
+    app_send_calls: std.atomic.Value(u64) = .init(0),
+    app_send_ns: std.atomic.Value(u64) = .init(0),
+    completion_send_ready_calls: std.atomic.Value(u64) = .init(0),
+};
+
+var global_stage_stats = StageStats{};
+
+pub fn globalStageStats() *StageStats {
+    return &global_stage_stats;
+}
+
+pub const SocketStageSnapshot = struct {
+    poll_calls: u64,
+    poll_sys_calls: u64,
+    poll_sys_time_total_ns: u64,
+    poll_sys_time_max_ns: u64,
+    poll_event_count: u64,
+    poll_empty_count: u64,
+    poll_wake_eventfd: u64,
+    poll_wake_uds: u64,
+    poll_wake_rx: u64,
+    ctrl_mutex_lock_calls: u64,
+    ctrl_mutex_lock_total_ns: u64,
+    ctrl_mutex_lock_max_ns: u64,
+    send_prepare_calls: u64,
+    send_prepare_total_ns: u64,
+    send_prepare_max_ns: u64,
+    enqueue_tx_calls: u64,
+    enqueue_tx_total_ns: u64,
+    enqueue_tx_max_ns: u64,
+    runtime_flush_calls: u64,
+    runtime_flush_total_ns: u64,
+    runtime_flush_max_ns: u64,
+    ipc_close_calls: u64,
+    ipc_close_total_ns: u64,
+    ipc_close_max_ns: u64,
+    ipc_send_calls: u64,
+    ipc_tx_push_ok: u64,
+    ipc_tx_push_fail: u64,
+    ipc_tx_eventfd: u64,
+    ipc_rx_pop: u64,
+};
+
+pub var g_poll_calls: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var g_poll_sys_calls: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var g_poll_sys_time_total_ns: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var g_poll_sys_time_max_ns: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var g_poll_event_count: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var g_poll_empty_count: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var g_poll_wake_eventfd: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var g_poll_wake_uds: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var g_poll_wake_rx: std.atomic.Value(u64) = .{ .raw = 0 };
+
+pub var g_ctrl_mutex_lock_calls: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var g_ctrl_mutex_lock_total_ns: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var g_ctrl_mutex_lock_max_ns: std.atomic.Value(u64) = .{ .raw = 0 };
+
+pub var g_send_prepare_calls: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var g_send_prepare_total_ns: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var g_send_prepare_max_ns: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var g_enqueue_tx_calls: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var g_enqueue_tx_total_ns: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var g_enqueue_tx_max_ns: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var g_runtime_flush_calls: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var g_runtime_flush_total_ns: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var g_runtime_flush_max_ns: std.atomic.Value(u64) = .{ .raw = 0 };
+
+pub var g_ipc_close_calls: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var g_ipc_close_total_ns: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var g_ipc_close_max_ns: std.atomic.Value(u64) = .{ .raw = 0 };
+
+pub var ipc_send_calls: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var ipc_send_badfd: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var ipc_tx_push_ok: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var ipc_tx_push_fail: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var ipc_tx_eventfd_write: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var ipc_rx_pop_count: std.atomic.Value(u64) = .{ .raw = 0 };
+
+const XdpDebugInfo = extern struct {
+    rx_seen_packets: u64,
+    rx_dropped_sys: u64,
+    poll_calls: u64,
+    poll_sys_calls: u64,
+    poll_sys_time_total_ns: u64,
+    poll_sys_time_max_ns: u64,
+};
+
+var g_xdp_debug_info: XdpDebugInfo = .{ .rx_seen_packets = 0, .rx_dropped_sys = 0, .poll_calls = 0, .poll_sys_calls = 0, .poll_sys_time_total_ns = 0, .poll_sys_time_max_ns = 0 };
+
+pub fn ipcDiagStats() struct { calls: u64, badfd: u64, tx_push_ok: u64, tx_push_fail: u64, tx_eventfd: u64, rx_pop: u64 } {
+    return .{
+        .calls = ipc_send_calls.load(.monotonic),
+        .badfd = ipc_send_badfd.load(.monotonic),
+        .tx_push_ok = ipc_tx_push_ok.load(.monotonic),
+        .tx_push_fail = ipc_tx_push_fail.load(.monotonic),
+        .tx_eventfd = ipc_tx_eventfd_write.load(.monotonic),
+        .rx_pop = ipc_rx_pop_count.load(.monotonic),
+    };
+}
+
+pub fn getSocketStageSnapshot() SocketStageSnapshot {
+    return .{
+        .poll_calls = g_poll_calls.load(.monotonic),
+        .poll_sys_calls = g_poll_sys_calls.load(.monotonic),
+        .poll_sys_time_total_ns = g_poll_sys_time_total_ns.load(.monotonic),
+        .poll_sys_time_max_ns = g_poll_sys_time_max_ns.load(.monotonic),
+        .poll_event_count = g_poll_event_count.load(.monotonic),
+        .poll_empty_count = g_poll_empty_count.load(.monotonic),
+        .poll_wake_eventfd = g_poll_wake_eventfd.load(.monotonic),
+        .poll_wake_uds = g_poll_wake_uds.load(.monotonic),
+        .poll_wake_rx = g_poll_wake_rx.load(.monotonic),
+        .ctrl_mutex_lock_calls = g_ctrl_mutex_lock_calls.load(.monotonic),
+        .ctrl_mutex_lock_total_ns = g_ctrl_mutex_lock_total_ns.load(.monotonic),
+        .ctrl_mutex_lock_max_ns = g_ctrl_mutex_lock_max_ns.load(.monotonic),
+        .send_prepare_calls = g_send_prepare_calls.load(.monotonic),
+        .send_prepare_total_ns = g_send_prepare_total_ns.load(.monotonic),
+        .send_prepare_max_ns = g_send_prepare_max_ns.load(.monotonic),
+        .enqueue_tx_calls = g_enqueue_tx_calls.load(.monotonic),
+        .enqueue_tx_total_ns = g_enqueue_tx_total_ns.load(.monotonic),
+        .enqueue_tx_max_ns = g_enqueue_tx_max_ns.load(.monotonic),
+        .runtime_flush_calls = g_runtime_flush_calls.load(.monotonic),
+        .runtime_flush_total_ns = g_runtime_flush_total_ns.load(.monotonic),
+        .runtime_flush_max_ns = g_runtime_flush_max_ns.load(.monotonic),
+        .ipc_close_calls = g_ipc_close_calls.load(.monotonic),
+        .ipc_close_total_ns = g_ipc_close_total_ns.load(.monotonic),
+        .ipc_close_max_ns = g_ipc_close_max_ns.load(.monotonic),
+        .ipc_send_calls = ipc_send_calls.load(.monotonic),
+        .ipc_tx_push_ok = ipc_tx_push_ok.load(.monotonic),
+        .ipc_tx_push_fail = ipc_tx_push_fail.load(.monotonic),
+        .ipc_tx_eventfd = ipc_tx_eventfd_write.load(.monotonic),
+        .ipc_rx_pop = ipc_rx_pop_count.load(.monotonic),
+    };
+}
+
+pub fn getXdpDebugInfo() ?*anyopaque {
+    g_xdp_debug_info = .{
+        .rx_seen_packets = ipc_rx_pop_count.load(.monotonic),
+        .rx_dropped_sys = 0,
+        .poll_calls = g_poll_calls.load(.monotonic),
+        .poll_sys_calls = g_poll_sys_calls.load(.monotonic),
+        .poll_sys_time_total_ns = g_poll_sys_time_total_ns.load(.monotonic),
+        .poll_sys_time_max_ns = g_poll_sys_time_max_ns.load(.monotonic),
+    };
+    return @ptrCast(&g_xdp_debug_info);
+}
