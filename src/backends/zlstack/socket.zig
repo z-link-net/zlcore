@@ -389,6 +389,13 @@ fn pumpIpc() !bool {
             continue;
         }
         const pending = in_flight_command orelse {
+            // P0-性能: fire-and-forget close 响应 — 无 pending command 时静默丢弃。
+            // close_conn 响应在 fire-and-forget 模式下没有对应的 in_flight_command，
+            // 此处静默丢弃以避免 UnexpectedResponse 错误断开 IPC 连接。
+            if (record.header.msg_type == .close_conn) {
+                record.closeFds();
+                continue;
+            }
             record.closeFds();
             return error.UnexpectedResponse;
         };
@@ -1005,29 +1012,17 @@ pub fn close(conn_id: u64) !void {
     conn.mutex.unlock();
 
     if (conn.ipc_owned) {
+        // P0-性能: fire-and-forget close — 发送 close 请求但不等待响应。
+        // 之前的同步 IPC close (issueIpcCommand + waitForIpcResponse) 阻塞 worker 线程
+        // avg 5ms / max 14ms，在高并发下导致级联超时和服务冻结。
+        // close_conn 的响应不携带关键信息（仅 status），可安全丢弃。
+        // zlstackd 侧仍会执行完整的 close 清理（eventfd/port map/session）。
         lockControlMutex();
         defer control_mutex.unlock();
         const req = CloseConnReq{ .conn_id = conn_id };
-        var ipc_t0: std.os.linux.timespec = undefined;
-        _ = std.os.linux.clock_gettime(.MONOTONIC, &ipc_t0);
-        const ipc_start: u64 = @as(u64, @intCast(ipc_t0.sec)) * 1_000_000_000 + @as(u64, @intCast(ipc_t0.nsec));
-        _ = issueIpcCommand(ipc.uds_fd, CloseConnResp, .close_conn, req, null, null) catch {};
-        var ipc_t1: std.os.linux.timespec = undefined;
-        _ = std.os.linux.clock_gettime(.MONOTONIC, &ipc_t1);
-        const ipc_end: u64 = @as(u64, @intCast(ipc_t1.sec)) * 1_000_000_000 + @as(u64, @intCast(ipc_t1.nsec));
-        if (ipc_end >= ipc_start) {
-            const ipc_elapsed = ipc_end - ipc_start;
-            _ = stats.g_ipc_close_calls.fetchAdd(1, .monotonic);
-            _ = stats.g_ipc_close_total_ns.fetchAdd(ipc_elapsed, .monotonic);
-            var cur_max = stats.g_ipc_close_max_ns.load(.monotonic);
-            while (ipc_elapsed > cur_max) {
-                if (stats.g_ipc_close_max_ns.cmpxchgWeak(cur_max, ipc_elapsed, .monotonic, .monotonic)) |actual| {
-                    cur_max = actual;
-                } else {
-                    break;
-                }
-            }
-        }
+        ipc.sendIpcRecord(ipc.uds_fd, .close_conn, std.mem.asBytes(&req)) catch {};
+        // 统计：仅记录调用次数，不再测量等待时间（fire-and-forget 无等待）
+        _ = stats.g_ipc_close_calls.fetchAdd(1, .monotonic);
     } else {
         zlstack_ipc_close_conn(conn_id);
     }
