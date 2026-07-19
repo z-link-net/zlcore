@@ -158,6 +158,7 @@ fn validateReceivedFd(fd: i32) bool {
 }
 
 pub fn sendIpcRecord(fd: i32, msg_type: zabi.ipc.IpcMsgType, payload: []const u8) !void {
+    if (fd < 0) return error.NotConnected;
     if (payload.len + ipc_header_len > zabi.ipc.MAX_IPC_RECORD_BYTES) return error.RecordTooLarge;
     const header = zabi.ipc.IpcHeader{ .msg_type = msg_type, .reserved = 0, .len = @intCast(payload.len) };
     var iov = [2]std.posix.iovec{
