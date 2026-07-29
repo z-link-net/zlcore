@@ -46,13 +46,21 @@ pub fn connectUnixSeqpacket(path: []const u8) !i32 {
     if (signed_fd < 0) return error.SocketCreateFailed;
     const fd: i32 = @intCast(signed_fd);
 
-    var addr = std.os.linux.sockaddr.un{
-        .path = undefined,
-    };
+    // ROOT-CAUSE-FIX: 必须将整个 sockaddr_un 清零，否则 path[107] 可能是栈上垃圾值。
+    // 内核 unix_mkname() 检查 path[len-sizeof(short)-1]（即 path[107]）是否为 null：
+    //   - 如果非 null，内核认为路径未以 null 结尾，使用全部 108 字节作为路径名
+    //   - 108 字节中前 22 字节是 "/var/run/zlstack.sock\0"，后 86 字节是垃圾
+    //   - 内核找不到匹配的 socket 文件，返回 ECONNREFUSED
+    // 之前用 .path = undefined 在 ReleaseFast 下依赖栈恰好为零，是潜在 bug。
+    var addr = std.mem.zeroes(std.os.linux.sockaddr.un);
+    addr.family = std.os.linux.AF.UNIX;
     @memcpy(addr.path[0..path.len], path);
     addr.path[path.len] = 0;
 
-    const connect_rc = std.os.linux.connect(fd, @ptrCast(&addr), @sizeOf(std.os.linux.sockaddr.un));
+    // 传递精确的地址长度（family 2 字节 + path 字符串 + null 终止符），
+    // 而非 @sizeOf(sockaddr.un)=110，避免内核检查 path[107]。
+    const addr_len: std.os.linux.socklen_t = @intCast(@sizeOf(u16) + path.len + 1);
+    const connect_rc = std.os.linux.connect(fd, @ptrCast(&addr), addr_len);
     if (std.os.linux.errno(connect_rc) != .SUCCESS) {
         _ = std.os.linux.close(fd);
         return error.SocketConnectFailed;
