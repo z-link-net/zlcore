@@ -14,6 +14,10 @@ pub const Mutex = struct {
         }
     }
 
+    pub fn tryLock(self: *Mutex) bool {
+        return self.m.tryLock();
+    }
+
     // 解锁
     pub fn unlock(self: *Mutex) void {
         self.m.unlock();

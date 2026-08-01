@@ -182,7 +182,12 @@ fn forEachConnMut(comptime Context: type, ctx: *Context, comptime callback: fn (
 }
 
 var pending_rx_mutex = Mutex{};
-var pending_rx = std.AutoHashMap(u64, std.ArrayList(ShmDescriptor)).init(std.heap.c_allocator);
+const PendingRxQueue = struct {
+    descs: std.ArrayList(ShmDescriptor),
+    created_at_ms: i64,
+};
+var pending_rx = std.AutoHashMap(u64, PendingRxQueue).init(std.heap.c_allocator);
+var last_pending_rx_cleanup_ms: i64 = 0;
 
 const WorkerState = struct {
     event_queue: std.ArrayList(SocketEvent),
@@ -192,6 +197,47 @@ const WorkerState = struct {
     wait_mutex: Mutex,
 };
 var g_worker_states: [128]WorkerState = undefined;
+
+var pending_closes_mutex = Mutex{};
+var pending_closes = std.ArrayList(u64).empty;
+
+fn flushPendingCloses() void {
+    cleanupPendingRx();
+    pending_closes_mutex.lock();
+    if (pending_closes.items.len == 0) {
+        pending_closes_mutex.unlock();
+        return;
+    }
+
+    // Use tryLock to avoid blocking worker thread if another worker is waiting for IPC response
+    if (!control_mutex.tryLock()) {
+        pending_closes_mutex.unlock();
+        return;
+    }
+    defer control_mutex.unlock();
+
+    var i: usize = 0;
+    while (i < pending_closes.items.len) {
+        const req = CloseConnReq{ .conn_id = pending_closes.items[i] };
+        if (ipc.sendIpcRecord(ipc.uds_fd, .close_conn, std.mem.asBytes(&req))) {
+            i += 1;
+            _ = stats.g_ipc_close_calls.fetchAdd(1, .monotonic);
+        } else |err| {
+            if (err == error.WouldBlock) {
+                break;
+            }
+            i += 1;
+        }
+    }
+    if (i > 0) {
+        const remaining = pending_closes.items.len - i;
+        if (remaining > 0) {
+            std.mem.copyForwards(u64, pending_closes.items[0..remaining], pending_closes.items[i..pending_closes.items.len]);
+        }
+        pending_closes.items.len = remaining;
+    }
+    pending_closes_mutex.unlock();
+}
 
 pub const SHARD_SHIFT = zabi.Handle.SHARD_SHIFT;
 pub const ConnState = enum {
@@ -503,11 +549,30 @@ fn issueIpcCommand(fd: i32, comptime Resp: type, msg_type: IpcMsgType, req: anyt
         in_flight_command = null;
     }
     ipc.sendIpcRecord(fd, msg_type, std.mem.asBytes(&req)) catch |err| {
-        closeIpcConnection();
+        // P0-FIX: 不在瞬态错误时关闭 UDS 连接。
+        // 根因：高负载下 IPC 命令发送失败（WouldBlock）或响应超时（IpcTimeout）
+        // 会触发 closeIpcConnection() → UDS 断开 → zlstackd 检测 EOF
+        // → cleanupAppByFd → 销毁所有 listeners → XDP 停止 redirect → 系统不可用。
+        //
+        // 修复：只在真正的连接断开错误（SendFailed=EPIPE）时关闭连接。
+        // WouldBlock/PartialRecord 等瞬态错误只返回错误，连接保持打开。
+        // 真正的断连会被 pumpIpc 的 recv EOF 路径检测到并正确处理。
+        if (err == error.SendFailed) {
+            std.log.warn("issueIpcCommand: send failed (EPIPE?), closing UDS connection: {any}", .{err});
+            closeIpcConnection();
+        }
         return err;
     };
     waitForIpcResponse(&pending) catch |err| {
-        closeIpcConnection();
+        // P0-FIX: 不在超时或瞬态错误时关闭 UDS 连接。
+        // IpcTimeout = zlstackd 5 秒内未响应（高负载下正常）
+        // IpcWaitFailed = epoll_wait 失败（可恢复）
+        // 这些错误不应导致 UDS 连接断开。
+        // 只有 pumpIpc 检测到 EOF 才表示真正的断连。
+        if (err == error.Eof) {
+            std.log.warn("issueIpcCommand: received EOF, closing UDS connection", .{});
+            closeIpcConnection();
+        }
         return err;
     };
     var record = pending.response orelse return error.MissingResponse;
@@ -619,19 +684,27 @@ fn appendPendingRx(conn_id: u64, desc: ShmDescriptor) void {
     pending_rx_mutex.lock();
     defer pending_rx_mutex.unlock();
 
+    var now_ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &now_ts);
+    const now_ms: i64 = @as(i64, @intCast(now_ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(now_ts.nsec)), 1_000_000);
+
     const gop = pending_rx.getOrPut(conn_id) catch {
         std.log.warn("ZLCORE appendPendingRx: getOrPut failed conn_id={}", .{conn_id});
         if (desc.len > 0) shm.shmReleaseBuffer(desc.buf_index);
         return;
     };
     if (!gop.found_existing) {
-        gop.value_ptr.* = std.ArrayList(ShmDescriptor).initCapacity(std.heap.c_allocator, 0) catch {
-            std.log.warn("ZLCORE appendPendingRx: init list failed conn_id={}", .{conn_id});
-            if (desc.len > 0) shm.shmReleaseBuffer(desc.buf_index);
-            return;
+        gop.value_ptr.* = PendingRxQueue{
+            .descs = std.ArrayList(ShmDescriptor).initCapacity(std.heap.c_allocator, 0) catch {
+                std.log.warn("ZLCORE appendPendingRx: init list failed conn_id={}", .{conn_id});
+                if (desc.len > 0) shm.shmReleaseBuffer(desc.buf_index);
+                _ = pending_rx.remove(conn_id);
+                return;
+            },
+            .created_at_ms = now_ms,
         };
     }
-    gop.value_ptr.append(std.heap.c_allocator, desc) catch {
+    gop.value_ptr.descs.append(std.heap.c_allocator, desc) catch {
         std.log.warn("ZLCORE appendPendingRx: append failed conn_id={}", .{conn_id});
         if (desc.len > 0) shm.shmReleaseBuffer(desc.buf_index);
     };
@@ -645,13 +718,17 @@ fn hasPendingRx(conn_id: u64) bool {
 
 fn replayPendingRxForConn(conn_id: u64) void {
     pending_rx_mutex.lock();
-    defer pending_rx_mutex.unlock();
+    const entry = pending_rx.fetchRemove(conn_id) orelse {
+        pending_rx_mutex.unlock();
+        return;
+    };
+    pending_rx_mutex.unlock();
 
-    var entry = pending_rx.fetchRemove(conn_id) orelse return;
-    defer entry.value.deinit(std.heap.c_allocator);
+    var val = entry.value;
+    defer val.descs.deinit(std.heap.c_allocator);
 
     const conn = getConn(conn_id) orelse {
-        for (entry.value.items) |desc| {
+        for (val.descs.items) |desc| {
             if (desc.len > 0) shm.shmReleaseBuffer(desc.buf_index);
         }
         return;
@@ -660,8 +737,8 @@ fn replayPendingRxForConn(conn_id: u64) void {
     conn.mutex.lock();
     defer conn.mutex.unlock();
 
-    conn.rx_descs.ensureTotalCapacity(std.heap.c_allocator, conn.rx_descs.items.len + entry.value.items.len) catch {
-        for (entry.value.items) |desc| {
+    conn.rx_descs.ensureTotalCapacity(std.heap.c_allocator, conn.rx_descs.items.len + val.descs.items.len) catch {
+        for (val.descs.items) |desc| {
             if (desc.len > 0) shm.shmReleaseBuffer(desc.buf_index);
         }
         return;
@@ -669,7 +746,7 @@ fn replayPendingRxForConn(conn_id: u64) void {
 
     var has_data = false;
     var close_evt: ?EventType = null;
-    for (entry.value.items) |desc| {
+    for (val.descs.items) |desc| {
         conn.rx_descs.appendAssumeCapacity(desc);
         if (desc.len > 0) {
             has_data = true;
@@ -706,6 +783,38 @@ fn replayPendingRxForConn(conn_id: u64) void {
             .data_len = 0,
         }) catch {};
     }
+}
+
+fn cleanupPendingRx() void {
+    var now_ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &now_ts);
+    const now_ms: i64 = @as(i64, @intCast(now_ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(now_ts.nsec)), 1_000_000);
+
+    // Only cleanup once per second to avoid lock contention
+    if (now_ms - last_pending_rx_cleanup_ms < 1000) return;
+
+    pending_rx_mutex.lock();
+    last_pending_rx_cleanup_ms = now_ms;
+    var it = pending_rx.iterator();
+    var to_remove = std.ArrayList(u64).empty;
+    defer to_remove.deinit(std.heap.c_allocator);
+
+    while (it.next()) |entry| {
+        if (now_ms - entry.value_ptr.created_at_ms > 1000) {
+            to_remove.append(std.heap.c_allocator, entry.key_ptr.*) catch continue;
+        }
+    }
+
+    for (to_remove.items) |conn_id| {
+        if (pending_rx.fetchRemove(conn_id)) |entry| {
+            var val = entry.value;
+            for (val.descs.items) |desc| {
+                if (desc.len > 0) shm.shmReleaseBuffer(desc.buf_index);
+            }
+            val.descs.deinit(std.heap.c_allocator);
+        }
+    }
+    pending_rx_mutex.unlock();
 }
 
 pub fn registerWorker(config: WorkerConfig) !u32 {
@@ -1081,16 +1190,10 @@ pub fn close(conn_id: u64) !void {
 
     if (conn.ipc_owned) {
         // P0-性能: fire-and-forget close — 发送 close 请求但不等待响应。
-        // 之前的同步 IPC close (issueIpcCommand + waitForIpcResponse) 阻塞 worker 线程
-        // avg 5ms / max 14ms，在高并发下导致级联超时和服务冻结。
-        // close_conn 的响应不携带关键信息（仅 status），可安全丢弃。
-        // zlstackd 侧仍会执行完整的 close 清理（eventfd/port map/session）。
-        lockControlMutex();
-        defer control_mutex.unlock();
-        const req = CloseConnReq{ .conn_id = conn_id };
-        ipc.sendIpcRecord(ipc.uds_fd, .close_conn, std.mem.asBytes(&req)) catch {};
-        // 统计：仅记录调用次数，不再测量等待时间（fire-and-forget 无等待）
-        _ = stats.g_ipc_close_calls.fetchAdd(1, .monotonic);
+        // 将 close 请求放入队列，由 waitOn/driveOnce 异步 flush，避免阻塞 worker。
+        pending_closes_mutex.lock();
+        pending_closes.append(std.heap.c_allocator, conn_id) catch {};
+        pending_closes_mutex.unlock();
     } else {
         zlstack_ipc_close_conn(conn_id);
     }
@@ -1184,7 +1287,13 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
                 defer control_mutex.unlock();
                 if (in_flight_command == null) {
                     _ = pumpIpc() catch |err| {
-                        closeIpcConnection();
+                        // P0-FIX: 只在真正断连（Eof/ReceiveFailed）时关闭 UDS 连接。
+                        // UnexpectedResponse 等验证错误不应导致断连——
+                        // 高负载下可能出现乱序响应，连接本身仍然可用。
+                        if (err == error.Eof or err == error.ReceiveFailed) {
+                            std.log.warn("pumpIpc: connection lost (err={any}), closing UDS", .{err});
+                            closeIpcConnection();
+                        }
                         return err;
                     };
                 }
@@ -1200,6 +1309,8 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     ws.mutex.lock();
     const local_len = ws.event_queue.items.len;
     ws.mutex.unlock();
+
+    flushPendingCloses();
 
     if (local_len > 0) {
         _ = stats.globalStageStats().completion_send_ready_calls.fetchAdd(@intCast(local_len), .monotonic);
@@ -1227,11 +1338,21 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
             });
             std.log.warn("V6_STAGE worker={} | ctrl_mutex: n={} avg={d}us max={d}us | send_prepare: n={} avg={d}us max={d}us | enqueue_tx: n={} avg={d}us max={d}us | runtime_flush: n={} avg={d}us max={d}us | ipc_close: n={} avg={d}us max={d}us", .{
                 worker_id,
-                ss.ctrl_mutex_lock_calls, @as(f64, @floatFromInt(ctrl_avg_ns)) / 1000.0, @as(f64, @floatFromInt(ss.ctrl_mutex_lock_max_ns)) / 1000.0,
-                ss.send_prepare_calls, @as(f64, @floatFromInt(sp_avg_ns)) / 1000.0, @as(f64, @floatFromInt(ss.send_prepare_max_ns)) / 1000.0,
-                ss.enqueue_tx_calls, @as(f64, @floatFromInt(eq_avg_ns)) / 1000.0, @as(f64, @floatFromInt(ss.enqueue_tx_max_ns)) / 1000.0,
-                ss.runtime_flush_calls, @as(f64, @floatFromInt(rf_avg_ns)) / 1000.0, @as(f64, @floatFromInt(ss.runtime_flush_max_ns)) / 1000.0,
-                ss.ipc_close_calls, @as(f64, @floatFromInt(ipc_close_avg_ns)) / 1000.0, @as(f64, @floatFromInt(ss.ipc_close_max_ns)) / 1000.0,
+                ss.ctrl_mutex_lock_calls,
+                @as(f64, @floatFromInt(ctrl_avg_ns)) / 1000.0,
+                @as(f64, @floatFromInt(ss.ctrl_mutex_lock_max_ns)) / 1000.0,
+                ss.send_prepare_calls,
+                @as(f64, @floatFromInt(sp_avg_ns)) / 1000.0,
+                @as(f64, @floatFromInt(ss.send_prepare_max_ns)) / 1000.0,
+                ss.enqueue_tx_calls,
+                @as(f64, @floatFromInt(eq_avg_ns)) / 1000.0,
+                @as(f64, @floatFromInt(ss.enqueue_tx_max_ns)) / 1000.0,
+                ss.runtime_flush_calls,
+                @as(f64, @floatFromInt(rf_avg_ns)) / 1000.0,
+                @as(f64, @floatFromInt(ss.runtime_flush_max_ns)) / 1000.0,
+                ss.ipc_close_calls,
+                @as(f64, @floatFromInt(ipc_close_avg_ns)) / 1000.0,
+                @as(f64, @floatFromInt(ss.ipc_close_max_ns)) / 1000.0,
             });
             std.log.warn("V6_POLL worker={} | poll_calls={} events={} avg_ev={d} empty={} wake_efd={} wake_uds={} wake_rx={}", .{
                 worker_id, ss.poll_calls, ss.poll_event_count, poll_avg_events, ss.poll_empty_count, ss.poll_wake_eventfd, ss.poll_wake_uds, ss.poll_wake_rx,
@@ -1243,15 +1364,18 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
 }
 
 pub fn driveOnce() !usize {
+    flushPendingCloses();
     return zlstack_drive_once();
 }
 
 pub fn driveAndPublish() !usize {
+    flushPendingCloses();
     return zlstack_drive_once();
 }
 
 pub fn driveAndPublishOn(worker_id: u16) !usize {
     _ = worker_id;
+    flushPendingCloses();
     return zlstack_drive_once();
 }
 
