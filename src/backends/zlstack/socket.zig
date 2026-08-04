@@ -385,12 +385,26 @@ fn registerAppOnFd(fd: i32, msg_type: IpcMsgType, pid: i32, worker_count: u32) !
 }
 
 fn closeIpcConnection() void {
-    if (ipc.uds_fd >= 0) {
-        ipc.epollDel(ipc.uds_fd);
-        _ = std.os.linux.close(ipc.uds_fd);
+    // P1-OPT: 关闭所有 UDS 连接。
+    for (ipc.ipc_connections[0..ipc.ipc_connection_count]) |*conn| {
+        if (conn.uds_fd >= 0) {
+            ipc.epollDel(conn.uds_fd);
+            _ = std.os.linux.close(conn.uds_fd);
+        }
+        conn.uds_fd = -1;
+        conn.ipc_connected = false;
+        if (conn.backend_epoll_fd >= 0 and conn.backend_epoll_fd != ipc.backend_epoll_fd) {
+            _ = std.os.linux.close(conn.backend_epoll_fd);
+        }
+        if (conn.queue_eventfd >= 0 and conn.queue_eventfd != ipc.queue_eventfd) {
+            _ = std.os.linux.close(conn.queue_eventfd);
+        }
     }
     ipc.uds_fd = -1;
+    ipc.backend_epoll_fd = -1;
+    ipc.queue_eventfd = -1;
     ipc.ipc_connected = false;
+    ipc.ipc_connection_count = 0;
     if (in_flight_command) |pending| pending.response = null;
 }
 
@@ -420,6 +434,7 @@ pub fn initRuntime() void {
         };
     }
 
+    // 创建主 UDS 连接（用于 register_app + 控制面消息）。
     ipc.uds_fd = ipc.connectUnixSeqpacket("/var/run/zlstack.sock") catch |err| {
         std.log.err("initRuntime: connect to zlstackd failed: {any}", .{err});
         std.process.exit(1);
@@ -429,6 +444,32 @@ pub fn initRuntime() void {
         std.process.exit(1);
     };
     ipc.ipc_connected = true;
+
+    // P1-OPT: 创建附加 UDS 连接（用于并行 accept_conn IPC）。
+    // 每个连接被 zlstackd 分配到不同 UDS worker（按 fd 哈希），
+    // 实现跨 worker 并行 IPC 消息处理。
+    ipc.ipc_connections[0] = .{ .uds_fd = ipc.uds_fd, .ipc_connected = true, .backend_epoll_fd = ipc.backend_epoll_fd, .queue_eventfd = ipc.queue_eventfd };
+    ipc.ipc_connection_count = 1;
+    const extra_conns = @min(ipc.MAX_IPC_CONNECTIONS - 1, 3);
+    for (1..extra_conns + 1) |i| {
+        const extra_fd = ipc.connectUnixSeqpacket("/var/run/zlstack.sock") catch |err| {
+            std.log.warn("initRuntime: extra UDS connection {} failed: {any}, continuing with {} connections", .{ i, err, i });
+            break;
+        };
+        ipc.ipc_connections[i] = .{ .uds_fd = extra_fd, .ipc_connected = true };
+        ipc.createConnectionEpoll(&ipc.ipc_connections[i]) catch |err| {
+            std.log.warn("initRuntime: extra connection {} epoll failed: {any}, continuing", .{ i, err });
+            _ = std.os.linux.close(extra_fd);
+            ipc.ipc_connections[i] = .{};
+            break;
+        };
+        ipc.ipc_connection_count = i + 1;
+        // 将附加 UDS 连接的 fd 注册到主 epoll，使 waitOn 能处理所有连接的响应。
+        ipc.epollAdd(extra_fd, std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP) catch |err| {
+            std.log.warn("initRuntime: extra connection {} epoll add failed: {any}", .{ i, err });
+        };
+        std.log.info("initRuntime: extra UDS connection {} created, fd={}", .{ i, extra_fd });
+    }
 
     lockControlMutex();
     defer control_mutex.unlock();
@@ -443,7 +484,7 @@ pub fn initRuntime() void {
         std.process.exit(1);
     }
 
-    std.log.info("initRuntime SUCCESS: uds_fd={} worker_count={}", .{ ipc.uds_fd, g_worker_count });
+    std.log.info("initRuntime SUCCESS: uds_fd={} worker_count={} ipc_connections={}", .{ ipc.uds_fd, g_worker_count, ipc.ipc_connection_count });
 
     const hugepage_path_len = std.mem.indexOfScalar(u8, &resp.hugepage_path, 0) orelse resp.hugepage_path.len;
     const path_slice = resp.hugepage_path[0..hugepage_path_len];
@@ -497,35 +538,46 @@ pub fn initRuntime() void {
     std.log.info("SDK client initialized successfully with pool_size={} MB, buffers={d}", .{ resp.pool_size / (1024 * 1024), buffer_count });
 }
 
+/// 检查 fd 是否属于任一 UDS 连接。
+fn isUdsFd(fd: i32) bool {
+    if (fd == ipc.uds_fd) return true;
+    for (ipc.ipc_connections[0..ipc.ipc_connection_count]) |conn| {
+        if (conn.uds_fd == fd) return true;
+    }
+    return false;
+}
+
 fn pumpIpc() !bool {
-    if (!ipc.ipc_connected or ipc.uds_fd < 0) return error.NotConnected;
+    if (!ipc.ipc_connected) return error.NotConnected;
     var read_any = false;
-    while (try ipc.recvIpcRecordNonBlocking(ipc.uds_fd)) |record_value| {
-        var record = record_value;
-        read_any = true;
-        if (record.header.msg_type == .async_event) {
-            queueAsyncEvent(&record) catch |err| {
-                record.closeFds();
-                return err;
-            };
-            continue;
-        }
-        const pending = in_flight_command orelse {
-            // P0-性能: fire-and-forget close 响应 — 无 pending command 时静默丢弃。
-            // close_conn 响应在 fire-and-forget 模式下没有对应的 in_flight_command，
-            // 此处静默丢弃以避免 UnexpectedResponse 错误断开 IPC 连接。
-            if (record.header.msg_type == .close_conn) {
-                record.closeFds();
+    // P1-OPT: 遍历所有 UDS 连接，处理各连接上的响应和异步事件。
+    for (ipc.ipc_connections[0..ipc.ipc_connection_count]) |*conn| {
+        const fd = conn.uds_fd;
+        if (fd < 0) continue;
+        while (try ipc.recvIpcRecordNonBlocking(fd)) |record_value| {
+            var record = record_value;
+            read_any = true;
+            if (record.header.msg_type == .async_event) {
+                queueAsyncEvent(&record) catch |err| {
+                    record.closeFds();
+                    return err;
+                };
                 continue;
             }
-            record.closeFds();
-            return error.UnexpectedResponse;
-        };
-        if (record.header.msg_type != pending.expected_type or pending.response != null) {
-            record.closeFds();
-            return error.UnexpectedResponse;
+            const pending = in_flight_command orelse {
+                if (record.header.msg_type == .close_conn) {
+                    record.closeFds();
+                    continue;
+                }
+                record.closeFds();
+                return error.UnexpectedResponse;
+            };
+            if (record.header.msg_type != pending.expected_type or pending.response != null) {
+                record.closeFds();
+                return error.UnexpectedResponse;
+            }
+            pending.response = record;
         }
-        pending.response = record;
     }
     return read_any;
 }
@@ -540,8 +592,16 @@ fn waitForIpcResponse(pending: *PendingCommand) !void {
     }
 }
 
+fn isIpcFd(fd: i32) bool {
+    if (fd == ipc.uds_fd) return true;
+    for (ipc.ipc_connections[0..ipc.ipc_connection_count]) |conn| {
+        if (conn.uds_fd == fd) return true;
+    }
+    return false;
+}
+
 fn issueIpcCommand(fd: i32, comptime Resp: type, msg_type: IpcMsgType, req: anytype, rx_fd_out: ?*i32, tx_fd_out: ?*i32) !Resp {
-    if (!ipc.ipc_connected or fd != ipc.uds_fd or in_flight_command != null) return error.NotConnected;
+    if (!ipc.ipc_connected or !isIpcFd(fd) or in_flight_command != null) return error.NotConnected;
     var pending = PendingCommand{ .expected_type = msg_type };
     in_flight_command = &pending;
     defer {
@@ -893,10 +953,13 @@ pub fn accept(listener_id: u64) !u64 {
     defer control_mutex.unlock();
     if (ipc.uds_fd == -1) return error.NotConnected;
 
+    // P1-OPT: 从连接池中选一个 UDS 连接，实现并行 accept_conn IPC。
+    const conn_idx = @as(usize, @intCast(ipc.next_ipc_conn_idx.fetchAdd(1, .monotonic) % @as(u32, @intCast(ipc.ipc_connection_count))));
+    const use_fd = ipc.ipc_connections[conn_idx].uds_fd;
     const req = AcceptConnReq{ .listener_id = listener_id };
     var rx_fd: i32 = -1;
     var tx_fd: i32 = -1;
-    const resp = try issueIpcCommand(ipc.uds_fd, AcceptConnResp, .accept_conn, req, &rx_fd, &tx_fd);
+    const resp = try issueIpcCommand(use_fd, AcceptConnResp, .accept_conn, req, &rx_fd, &tx_fd);
     errdefer {
         ipc.epollDel(rx_fd);
         if (rx_fd >= 0) _ = std.os.linux.close(rx_fd);
@@ -1276,20 +1339,14 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
         if (fd == ipc.queue_eventfd) {
             _ = stats.g_poll_wake_eventfd.fetchAdd(1, .monotonic);
             ipc.drainEventfd(fd);
-        } else if (fd == ipc.uds_fd) {
+        } else if (isUdsFd(fd)) {
             _ = stats.g_poll_wake_uds.fetchAdd(1, .monotonic);
             // P0-修复: Double-checked locking — 先检查 in_flight_command 再决定是否锁 mutex。
-            // 修复前：即使 control 线程正在处理 IPC close（in_flight_command != null），
-            // Worker 0 的 waitOn 也会阻塞在 lockControlMutex() 上，导致 drainRxRing
-            // 无法执行，SHM RX ring 中的 closed/recv_ready 事件积压，服务冻结。
             if (in_flight_command == null) {
                 lockControlMutex();
                 defer control_mutex.unlock();
                 if (in_flight_command == null) {
                     _ = pumpIpc() catch |err| {
-                        // P0-FIX: 只在真正断连（Eof/ReceiveFailed）时关闭 UDS 连接。
-                        // UnexpectedResponse 等验证错误不应导致断连——
-                        // 高负载下可能出现乱序响应，连接本身仍然可用。
                         if (err == error.Eof or err == error.ReceiveFailed) {
                             std.log.warn("pumpIpc: connection lost (err={any}), closing UDS", .{err});
                             closeIpcConnection();

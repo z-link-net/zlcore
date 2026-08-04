@@ -31,10 +31,24 @@ pub const IpcRecord = struct {
     }
 };
 
+pub const MAX_IPC_CONNECTIONS = 4;
+
+pub const IpcConnection = struct {
+    uds_fd: i32 = -1,
+    ipc_connected: bool = false,
+    backend_epoll_fd: i32 = -1,
+    queue_eventfd: i32 = -1,
+};
+
 pub var uds_fd: i32 = -1;
 pub var ipc_connected = false;
 pub var backend_epoll_fd: i32 = -1;
 pub var queue_eventfd: i32 = -1;
+
+/// 多连接 IPC 池：每个连接独立处理 IPC 消息，实现并行 accept_conn 处理。
+pub var ipc_connections: [MAX_IPC_CONNECTIONS]IpcConnection = [_]IpcConnection{.{}} ** MAX_IPC_CONNECTIONS;
+pub var ipc_connection_count: usize = 0;
+pub var next_ipc_conn_idx: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 
 pub fn connectUnixSeqpacket(path: []const u8) !i32 {
     const fd_raw = std.os.linux.socket(
@@ -45,6 +59,13 @@ pub fn connectUnixSeqpacket(path: []const u8) !i32 {
     const signed_fd = @as(isize, @bitCast(fd_raw));
     if (signed_fd < 0) return error.SocketCreateFailed;
     const fd: i32 = @intCast(signed_fd);
+
+    // P0-PERF 2026-08-03: 增大 UDS socket 发送缓冲区，避免 close_conn 批量
+    // 发送时因 sendmsg buffer 满返回 WouldBlock，导致连接关闭积压。
+    const sendbuf_size: usize = 1024 * 1024; // 1MB
+    _ = std.os.linux.setsockopt(fd, std.os.linux.SOL.SOCKET, std.os.linux.SO.SNDBUF, @ptrCast(&sendbuf_size), @sizeOf(usize));
+    const recvbuf_size: usize = 1024 * 1024; // 1MB
+    _ = std.os.linux.setsockopt(fd, std.os.linux.SOL.SOCKET, std.os.linux.SO.RCVBUF, @ptrCast(&recvbuf_size), @sizeOf(usize));
 
     // ROOT-CAUSE-FIX: 必须将整个 sockaddr_un 清零，否则 path[107] 可能是栈上垃圾值。
     // 内核 unix_mkname() 检查 path[len-sizeof(short)-1]（即 path[107]）是否为 null：
@@ -87,6 +108,50 @@ pub fn epollDel(fd: i32) void {
     _ = std.os.linux.syscall4(
         std.os.linux.SYS.epoll_ctl,
         @intCast(backend_epoll_fd),
+        std.os.linux.EPOLL.CTL_DEL,
+        @intCast(fd),
+        0,
+    );
+}
+
+pub fn createConnectionEpoll(conn: *IpcConnection) !void {
+    if (conn.backend_epoll_fd >= 0) return;
+    const epoll_raw = std.os.linux.syscall1(std.os.linux.SYS.epoll_create1, 0);
+    if (std.os.linux.errno(epoll_raw) != .SUCCESS) return error.EpollCreateFailed;
+    conn.backend_epoll_fd = @intCast(epoll_raw);
+    errdefer {
+        _ = std.os.linux.close(conn.backend_epoll_fd);
+        conn.backend_epoll_fd = -1;
+    }
+    const efd_raw = std.os.linux.eventfd(0, std.os.linux.EFD.NONBLOCK | std.os.linux.EFD.CLOEXEC);
+    if (std.os.linux.errno(efd_raw) != .SUCCESS) return error.EventFdCreateFailed;
+    conn.queue_eventfd = @intCast(efd_raw);
+    errdefer {
+        _ = std.os.linux.close(conn.queue_eventfd);
+        conn.queue_eventfd = -1;
+    }
+    try connEpollAdd(conn, conn.queue_eventfd, std.os.linux.EPOLL.IN);
+    try connEpollAdd(conn, conn.uds_fd, std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP);
+}
+
+pub fn connEpollAdd(conn: *const IpcConnection, fd: i32, events: u32) !void {
+    if (conn.backend_epoll_fd < 0) return error.EpollUnavailable;
+    var event = std.os.linux.epoll_event{ .events = events, .data = .{ .fd = fd } };
+    const rc = std.os.linux.syscall4(
+        std.os.linux.SYS.epoll_ctl,
+        @intCast(conn.backend_epoll_fd),
+        std.os.linux.EPOLL.CTL_ADD,
+        @intCast(fd),
+        @intFromPtr(&event),
+    );
+    if (std.os.linux.errno(rc) != .SUCCESS) return error.EpollAddFailed;
+}
+
+pub fn connEpollDel(conn: *const IpcConnection, fd: i32) void {
+    if (conn.backend_epoll_fd < 0 or fd < 0) return;
+    _ = std.os.linux.syscall4(
+        std.os.linux.SYS.epoll_ctl,
+        @intCast(conn.backend_epoll_fd),
         std.os.linux.EPOLL.CTL_DEL,
         @intCast(fd),
         0,

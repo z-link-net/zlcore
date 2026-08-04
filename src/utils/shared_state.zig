@@ -30,6 +30,14 @@ pub fn GenericGlobalState(comptime WorkerType: type) type {
             close_error: u64,
             total_request_count_on_close: u64,
             connections_closed_for_avg: u64,
+
+            // APP_PIPELINE: per-stage lifecycle counters
+            stage_rx_from_shm: u64,
+            stage_http_parse_ok: u64,
+            stage_handler_begin: u64,
+            stage_handler_end: u64,
+            stage_enqueue_tx: u64,
+            stage_tx_push_ok: u64,
         };
 
         // 基础计数器 (带 Cache Line 对齐，防止伪共享)
@@ -59,6 +67,14 @@ pub fn GenericGlobalState(comptime WorkerType: type) type {
         task_queue_enqueue_failed: std.atomic.Value(u64) align(ca.CACHE_LINE_SIZE) = std.atomic.Value(u64).init(0),
         total_request_count_on_close: std.atomic.Value(u64) align(ca.CACHE_LINE_SIZE) = std.atomic.Value(u64).init(0),
         connections_closed_for_avg: std.atomic.Value(u64) align(ca.CACHE_LINE_SIZE) = std.atomic.Value(u64).init(0),
+
+        // APP_PIPELINE: per-stage lifecycle counters
+        stage_rx_from_shm: std.atomic.Value(u64) align(ca.CACHE_LINE_SIZE) = std.atomic.Value(u64).init(0),
+        stage_http_parse_ok: std.atomic.Value(u64) align(ca.CACHE_LINE_SIZE) = std.atomic.Value(u64).init(0),
+        stage_handler_begin: std.atomic.Value(u64) align(ca.CACHE_LINE_SIZE) = std.atomic.Value(u64).init(0),
+        stage_handler_end: std.atomic.Value(u64) align(ca.CACHE_LINE_SIZE) = std.atomic.Value(u64).init(0),
+        stage_enqueue_tx: std.atomic.Value(u64) align(ca.CACHE_LINE_SIZE) = std.atomic.Value(u64).init(0),
+        stage_tx_push_ok: std.atomic.Value(u64) align(ca.CACHE_LINE_SIZE) = std.atomic.Value(u64).init(0),
 
         // 全局 Worker 引用 (用于任务窃取)
         workers: []const *WorkerType = &.{},
@@ -138,6 +154,12 @@ pub fn GenericGlobalState(comptime WorkerType: type) type {
                 .close_error = self.close_error.load(.monotonic),
                 .total_request_count_on_close = self.total_request_count_on_close.load(.monotonic),
                 .connections_closed_for_avg = self.connections_closed_for_avg.load(.monotonic),
+                .stage_rx_from_shm = self.stage_rx_from_shm.load(.monotonic),
+                .stage_http_parse_ok = self.stage_http_parse_ok.load(.monotonic),
+                .stage_handler_begin = self.stage_handler_begin.load(.monotonic),
+                .stage_handler_end = self.stage_handler_end.load(.monotonic),
+                .stage_enqueue_tx = self.stage_enqueue_tx.load(.monotonic),
+                .stage_tx_push_ok = self.stage_tx_push_ok.load(.monotonic),
             };
         }
 
