@@ -650,7 +650,7 @@ fn queueAsyncEvent(record: *const ipc.IpcRecord) !void {
     if (record.payload_len != @sizeOf(AsyncEvent) or record.fd_count != 0) return error.InvalidAsyncEvent;
     const event: *align(1) const AsyncEvent = @ptrCast(record.payload[0..@sizeOf(AsyncEvent)].ptr);
     if (!std.mem.allEqual(u8, &event.reserved, 0) or event.event_type != .accept_ready or event.handle == 0) return error.InvalidAsyncEvent;
-    try enqueueLocalEvent(zabi.Handle.decodeShard(event.handle), .{
+    try enqueueLocalEvent(eventQueueProjection(event.handle), .{
         .typ = .accept_ready,
         .listener_id = event.handle,
     });
@@ -824,7 +824,7 @@ fn replayPendingRxForConn(conn_id: u64) void {
         }
     }
 
-    const shard_idx = decodeShard(conn_id);
+    const shard_idx = eventQueueProjection(conn_id);
     if (has_data) {
         enqueueLocalEvent(shard_idx, .{
             .typ = .recv_ready,
@@ -1646,7 +1646,7 @@ fn drainRxRing() usize {
 
         if (desc.len == 0 and (desc.flags & FLAG_CONNECTED != 0 or desc.flags & FLAG_SEND_READY != 0)) {
             const event_type: EventType = if (desc.flags & FLAG_CONNECTED != 0) .connected else .send_ready;
-            enqueueLocalEvent(decodeShard(desc.conn_id), .{
+            enqueueLocalEvent(eventQueueProjection(desc.conn_id), .{
                 .typ = event_type,
                 .conn_id = desc.conn_id,
                 .listener_id = null,
@@ -1686,7 +1686,7 @@ fn drainRxRing() usize {
             }
             conn.mutex.unlock();
 
-            enqueueLocalEvent(decodeShard(desc.conn_id), .{
+            enqueueLocalEvent(eventQueueProjection(desc.conn_id), .{
                 .typ = event_type,
                 .conn_id = desc.conn_id,
                 .listener_id = null,
@@ -1700,7 +1700,14 @@ fn drainRxRing() usize {
     return count;
 }
 
-fn decodeShard(handle: u64) u16 {
+fn eventQueueProjection(handle: u64) u16 {
+    if ((handle & 0xFFFF_0000_0000_0000) == 0xFFFF_0000_0000_0000) {
+        // AppRuntime tokens are registry keys, not physical shard IDs. Use a
+        // queue projection only for local event scheduling.
+        var mixed = handle ^ (handle >> 29) ^ (handle >> 47);
+        mixed ^= mixed >> 17;
+        return @intCast(mixed % @as(u64, @intCast(@max(g_queue_count, 1))));
+    }
     return zabi.Handle.decodeShard(handle);
 }
 
