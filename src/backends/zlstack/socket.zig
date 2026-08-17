@@ -1476,15 +1476,80 @@ pub fn reapOnBatch(worker_id: u16, out: []SocketEvent) usize {
     return count;
 }
 
-pub fn sendBatchMulti(reqs: []const SendRequest) !usize {
+pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
     var count: usize = 0;
+    var unique_fds = [_]i32{-1} ** 16;
+    var fd_count: usize = 0;
+
     for (reqs) |req| {
-        _ = send(req.conn_id, req.buf) catch |err| {
-            if (count > 0) return count;
-            return err;
+        const conn = getConn(req.conn_id) orelse {
+            _ = stats.ipc_send_badfd.fetchAdd(1, .monotonic);
+            continue;
         };
+        conn.mutex.lock();
+        if (conn.state == .closed) {
+            conn.mutex.unlock();
+            continue;
+        }
+
+        const buffers = shm.g_buffers orelse {
+            conn.mutex.unlock();
+            if (count > 0) break;
+            return error.WouldBlock;
+        };
+        const buf_idx = shm.shmAllocBuffer() orelse {
+            conn.mutex.unlock();
+            if (count > 0) break;
+            return error.WouldBlock;
+        };
+
+        const buf_offset = @as(usize, buf_idx) * @as(usize, shm.g_buffer_size);
+        const slice = buffers[buf_offset .. buf_offset + shm.g_buffer_size];
+        const write_len = @min(slice.len, req.buf.len);
+        @memcpy(slice[0..write_len], req.buf[0..write_len]);
+
+        const desc = ShmDescriptor{
+            .conn_id = req.conn_id,
+            .buf_index = buf_idx,
+            .offset = 0,
+            .len = @intCast(write_len),
+            .flags = 0,
+        };
+
+        if (!shm.txPush(desc)) {
+            shm.shmReleaseBuffer(buf_idx);
+            conn.mutex.unlock();
+            if (count > 0) break;
+            return error.WouldBlock;
+        }
+        _ = stats.ipc_tx_push_ok.fetchAdd(1, .monotonic);
+
+        const tx_efd = conn.tx_eventfd;
+        conn.mutex.unlock();
+
+        if (tx_efd >= 0) {
+            var found = false;
+            for (unique_fds[0..fd_count]) |ufd| {
+                if (ufd == tx_efd) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found and fd_count < unique_fds.len) {
+                unique_fds[fd_count] = tx_efd;
+                fd_count += 1;
+            }
+        }
+
         count += 1;
     }
+
+    const val: u64 = 1;
+    for (unique_fds[0..fd_count]) |ufd| {
+        _ = std.os.linux.write(ufd, @ptrCast(&val), 8);
+        _ = stats.ipc_tx_eventfd_write.fetchAdd(1, .monotonic);
+    }
+
     return count;
 }
 
