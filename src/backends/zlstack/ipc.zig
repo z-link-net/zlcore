@@ -100,7 +100,19 @@ pub fn epollAdd(fd: i32, events: u32) !void {
         @intCast(fd),
         @intFromPtr(&event),
     );
-    if (std.os.linux.errno(rc) != .SUCCESS) return error.EpollAddFailed;
+    if (std.os.linux.errno(rc) != .SUCCESS) {
+        if (std.os.linux.errno(rc) == .EXIST) {
+            const mod_rc = std.os.linux.syscall4(
+                std.os.linux.SYS.epoll_ctl,
+                @intCast(backend_epoll_fd),
+                std.os.linux.EPOLL.CTL_MOD,
+                @intCast(fd),
+                @intFromPtr(&event),
+            );
+            if (std.os.linux.errno(mod_rc) == .SUCCESS) return;
+        }
+        return error.EpollAddFailed;
+    }
 }
 
 pub fn epollDel(fd: i32) void {

@@ -108,6 +108,7 @@ const Connection = struct {
     mutex: Mutex,
     ipc_owned: bool = false,
     direct_mode: bool = false,
+    owner_worker_id: u16 = 0,
 };
 
 // P0-PERF: 分片连接表，消除 conns_mutex 全局锁竞争。
@@ -564,11 +565,11 @@ fn pumpIpc() !bool {
                 };
                 continue;
             }
+            if (record.header.msg_type == .close_conn and (in_flight_command == null or in_flight_command.?.expected_type != .close_conn)) {
+                record.closeFds();
+                continue;
+            }
             const pending = in_flight_command orelse {
-                if (record.header.msg_type == .close_conn) {
-                    record.closeFds();
-                    continue;
-                }
                 record.closeFds();
                 return error.UnexpectedResponse;
             };
@@ -702,9 +703,7 @@ pub fn testFinishIpcPump() void {
 }
 
 fn enqueueLocalEvent(worker_id: u16, event: SocketEvent) !void {
-    const q_count = getQueueCount(std.heap.c_allocator);
-    const queue_idx = worker_id % q_count;
-    const actual_id = getActualWorkerId(@intCast(queue_idx));
+    const actual_id = getActualWorkerId(worker_id);
     const ws = &g_worker_states[actual_id % g_worker_states.len];
     ws.mutex.lock();
     defer ws.mutex.unlock();
@@ -1300,7 +1299,7 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
 
     _ = stats.g_poll_calls.fetchAdd(1, .monotonic);
 
-    var events: [32]std.os.linux.epoll_event = undefined;
+    var events: [512]std.os.linux.epoll_event = undefined;
     var ts_start: std.os.linux.timespec = undefined;
     _ = std.os.linux.clock_gettime(.MONOTONIC, &ts_start);
     const poll_start: u64 = @as(u64, @intCast(ts_start.sec)) * 1_000_000_000 + @as(u64, @intCast(ts_start.nsec));
@@ -1700,7 +1699,20 @@ fn drainRxRing() usize {
     return count;
 }
 
-fn eventQueueProjection(handle: u64) u16 {
+pub fn setConnWorker(conn_id: u64, worker_id: u16) void {
+    if (getConn(conn_id)) |conn| {
+        conn.mutex.lock();
+        defer conn.mutex.unlock();
+        conn.owner_worker_id = worker_id;
+    }
+}
+
+pub fn eventQueueProjection(handle: u64) u16 {
+    if (getConn(handle)) |conn| {
+        conn.mutex.lock();
+        defer conn.mutex.unlock();
+        return conn.owner_worker_id;
+    }
     if ((handle & 0xFFFF_0000_0000_0000) == 0xFFFF_0000_0000_0000) {
         // AppRuntime tokens are registry keys, not physical shard IDs. Use a
         // queue projection only for local event scheduling.
