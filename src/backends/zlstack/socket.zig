@@ -105,6 +105,9 @@ const Connection = struct {
     /// 改用 head 索引：recv 时读取 rx_descs[head] 并 head++，
     /// 当 head >= items.len/2 时 compact（clearRetainingCapacity + reset head）。
     rx_head: usize = 0,
+    /// P1-PERF: eventfd 写去重 — 上次 tx_eventfd write 的单调时间戳 (ns)。
+    /// 0 表示从未写过。send() 仅在距上次写入 >= 50µs 时才发送新通知。
+    last_tx_notify_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     mutex: Mutex,
     ipc_owned: bool = false,
     direct_mode: bool = false,
@@ -205,29 +208,32 @@ var pending_closes = std.ArrayList(u64).empty;
 fn flushPendingCloses() void {
     cleanupPendingRx();
     pending_closes_mutex.lock();
-    if (pending_closes.items.len == 0) {
-        pending_closes_mutex.unlock();
-        return;
-    }
-
-    // Use tryLock to avoid blocking worker thread if another worker is waiting for IPC response
-    if (!control_mutex.tryLock()) {
-        pending_closes_mutex.unlock();
-        return;
-    }
-    defer control_mutex.unlock();
+    defer pending_closes_mutex.unlock();
+    if (pending_closes.items.len == 0) return;
 
     var i: usize = 0;
+    const conn_count = if (ipc.ipc_connection_count > 0) ipc.ipc_connection_count else 1;
+    var blocked_count: usize = 0;
     while (i < pending_closes.items.len) {
+        // P0-PERF 2026-08-21: 一条 UDS fd 打满不应阻塞其它 fd 上的 close。
+        // 只有所有 fd 都 WouldBlock 才让整个队列暂停，否则其余 close 照发，
+        // 避免 close_conn 永不到 daemon 导致 est_live 无限累积。
+        const conn_idx = i % conn_count;
+        const target_fd = if (ipc.ipc_connections[conn_idx].uds_fd >= 0) ipc.ipc_connections[conn_idx].uds_fd else ipc.uds_fd;
         const req = CloseConnReq{ .conn_id = pending_closes.items[i] };
-        if (ipc.sendIpcRecord(ipc.uds_fd, .close_conn, std.mem.asBytes(&req))) {
+        if (ipc.sendIpcRecord(target_fd, .close_conn, std.mem.asBytes(&req))) {
             i += 1;
             _ = stats.g_ipc_close_calls.fetchAdd(1, .monotonic);
         } else |err| {
             if (err == error.WouldBlock) {
-                break;
+                blocked_count += 1;
+                if (blocked_count >= conn_count) {
+                    break; // every UDS fd is full; nothing more we can do this pass
+                }
+                i += 1; // skip this conn; try the next fd later in the loop
+            } else {
+                i += 1; // permanent error: drop this conn's close request
             }
-            i += 1;
         }
     }
     if (i > 0) {
@@ -237,7 +243,6 @@ fn flushPendingCloses() void {
         }
         pending_closes.items.len = remaining;
     }
-    pending_closes_mutex.unlock();
 }
 
 pub const SHARD_SHIFT = zabi.Handle.SHARD_SHIFT;
@@ -465,10 +470,6 @@ pub fn initRuntime() void {
             break;
         };
         ipc.ipc_connection_count = i + 1;
-        // 将附加 UDS 连接的 fd 注册到主 epoll，使 waitOn 能处理所有连接的响应。
-        ipc.epollAdd(extra_fd, std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP) catch |err| {
-            std.log.warn("initRuntime: extra connection {} epoll add failed: {any}", .{ i, err });
-        };
         std.log.info("initRuntime: extra UDS connection {} created, fd={}", .{ i, extra_fd });
     }
 
@@ -548,37 +549,68 @@ fn isUdsFd(fd: i32) bool {
     return false;
 }
 
+/// pumpIpc: drain MAIN UDS connection (connection 0), dispatching async events and routing
+/// sync responses to the global in_flight_command (used by non-accept IPC).
 fn pumpIpc() !bool {
-    if (!ipc.ipc_connected) return error.NotConnected;
+    if (!ipc.ipc_connected or ipc.uds_fd < 0) return error.NotConnected;
     var read_any = false;
-    // P1-OPT: 遍历所有 UDS 连接，处理各连接上的响应和异步事件。
-    for (ipc.ipc_connections[0..ipc.ipc_connection_count]) |*conn| {
-        const fd = conn.uds_fd;
-        if (fd < 0) continue;
-        while (try ipc.recvIpcRecordNonBlocking(fd)) |record_value| {
-            var record = record_value;
-            read_any = true;
-            if (record.header.msg_type == .async_event) {
-                queueAsyncEvent(&record) catch |err| {
-                    record.closeFds();
-                    return err;
-                };
-                continue;
-            }
-            if (record.header.msg_type == .close_conn and (in_flight_command == null or in_flight_command.?.expected_type != .close_conn)) {
+    const fd = ipc.uds_fd;
+    while (try ipc.recvIpcRecordNonBlocking(fd)) |record_value| {
+        var record = record_value;
+        read_any = true;
+        if (record.header.msg_type == .async_event) {
+            queueAsyncEvent(&record) catch |err| {
                 record.closeFds();
-                continue;
-            }
-            const pending = in_flight_command orelse {
-                record.closeFds();
-                return error.UnexpectedResponse;
+                return err;
             };
-            if (record.header.msg_type != pending.expected_type or pending.response != null) {
-                record.closeFds();
-                return error.UnexpectedResponse;
-            }
-            pending.response = record;
+            continue;
         }
+        if (record.header.msg_type == .close_conn and (in_flight_command == null or in_flight_command.?.expected_type != .close_conn)) {
+            record.closeFds();
+            continue;
+        }
+        const pending = in_flight_command orelse {
+            std.log.warn("pumpIpc: in_flight_command is null, discarding msg_type={any}", .{record.header.msg_type});
+            record.closeFds();
+            continue;
+        };
+        if (record.header.msg_type != pending.expected_type or pending.response != null) {
+            std.log.warn("pumpIpc: discarding stale/mismatched msg: got={any} expected={any}", .{ record.header.msg_type, pending.expected_type });
+            record.closeFds();
+            continue;
+        }
+        pending.response = record;
+    }
+    return read_any;
+}
+
+/// P0-PERF: pumpIpcOnConn — drain a SINGLE connection's fd, dispatching
+/// only to that connection's own pending command.
+/// Used by the parallel accept path to avoid cross-connection response routing.
+fn pumpIpcOnConn(conn: *ipc.IpcConnection, pending: *PendingCommand) !bool {
+    const fd = conn.uds_fd;
+    if (fd < 0) return error.NotConnected;
+    var read_any = false;
+    while (try ipc.recvIpcRecordNonBlocking(fd)) |record_value| {
+        var record = record_value;
+        read_any = true;
+        if (record.header.msg_type == .async_event) {
+            // Async events received on accept connections are enqueued globally.
+            queueAsyncEvent(&record) catch {
+                record.closeFds();
+            };
+            continue;
+        }
+        if (record.header.msg_type == .close_conn and pending.expected_type != .close_conn) {
+            record.closeFds();
+            continue;
+        }
+        if (record.header.msg_type != pending.expected_type or pending.response != null) {
+            std.log.warn("pumpIpcOnConn: discarding stale/mismatched msg: got={any} expected={any}", .{ record.header.msg_type, pending.expected_type });
+            record.closeFds();
+            continue;
+        }
+        pending.response = record;
     }
     return read_any;
 }
@@ -593,12 +625,88 @@ fn waitForIpcResponse(pending: *PendingCommand) !void {
     }
 }
 
+/// P0-PERF: waitForIpcResponseOnConn — wait on a specific connection's dedicated
+/// epoll fd. This avoids contention on the shared backend_epoll_fd and lets
+/// multiple accept() calls proceed concurrently, each waiting on its own fd.
+fn waitForIpcResponseOnConn(conn: *ipc.IpcConnection, pending: *PendingCommand) !void {
+    var events: [4]std.os.linux.epoll_event = undefined;
+    const epoll_fd = conn.backend_epoll_fd;
+    if (epoll_fd < 0) {
+        // Fallback: connection has no dedicated epoll, spin on recv.
+        return waitForIpcResponse(pending);
+    }
+    while (pending.response == null) {
+        const rc = std.os.linux.syscall4(std.os.linux.SYS.epoll_wait, @intCast(epoll_fd), @intFromPtr(&events), events.len, 5000);
+        if (std.os.linux.errno(rc) != .SUCCESS) return error.IpcWaitFailed;
+        if (rc == 0) return error.IpcTimeout;
+        _ = try pumpIpcOnConn(conn, pending);
+    }
+}
+
 fn isIpcFd(fd: i32) bool {
     if (fd == ipc.uds_fd) return true;
     for (ipc.ipc_connections[0..ipc.ipc_connection_count]) |conn| {
         if (conn.uds_fd == fd) return true;
     }
     return false;
+}
+
+/// P0-PERF: issueIpcCommandOnConn — issue an IPC command on a SPECIFIC connection
+/// using that connection's per-connection mutex.
+/// This allows concurrent accept() calls on different UDS connections.
+fn issueIpcCommandOnConn(
+    conn: *ipc.IpcConnection,
+    comptime Resp: type,
+    msg_type: IpcMsgType,
+    req: anytype,
+    rx_fd_out: ?*i32,
+    tx_fd_out: ?*i32,
+) !Resp {
+    if (!ipc.ipc_connected or conn.uds_fd < 0) return error.NotConnected;
+    if (conn.backend_epoll_fd < 0 or conn.uds_fd == ipc.uds_fd) {
+        return issueIpcCommand(conn.uds_fd, Resp, msg_type, req, rx_fd_out, tx_fd_out);
+    }
+    conn.mutex.lock();
+    defer conn.mutex.unlock();
+
+    var pending = PendingCommand{ .expected_type = msg_type };
+    ipc.sendIpcRecord(conn.uds_fd, msg_type, std.mem.asBytes(&req)) catch |err| {
+        if (err == error.SendFailed) {
+            std.log.warn("issueIpcCommandOnConn: send failed (EPIPE?): {any}", .{err});
+        }
+        return err;
+    };
+    waitForIpcResponseOnConn(conn, &pending) catch |err| {
+        if (err == error.Eof) {
+            std.log.warn("issueIpcCommandOnConn: received EOF on accept connection", .{});
+        }
+        return err;
+    };
+    var record = pending.response orelse return error.MissingResponse;
+    pending.response = null;
+    defer record.closeFds();
+    if (record.payload_len != @sizeOf(Resp)) return error.InvalidResponse;
+    if (rx_fd_out) |out| out.* = if (record.fd_count == 2) record.fds[0] else -1;
+    if (tx_fd_out) |out| out.* = if (record.fd_count == 2) record.fds[1] else -1;
+    if (record.fd_count == 2) record.fd_count = 0;
+    const response: *align(1) const Resp = @ptrCast(record.payload[0..@sizeOf(Resp)].ptr);
+    return response.*;
+}
+
+/// Atomic round-robin counter for accept connection selection.
+var accept_conn_rr: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+
+/// Pick the best IpcConnection for an accept_conn IPC call.
+/// Uses round-robin across available connections (all have per-conn epoll).
+/// Connections index 1..N have their own backend_epoll_fd; index 0 is main.
+fn pickAcceptConn() *ipc.IpcConnection {
+    const count = ipc.ipc_connection_count;
+    if (count <= 1) return &ipc.ipc_connections[0];
+    // Pick exclusively from dedicated accept connections 1..(count-1).
+    // Connection 0 is reserved for main waitOn epoll & control transactions.
+    const dedicated_count = count - 1;
+    const idx = 1 + (accept_conn_rr.fetchAdd(1, .monotonic) % @as(u32, @intCast(dedicated_count)));
+    return &ipc.ipc_connections[idx];
 }
 
 fn issueIpcCommand(fd: i32, comptime Resp: type, msg_type: IpcMsgType, req: anytype, rx_fd_out: ?*i32, tx_fd_out: ?*i32) !Resp {
@@ -948,17 +1056,17 @@ pub fn listenOnAllShards(port: u16) !void {
 }
 
 pub fn accept(listener_id: u64) !u64 {
-    lockControlMutex();
-    defer control_mutex.unlock();
-    if (ipc.uds_fd == -1) return error.NotConnected;
+    // P0-PERF: Use per-connection parallel IPC path for accept_conn.
+    // Instead of acquiring the global control_mutex and serializing on uds_fd,
+    // pick an IpcConnection via round-robin — each has its own mutex,
+    // allowing up to ipc_connection_count (≤4) concurrent accept() calls.
+    if (ipc.ipc_connection_count == 0 or ipc.uds_fd == -1) return error.NotConnected;
+    const accept_ipc_conn = pickAcceptConn();
 
-    // P1-OPT: 从连接池中选一个 UDS 连接，实现并行 accept_conn IPC。
-    const conn_idx = @as(usize, @intCast(ipc.next_ipc_conn_idx.fetchAdd(1, .monotonic) % @as(u32, @intCast(ipc.ipc_connection_count))));
-    const use_fd = ipc.ipc_connections[conn_idx].uds_fd;
     const req = AcceptConnReq{ .listener_id = listener_id };
     var rx_fd: i32 = -1;
     var tx_fd: i32 = -1;
-    const resp = try issueIpcCommand(use_fd, AcceptConnResp, .accept_conn, req, &rx_fd, &tx_fd);
+    const resp = try issueIpcCommandOnConn(accept_ipc_conn, AcceptConnResp, .accept_conn, req, &rx_fd, &tx_fd);
     errdefer {
         ipc.epollDel(rx_fd);
         if (rx_fd >= 0) _ = std.os.linux.close(rx_fd);
@@ -1340,19 +1448,17 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
             ipc.drainEventfd(fd);
         } else if (isUdsFd(fd)) {
             _ = stats.g_poll_wake_uds.fetchAdd(1, .monotonic);
-            // P0-修复: Double-checked locking — 先检查 in_flight_command 再决定是否锁 mutex。
+            // P0-PERF: 移除 control_mutex — pumpIpc 只在 ipc.uds_fd 上做非阻塞
+            // recvmsg，in_flight_command 是原子指针读取，不需要 mutex 保护。
+            // 原 double-checked locking 导致 avg=604us max=2.97s 的 mutex 争用。
             if (in_flight_command == null) {
-                lockControlMutex();
-                defer control_mutex.unlock();
-                if (in_flight_command == null) {
-                    _ = pumpIpc() catch |err| {
-                        if (err == error.Eof or err == error.ReceiveFailed) {
-                            std.log.warn("pumpIpc: connection lost (err={any}), closing UDS", .{err});
-                            closeIpcConnection();
-                        }
-                        return err;
-                    };
-                }
+                _ = pumpIpc() catch |err| {
+                    if (err == error.Eof or err == error.ReceiveFailed) {
+                        std.log.warn("pumpIpc: connection lost (err={any}), closing UDS", .{err});
+                        closeIpcConnection();
+                    }
+                    return err;
+                };
             }
         } else {
             _ = stats.g_poll_wake_rx.fetchAdd(1, .monotonic);

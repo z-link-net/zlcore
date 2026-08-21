@@ -1,6 +1,7 @@
 const std = @import("std");
 const zabi = @import("zlstack_abi");
 const Mutex = @import("../../utils/mutex.zig").Mutex;
+const builtin = @import("builtin");
 
 pub const max_record_fds = 2;
 pub const ipc_header_len = @sizeOf(zabi.ipc.IpcHeader);
@@ -38,6 +39,11 @@ pub const IpcConnection = struct {
     ipc_connected: bool = false,
     backend_epoll_fd: i32 = -1,
     queue_eventfd: i32 = -1,
+    /// P0-PERF: per-connection mutex for parallel accept_conn IPC.
+    /// Each IpcConnection has its own mutex so concurrent accept() calls
+    /// on different UDS connections do not serialize on a single global lock.
+    /// Aligned to 64 bytes to prevent false sharing between connections.
+    mutex: Mutex align(64) = .{},
 };
 
 pub var uds_fd: i32 = -1;
