@@ -67,7 +67,7 @@ const InitState = enum(u8) { uninit = 0, initing = 1, ready = 2, failed = 3 };
 var init_state = std.atomic.Value(u8).init(@intFromEnum(InitState.uninit));
 var control_mutex = Mutex{};
 
-inline fn lockControlMutex() void {
+inline fn lockControlMutex(comptime caller: []const u8) void {
     var ts_before: std.os.linux.timespec = undefined;
     _ = std.os.linux.clock_gettime(.MONOTONIC, &ts_before);
     const t_before: u64 = @as(u64, @intCast(ts_before.sec)) * 1_000_000_000 + @as(u64, @intCast(ts_before.nsec));
@@ -89,6 +89,12 @@ inline fn lockControlMutex() void {
             } else {
                 break;
             }
+        }
+        if (elapsed >= 100 * std.time.ns_per_ms) {
+            std.log.warn("ZLCORE_CONTROL_LOCK_WAIT caller={s} wait_ms={d}", .{
+                caller,
+                @as(f64, @floatFromInt(elapsed)) / @as(f64, @floatFromInt(std.time.ns_per_ms)),
+            });
         }
     }
 }
@@ -473,7 +479,7 @@ pub fn initRuntime() void {
         std.log.info("initRuntime: extra UDS connection {} created, fd={}", .{ i, extra_fd });
     }
 
-    lockControlMutex();
+    lockControlMutex("initRuntime.register_app");
     defer control_mutex.unlock();
 
     const resp = registerAppOnFd(ipc.uds_fd, .register_app, std.os.linux.getpid(), @intCast(g_worker_count)) catch |err| {
@@ -677,11 +683,17 @@ fn issueIpcCommandOnConn(
         if (err == error.SendFailed) {
             std.log.warn("issueIpcCommandOnConn: send failed (EPIPE?): {any}", .{err});
         }
+        if (err == error.Eof or err == error.ReceiveFailed or err == error.SendFailed or err == error.IpcWaitFailed) {
+            invalidateAcceptConnection(conn);
+        }
         return err;
     };
     waitForIpcResponseOnConn(conn, &pending) catch |err| {
         if (err == error.Eof) {
             std.log.warn("issueIpcCommandOnConn: received EOF on accept connection", .{});
+        }
+        if (err == error.Eof or err == error.ReceiveFailed or err == error.SendFailed or err == error.IpcWaitFailed) {
+            invalidateAcceptConnection(conn);
         }
         return err;
     };
@@ -699,6 +711,24 @@ fn issueIpcCommandOnConn(
 /// Atomic round-robin counter for accept connection selection.
 var accept_conn_rr: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 
+fn invalidateAcceptConnection(conn: *ipc.IpcConnection) void {
+    // The main UDS connection owns registration, bind, connect, and async
+    // events. Only retire a dedicated accept connection here; losing it must
+    // never tear down the App or the physical IO plane.
+    if (conn == &ipc.ipc_connections[0]) return;
+    const fd = conn.uds_fd;
+    if (fd >= 0) {
+        ipc.connEpollDel(conn, fd);
+        _ = std.os.linux.close(fd);
+    }
+    if (conn.backend_epoll_fd >= 0) _ = std.os.linux.close(conn.backend_epoll_fd);
+    if (conn.queue_eventfd >= 0) _ = std.os.linux.close(conn.queue_eventfd);
+    conn.uds_fd = -1;
+    conn.ipc_connected = false;
+    conn.backend_epoll_fd = -1;
+    conn.queue_eventfd = -1;
+}
+
 /// Pick the best IpcConnection for an accept_conn IPC call.
 /// Uses round-robin across available connections (all have per-conn epoll).
 /// Connections index 1..N have their own backend_epoll_fd; index 0 is main.
@@ -708,8 +738,27 @@ fn pickAcceptConn() *ipc.IpcConnection {
     // Pick exclusively from dedicated accept connections 1..(count-1).
     // Connection 0 is reserved for main waitOn epoll & control transactions.
     const dedicated_count = count - 1;
-    const idx = 1 + (accept_conn_rr.fetchAdd(1, .monotonic) % @as(u32, @intCast(dedicated_count)));
-    return &ipc.ipc_connections[idx];
+    const start = accept_conn_rr.fetchAdd(1, .monotonic) % @as(u32, @intCast(dedicated_count));
+    for (0..dedicated_count) |offset| {
+        const idx = 1 + ((@as(usize, @intCast(start)) + offset) % dedicated_count);
+        const conn = &ipc.ipc_connections[idx];
+        if (conn.ipc_connected and conn.uds_fd >= 0 and conn.backend_epoll_fd >= 0) return conn;
+    }
+    // A transiently lost accept pool is recoverable through the main UDS
+    // connection. The next process initialization can repopulate the pool.
+    return &ipc.ipc_connections[0];
+}
+
+fn issueAcceptConn(req: AcceptConnReq, rx_fd_out: *i32, tx_fd_out: *i32) !AcceptConnResp {
+    var conn = pickAcceptConn();
+    return issueIpcCommandOnConn(conn, AcceptConnResp, .accept_conn, req, rx_fd_out, tx_fd_out) catch |err| {
+        if (conn != &ipc.ipc_connections[0]) {
+            invalidateAcceptConnection(conn);
+            conn = &ipc.ipc_connections[0];
+            return issueIpcCommandOnConn(conn, AcceptConnResp, .accept_conn, req, rx_fd_out, tx_fd_out) catch return err;
+        }
+        return err;
+    };
 }
 
 fn issueIpcCommand(fd: i32, comptime Resp: type, msg_type: IpcMsgType, req: anytype, rx_fd_out: ?*i32, tx_fd_out: ?*i32) !Resp {
@@ -988,7 +1037,7 @@ fn cleanupPendingRx() void {
 }
 
 pub fn registerWorker(config: WorkerConfig) !u32 {
-    lockControlMutex();
+    lockControlMutex("registerWorker");
     defer control_mutex.unlock();
 
     const req = zabi.ipc.RegisterWorkerReq{
@@ -1012,7 +1061,7 @@ pub fn unregisterWorker(queue_id: u32) void {
 pub fn listen(port: u16) !u64 {
     initRuntime();
 
-    lockControlMutex();
+    lockControlMutex("listen");
     defer control_mutex.unlock();
 
     const req = BindPortReq{ .port = port };
@@ -1042,7 +1091,7 @@ pub fn listenOnAllShards(port: u16) !void {
     std.log.debug("listenOnAllShards ENTRY: port={} uds_fd={}", .{ port, ipc.uds_fd });
     initRuntime();
 
-    lockControlMutex();
+    lockControlMutex("listenOnAllShards");
     defer control_mutex.unlock();
 
     const req = BindPortReq{ .port = port };
@@ -1064,12 +1113,10 @@ pub fn accept(listener_id: u64) !u64 {
     // pick an IpcConnection via round-robin — each has its own mutex,
     // allowing up to ipc_connection_count (≤4) concurrent accept() calls.
     if (ipc.ipc_connection_count == 0 or ipc.uds_fd == -1) return error.NotConnected;
-    const accept_ipc_conn = pickAcceptConn();
-
     const req = AcceptConnReq{ .listener_id = listener_id };
     var rx_fd: i32 = -1;
     var tx_fd: i32 = -1;
-    const resp = try issueIpcCommandOnConn(accept_ipc_conn, AcceptConnResp, .accept_conn, req, &rx_fd, &tx_fd);
+    const resp = try issueAcceptConn(req, &rx_fd, &tx_fd);
     errdefer {
         ipc.epollDel(rx_fd);
         if (rx_fd >= 0) _ = std.os.linux.close(rx_fd);
@@ -1119,7 +1166,7 @@ pub fn connect(host: []const u8, port: u16) !u64 {
 
     const ip = try resolveHost(host);
 
-    lockControlMutex();
+    lockControlMutex("connect");
     defer control_mutex.unlock();
     const req = ConnectReq{ .remote_ip = ip, .remote_port = port };
     var rx_fd: i32 = -1;
@@ -1689,7 +1736,7 @@ var udp_sockets = std.AutoHashMap(UdpHandle, *UdpSocket).init(std.heap.c_allocat
 pub fn udpOpen(local_port: u16) !UdpHandle {
     initRuntime();
 
-    lockControlMutex();
+    lockControlMutex("udpOpen");
     defer control_mutex.unlock();
     const req = BindPortReq{ .port = local_port };
     const resp = try issueIpcCommand(ipc.uds_fd, BindPortResp, .bind_udp_port, req, null, null);
