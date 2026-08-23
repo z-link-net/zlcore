@@ -66,6 +66,7 @@ const CloseConnResp = zabi.ipc.CloseConnResp;
 const InitState = enum(u8) { uninit = 0, initing = 1, ready = 2, failed = 3 };
 var init_state = std.atomic.Value(u8).init(@intFromEnum(InitState.uninit));
 var control_mutex = Mutex{};
+var registered_worker_count = std.atomic.Value(usize).init(0);
 
 inline fn lockControlMutex(comptime caller: []const u8) void {
     var ts_before: std.os.linux.timespec = undefined;
@@ -479,12 +480,17 @@ pub fn initRuntime() void {
         std.log.info("initRuntime: extra UDS connection {} created, fd={}", .{ i, extra_fd });
     }
 
-    lockControlMutex("initRuntime.register_app");
-    defer control_mutex.unlock();
-
-    const resp = registerAppOnFd(ipc.uds_fd, .register_app, std.os.linux.getpid(), @intCast(g_worker_count)) catch |err| {
-        std.log.err("initRuntime: register app failed: {any}", .{err});
-        std.process.exit(1);
+    // Keep the control mutex limited to the synchronous register_app command.
+    // SHM pool open/mmap and local ring-pointer setup below are process-local
+    // work; holding the mutex across them blocks the main thread's
+    // listenOnAllShards call during startup.
+    const resp = blk: {
+        lockControlMutex("initRuntime.register_app");
+        defer control_mutex.unlock();
+        break :blk registerAppOnFd(ipc.uds_fd, .register_app, std.os.linux.getpid(), @intCast(g_worker_count)) catch |err| {
+            std.log.err("initRuntime: register app failed: {any}", .{err});
+            std.process.exit(1);
+        };
     };
 
     if (resp.status != 0) {
@@ -1051,7 +1057,18 @@ pub fn registerWorker(config: WorkerConfig) !u32 {
         std.log.err("registerWorker: IPC failed, status={d}", .{resp.status});
         return 0;
     }
+    _ = registered_worker_count.fetchAdd(1, .release);
     return resp.queue_id;
+}
+
+/// The zlwebserver main thread calls this before binding its listener.  The
+/// worker thread must finish its first daemon-side queue registration first;
+/// otherwise listenOnAllShards competes with register_worker for the process
+/// control mutex during startup.
+pub fn waitForWorkerCount(n: usize) void {
+    while (registered_worker_count.load(.acquire) < n) {
+        std.Thread.yield() catch {};
+    }
 }
 
 pub fn unregisterWorker(queue_id: u32) void {
