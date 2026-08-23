@@ -217,6 +217,7 @@ fn decodeIpcMsgType(raw: u8) ?zabi.ipc.IpcMsgType {
         @intFromEnum(zabi.ipc.IpcMsgType.close_conn) => .close_conn,
         @intFromEnum(zabi.ipc.IpcMsgType.async_event) => .async_event,
         @intFromEnum(zabi.ipc.IpcMsgType.bind_port_all) => .bind_port_all,
+        @intFromEnum(zabi.ipc.IpcMsgType.bind_udp_port) => .bind_udp_port,
         @intFromEnum(zabi.ipc.IpcMsgType.register_worker) => .register_worker,
         else => null,
     };
@@ -225,7 +226,7 @@ fn decodeIpcMsgType(raw: u8) ?zabi.ipc.IpcMsgType {
 fn expectedResponseLen(msg_type: zabi.ipc.IpcMsgType) ?usize {
     return switch (msg_type) {
         .register_app => @sizeOf(zabi.ipc.RegisterAppResp),
-        .bind_port, .bind_port_all => @sizeOf(zabi.ipc.BindPortResp),
+        .bind_port, .bind_port_all, .bind_udp_port => @sizeOf(zabi.ipc.BindPortResp),
         .connect_req => @sizeOf(zabi.ipc.ConnectResp),
         .accept_conn => @sizeOf(zabi.ipc.AcceptConnResp),
         .close_conn => @sizeOf(zabi.ipc.CloseConnResp),

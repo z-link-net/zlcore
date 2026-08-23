@@ -618,7 +618,10 @@ fn pumpIpcOnConn(conn: *ipc.IpcConnection, pending: *PendingCommand) !bool {
 fn waitForIpcResponse(pending: *PendingCommand) !void {
     var events: [4]std.os.linux.epoll_event = undefined;
     while (pending.response == null) {
-        const rc = std.os.linux.syscall4(std.os.linux.SYS.epoll_wait, @intCast(ipc.backend_epoll_fd), @intFromPtr(&events), events.len, 5000);
+        // Debug builds can spend several seconds creating listeners across all
+        // AF_XDP shards. Keep the control socket alive long enough for the
+        // synchronous response instead of timing out and closing the UDS.
+        const rc = std.os.linux.syscall4(std.os.linux.SYS.epoll_wait, @intCast(ipc.backend_epoll_fd), @intFromPtr(&events), events.len, 30000);
         if (std.os.linux.errno(rc) != .SUCCESS) return error.IpcWaitFailed;
         if (rc == 0) return error.IpcTimeout;
         _ = try pumpIpc();
@@ -636,7 +639,7 @@ fn waitForIpcResponseOnConn(conn: *ipc.IpcConnection, pending: *PendingCommand) 
         return waitForIpcResponse(pending);
     }
     while (pending.response == null) {
-        const rc = std.os.linux.syscall4(std.os.linux.SYS.epoll_wait, @intCast(epoll_fd), @intFromPtr(&events), events.len, 5000);
+        const rc = std.os.linux.syscall4(std.os.linux.SYS.epoll_wait, @intCast(epoll_fd), @intFromPtr(&events), events.len, 30000);
         if (std.os.linux.errno(rc) != .SUCCESS) return error.IpcWaitFailed;
         if (rc == 0) return error.IpcTimeout;
         _ = try pumpIpcOnConn(conn, pending);
@@ -1408,12 +1411,14 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     _ = stats.g_poll_calls.fetchAdd(1, .monotonic);
 
     var events: [512]std.os.linux.epoll_event = undefined;
+    const epoll_fd = ipc.backend_epoll_fd;
+    if (epoll_fd < 0) return error.EpollWaitFailed;
     var ts_start: std.os.linux.timespec = undefined;
     _ = std.os.linux.clock_gettime(.MONOTONIC, &ts_start);
     const poll_start: u64 = @as(u64, @intCast(ts_start.sec)) * 1_000_000_000 + @as(u64, @intCast(ts_start.nsec));
     const rc = std.os.linux.syscall4(
         std.os.linux.SYS.epoll_wait,
-        @intCast(ipc.backend_epoll_fd),
+        @intCast(epoll_fd),
         @intFromPtr(&events),
         events.len,
         @intCast(@max(timeout_ms, 0)),
@@ -1684,7 +1689,10 @@ var udp_sockets = std.AutoHashMap(UdpHandle, *UdpSocket).init(std.heap.c_allocat
 pub fn udpOpen(local_port: u16) !UdpHandle {
     initRuntime();
 
-    const resp = zlstack_ipc_bind_port(local_port);
+    lockControlMutex();
+    defer control_mutex.unlock();
+    const req = BindPortReq{ .port = local_port };
+    const resp = try issueIpcCommand(ipc.uds_fd, BindPortResp, .bind_udp_port, req, null, null);
 
     if (resp.status != 0) return mapIpcError(resp.status);
 
@@ -1704,6 +1712,7 @@ pub fn udpOpen(local_port: u16) !UdpHandle {
         .partial_desc = null,
         .rx_descs = std.ArrayList(ShmDescriptor).initCapacity(std.heap.c_allocator, 0) catch unreachable,
         .mutex = .{},
+        .ipc_owned = true,
     };
     try putConn(resp.listener_id, conn);
 
@@ -1725,7 +1734,7 @@ pub fn udpClose(handle: UdpHandle) !void {
         _ = std.os.linux.close(sock.rx_eventfd);
     }
 
-    zlstack_ipc_close_conn(handle);
+    try close(handle);
 
     _ = removeConn(handle);
 
