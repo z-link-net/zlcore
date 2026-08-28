@@ -1659,12 +1659,17 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
     for (reqs) |req| {
         const conn = getConn(req.conn_id) orelse {
             _ = stats.ipc_send_badfd.fetchAdd(1, .monotonic);
-            continue;
+            // The caller consumes the returned count as a successful prefix
+            // of reqs. Stop at the first invalid entry so a later success is
+            // never attributed to the wrong connection.
+            break;
         };
         conn.mutex.lock();
         if (conn.state == .closed) {
             conn.mutex.unlock();
-            continue;
+            // Keep sendBatchMulti's prefix-count contract: the worker will
+            // requeue this and all following requests for the next round.
+            break;
         }
 
         const buffers = shm.g_buffers orelse {

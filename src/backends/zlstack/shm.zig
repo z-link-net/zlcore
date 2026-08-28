@@ -106,16 +106,23 @@ pub fn poolRxPop(out_desc: *ShmDescriptor) bool {
     const header = g_pool_header.?;
     const mask = header.ring_mask;
 
-    const r = header.rx_read_index.load(.monotonic);
-    const slot = &ring[r & mask];
-    const seq = slot.sequence.load(.acquire);
+    while (true) {
+        const r = header.rx_read_index.load(.monotonic);
+        const slot = &ring[r & mask];
+        const seq = slot.sequence.load(.acquire);
 
-    if (seq == r + 1) {
-        if (header.rx_read_index.cmpxchgWeak(r, r + 1, .acq_rel, .acquire) == null) {
-            out_desc.* = slot.desc;
-            slot.sequence.store(r + header.ring_capacity, .release);
-            return true;
+        if (seq == r + 1) {
+            if (header.rx_read_index.cmpxchgWeak(r, r + 1, .acq_rel, .acquire) == null) {
+                out_desc.* = slot.desc;
+                slot.sequence.store(r + header.ring_capacity, .release);
+                return true;
+            }
+            continue;
         }
+
+        const w = header.rx_write_index.load(.monotonic);
+        if (r == w) return false;
+
+        std.atomic.spinLoopHint();
     }
-    return false;
 }
