@@ -204,6 +204,10 @@ const WorkerState = struct {
     event_queue: std.ArrayList(SocketEvent),
     /// P0-PERF: 事件队列 head 索引，替代 orderedRemove(0)。
     event_head: usize = 0,
+    /// Reuse the epoll result storage across waitOn calls. In Debug builds a
+    /// stack-local array is poison-initialized on every call, even though
+    /// epoll_wait only overwrites the returned prefix.
+    events: [512]std.os.linux.epoll_event = undefined,
     mutex: Mutex,
     wait_mutex: Mutex,
 };
@@ -1474,7 +1478,6 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
 
     _ = stats.g_poll_calls.fetchAdd(1, .monotonic);
 
-    var events: [512]std.os.linux.epoll_event = undefined;
     const epoll_fd = ipc.backend_epoll_fd;
     if (epoll_fd < 0) return error.EpollWaitFailed;
     var ts_start: std.os.linux.timespec = undefined;
@@ -1483,8 +1486,8 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     const rc = std.os.linux.syscall4(
         std.os.linux.SYS.epoll_wait,
         @intCast(epoll_fd),
-        @intFromPtr(&events),
-        events.len,
+        @intFromPtr(&ws.events),
+        ws.events.len,
         @intCast(@max(timeout_ms, 0)),
     );
     var ts_end: std.os.linux.timespec = undefined;
@@ -1510,7 +1513,7 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
         _ = stats.g_poll_empty_count.fetchAdd(1, .monotonic);
     }
     var count: usize = 0;
-    for (events[0..ev_count]) |event| {
+    for (ws.events[0..ev_count]) |event| {
         const fd = event.data.fd;
         if (fd == ipc.queue_eventfd) {
             _ = stats.g_poll_wake_eventfd.fetchAdd(1, .monotonic);
