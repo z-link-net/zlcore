@@ -74,6 +74,16 @@ pub const impl = struct {
         @import("backends/zlstack/socket.zig")
     else
         @import("impl/posix/socket.zig");
+    // Direct in-process embedded socket adapter
+    pub const direct_socket = if (build_options.enable_zlstack)
+        @import("backends/zlstack/direct_socket.zig")
+    else
+        @import("impl/posix/socket.zig");
+};
+
+pub const SocketTransport = enum {
+    daemon_ipc,
+    embedded_direct,
 };
 
 // 后端实现（独立目录，编译时通过 -Dbackend=zlstack 启用）
@@ -83,6 +93,8 @@ pub const backends = struct {
     // 编译时依赖：-Dbackend=zlstack
     // 运行时依赖：zlstack 提供 extern 函数实现
     pub const zlstack = if (build_options.enable_zlstack) @import("backends/zlstack/socket.zig") else struct {};
+    pub const zlstack_ipc = zlstack;
+    pub const zlstack_direct = if (build_options.enable_zlstack) @import("backends/zlstack/direct_socket.zig") else struct {};
 };
 
 pub const utils = struct {

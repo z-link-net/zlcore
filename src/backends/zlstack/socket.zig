@@ -19,6 +19,10 @@ pub const SocketStageSnapshot = stats.SocketStageSnapshot;
 pub const globalStageStats = stats.globalStageStats;
 pub const getXdpDebugInfo = stats.getXdpDebugInfo;
 
+// Direct in-process transport adapter
+pub const direct = @import("direct_socket.zig");
+pub const SocketTransport = enum { daemon_ipc, embedded_direct };
+
 extern fn zlstack_buf_alloc() ?*anyopaque;
 extern fn zlstack_buf_release(buf: *anyopaque) void;
 extern fn zlstack_buf_capacity() u32;
