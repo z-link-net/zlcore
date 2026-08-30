@@ -1298,10 +1298,17 @@ pub fn send(conn_id: u64, buf: []const u8) !usize {
     }
     _ = stats.ipc_tx_push_ok.fetchAdd(1, .monotonic);
 
-    const val: u64 = 1;
     if (conn.tx_eventfd >= 0) {
-        _ = std.os.linux.write(conn.tx_eventfd, @ptrCast(&val), 8);
-        _ = stats.ipc_tx_eventfd_write.fetchAdd(1, .monotonic);
+        var ts: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &ts);
+        const now: u64 = @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+        const last = conn.last_tx_notify_ns.load(.monotonic);
+        if (now -% last >= 50_000) {
+            conn.last_tx_notify_ns.store(now, .monotonic);
+            const val: u64 = 1;
+            _ = std.os.linux.write(conn.tx_eventfd, @ptrCast(&val), 8);
+            _ = stats.ipc_tx_eventfd_write.fetchAdd(1, .monotonic);
+        }
     }
 
     return write_len;
