@@ -33,6 +33,7 @@ pub var g_buffers: ?[*]u8 = null;
 pub var g_buffer_count: u32 = 0;
 pub var g_buffer_size: u32 = 0;
 
+pub const SlabClass = zabi.shm_pool.SlabClass;
 pub const WatermarkLevel = zabi.shm_pool.WatermarkLevel;
 pub const ShmPoolStats = zabi.shm_pool.ShmPoolStats;
 
