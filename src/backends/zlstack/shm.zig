@@ -106,6 +106,29 @@ pub fn shmAllocBuffer() ?u32 {
     return shmAllocBufferWithWatermark(true);
 }
 
+pub fn shmGetBufferSlice(buf_idx: u32) ?[]u8 {
+    if (g_buffers == null or g_buffer_size == 0 or buf_idx >= g_buffer_count) return null;
+    const start = @as(usize, buf_idx) * g_buffer_size;
+    const end = start + g_buffer_size;
+    return g_buffers.?[start..end];
+}
+
+pub fn shmAllocSlabWithWatermark(class: SlabClass, allow_critical: bool) ?u32 {
+    _ = class;
+    return shmAllocBufferWithWatermark(allow_critical);
+}
+
+pub fn shmGetSlabSlice(class: SlabClass, buf_idx: u32) ?[]u8 {
+    const full_slice = shmGetBufferSlice(buf_idx) orelse return null;
+    const req_len = @min(full_slice.len, class.bufferSize());
+    return full_slice[0..req_len];
+}
+
+pub fn shmReleaseSlab(class: SlabClass, buf_idx: u32) void {
+    _ = class;
+    shmReleaseBuffer(buf_idx);
+}
+
 pub fn shmReleaseBuffer(buf_idx: u32) void {
     const header = g_pool_header orelse return;
     const free_stack = g_free_stack orelse return;

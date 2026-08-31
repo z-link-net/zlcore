@@ -1147,6 +1147,31 @@ pub fn listenOnAllShards(port: u16) !void {
     std.log.info("listenOnAllShards SUCCESS: port={} listener_id={}", .{ port, resp.listener_id });
 }
 
+pub fn handoffTakeover(old_pid: i32, port: u16) !u32 {
+    initRuntime();
+
+    lockControlMutex("handoffTakeover");
+    defer control_mutex.unlock();
+
+    const my_pid = std.os.linux.getpid();
+    const req = zabi.ipc.HandoffTakeoverReq{
+        .old_pid = old_pid,
+        .new_pid = @intCast(my_pid),
+        .port = port,
+    };
+    const resp = try issueIpcCommand(ipc.uds_fd, zabi.ipc.HandoffTakeoverResp, .handoff_takeover, req, null, null);
+
+    if (resp.status != 0) {
+        std.log.err("ZLCORE handoffTakeover failed: status={d}", .{resp.status});
+        return mapIpcError(resp.status);
+    }
+
+    std.log.info("ZLCORE handoffTakeover SUCCESS: old_pid={} new_pid={} port={} active_conns={}", .{
+        old_pid, my_pid, port, resp.active_conn_count,
+    });
+    return resp.active_conn_count;
+}
+
 pub fn accept(listener_id: u64) !u64 {
     return acceptOn(listener_id, eventQueueProjection(listener_id));
 }
