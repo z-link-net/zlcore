@@ -41,6 +41,7 @@ pub fn GenericGlobalState(comptime WorkerType: type) type {
         };
 
         // 基础计数器 (带 Cache Line 对齐，防止伪共享)
+        draining: std.atomic.Value(bool) align(ca.CACHE_LINE_SIZE) = std.atomic.Value(bool).init(false),
         active_conns: std.atomic.Value(usize) align(ca.CACHE_LINE_SIZE) = std.atomic.Value(usize).init(0),
         total_requests: std.atomic.Value(u64) align(ca.CACHE_LINE_SIZE) = std.atomic.Value(u64).init(0),
         rx_bytes: std.atomic.Value(u64) align(ca.CACHE_LINE_SIZE) = std.atomic.Value(u64).init(0),

@@ -882,6 +882,14 @@ fn enqueueLocalEvent(worker_id: u16, event: SocketEvent) !void {
     ws.mutex.lock();
     defer ws.mutex.unlock();
     try ws.event_queue.append(std.heap.c_allocator, event);
+    std.log.warn("ZLCORE enqueueLocalEvent: target_worker={} actual_id={} typ={any} conn_id={any} listener_id={any} q_len={}", .{
+        worker_id,
+        actual_id,
+        event.typ,
+        event.conn_id,
+        event.listener_id,
+        ws.event_queue.items.len - ws.event_head,
+    });
     if (ipc.queue_eventfd >= 0) {
         const one: u64 = 1;
         _ = std.os.linux.write(ipc.queue_eventfd, @ptrCast(&one), @sizeOf(u64));
@@ -901,6 +909,12 @@ fn dequeueLocalEvent(worker_id: u16) ?SocketEvent {
     }
     const ev = ws.event_queue.items[ws.event_head];
     ws.event_head += 1;
+    std.log.warn("ZLCORE dequeueLocalEvent: worker_id={} actual_id={} typ={any} conn_id={any}", .{
+        worker_id,
+        actual_id,
+        ev.typ,
+        ev.conn_id,
+    });
     // Compact: 当已消费超过一半时，将剩余元素移到前面
     if (ws.event_head >= ws.event_queue.items.len / 2 and ws.event_head > 0) {
         const remaining = ws.event_queue.items.len - ws.event_head;
@@ -968,9 +982,9 @@ fn replayPendingRxForConn(conn_id: u64) void {
     };
 
     conn.mutex.lock();
-    defer conn.mutex.unlock();
 
     conn.rx_descs.ensureTotalCapacity(std.heap.c_allocator, conn.rx_descs.items.len + val.descs.items.len) catch {
+        conn.mutex.unlock();
         for (val.descs.items) |desc| {
             if (desc.len > 0) shm.shmReleaseBuffer(desc.buf_index);
         }
@@ -996,8 +1010,9 @@ fn replayPendingRxForConn(conn_id: u64) void {
             }
         }
     }
+    const shard_idx = conn.owner_worker_id;
+    conn.mutex.unlock();
 
-    const shard_idx = eventQueueProjection(conn_id);
     if (has_data) {
         enqueueLocalEvent(shard_idx, .{
             .typ = .recv_ready,
@@ -1133,6 +1148,10 @@ pub fn listenOnAllShards(port: u16) !void {
 }
 
 pub fn accept(listener_id: u64) !u64 {
+    return acceptOn(listener_id, eventQueueProjection(listener_id));
+}
+
+pub fn acceptOn(listener_id: u64, worker_id: u16) !u64 {
     // P0-PERF: Use per-connection parallel IPC path for accept_conn.
     // Instead of acquiring the global control_mutex and serializing on uds_fd,
     // pick an IpcConnection via round-robin — each has its own mutex,
@@ -1142,6 +1161,13 @@ pub fn accept(listener_id: u64) !u64 {
     var rx_fd: i32 = -1;
     var tx_fd: i32 = -1;
     const resp = try issueAcceptConn(req, &rx_fd, &tx_fd);
+    std.log.warn("ZLCORE accept: returned status={} conn_id={} rx_fd={} tx_fd={} worker_id={}", .{
+        resp.status,
+        resp.conn_id,
+        rx_fd,
+        tx_fd,
+        worker_id,
+    });
     errdefer {
         ipc.epollDel(rx_fd);
         if (rx_fd >= 0) _ = std.os.linux.close(rx_fd);
@@ -1164,6 +1190,7 @@ pub fn accept(listener_id: u64) !u64 {
         .rx_descs = std.ArrayList(ShmDescriptor).initCapacity(std.heap.c_allocator, 0) catch unreachable,
         .mutex = .{},
         .ipc_owned = true,
+        .owner_worker_id = worker_id,
     };
     if (rx_fd < 0 or tx_fd < 0) {
         std.log.warn("ZLCORE accept: missing eventfds for conn_id={} rx_fd={} tx_fd={}", .{ resp.conn_id, rx_fd, tx_fd });
@@ -1180,7 +1207,9 @@ pub fn accept(listener_id: u64) !u64 {
     conn_installed = true;
     rx_fd = -1;
     tx_fd = -1;
-    if (hasPendingRx(resp.conn_id)) {
+    const has_pending = hasPendingRx(resp.conn_id);
+    std.log.warn("ZLCORE accept: putConn conn_id={} has_pending={}", .{ resp.conn_id, has_pending });
+    if (has_pending) {
         replayPendingRxForConn(resp.conn_id);
     }
     return resp.conn_id;
@@ -1259,7 +1288,7 @@ pub fn send(conn_id: u64, buf: []const u8) !usize {
     }
 
     const buffers = shm.g_buffers orelse return error.WouldBlock;
-    const buf_idx = shm.shmAllocBuffer() orelse return error.WouldBlock;
+    const buf_idx = shm.shmAllocBufferWithWatermark(false) orelse return error.WouldBlock;
 
     const buf_offset = @as(usize, buf_idx) * @as(usize, shm.g_buffer_size);
     const slice = buffers[buf_offset .. buf_offset + shm.g_buffer_size];
@@ -1320,62 +1349,62 @@ pub fn recv(conn_id: u64, out: []u8) !usize {
     conn.mutex.lock();
     defer conn.mutex.unlock();
 
-    var desc: ShmDescriptor = undefined;
-    if (conn.partial_desc) |pd| {
-        desc = pd;
-        conn.partial_desc = null;
-    } else {
-        // P0-PERF: 使用 head 索引替代 orderedRemove(0)。
-        // orderedRemove(0) 是 O(n) 操作，每次删除需要 memmove 所有剩余元素。
-        // 当 rx_descs 积累 50+ 个描述符时，每次 recv 都要 memmove 50 * sizeof(ShmDescriptor) = 1200+ bytes。
-        // 改用 head 索引：O(1) 读取，定期 compact 避免内存浪费。
-        if (conn.rx_head < conn.rx_descs.items.len) {
-            desc = conn.rx_descs.items[conn.rx_head];
-            conn.rx_head += 1;
-            // Compact: 当已消费超过一半时，将剩余元素移到前面
-            if (conn.rx_head >= conn.rx_descs.items.len / 2 and conn.rx_head > 0) {
-                const remaining = conn.rx_descs.items.len - conn.rx_head;
-                if (remaining > 0) {
-                    std.mem.copyForwards(ShmDescriptor, conn.rx_descs.items[0..remaining], conn.rx_descs.items[conn.rx_head..conn.rx_descs.items.len]);
-                }
-                conn.rx_descs.items.len = remaining;
-                conn.rx_head = 0;
-            }
+    while (true) {
+        var desc: ShmDescriptor = undefined;
+        if (conn.partial_desc) |pd| {
+            desc = pd;
+            conn.partial_desc = null;
         } else {
-            // 队列为空，重置 head 和 len
-            conn.rx_head = 0;
-            conn.rx_descs.clearRetainingCapacity();
-            if (conn.state == .closed or conn.state == .closing) return 0;
-            return error.WouldBlock;
+            // P0-PERF: 使用 head 索引替代 orderedRemove(0)。
+            if (conn.rx_head < conn.rx_descs.items.len) {
+                desc = conn.rx_descs.items[conn.rx_head];
+                conn.rx_head += 1;
+                // Compact: 当已消费超过一半时，将剩余元素移到前面
+                if (conn.rx_head >= conn.rx_descs.items.len / 2 and conn.rx_head > 0) {
+                    const remaining = conn.rx_descs.items.len - conn.rx_head;
+                    if (remaining > 0) {
+                        std.mem.copyForwards(ShmDescriptor, conn.rx_descs.items[0..remaining], conn.rx_descs.items[conn.rx_head..conn.rx_descs.items.len]);
+                    }
+                    conn.rx_descs.items.len = remaining;
+                    conn.rx_head = 0;
+                }
+            } else {
+                // 队列为空，重置 head 和 len
+                conn.rx_head = 0;
+                conn.rx_descs.clearRetainingCapacity();
+                if (conn.state == .closed or conn.state == .closing) return 0;
+                return error.WouldBlock;
+            }
         }
-    }
 
-    if (desc.len == 0) {
-        if (desc.flags & ShmDescriptor.FLAG_FIN != 0) {
-            conn.state = .closed;
-            return 0;
+        if (desc.len == 0) {
+            if (desc.flags & ShmDescriptor.FLAG_FIN != 0) {
+                conn.state = .closed;
+                return 0;
+            }
+            if (desc.flags & (ShmDescriptor.FLAG_RST | ShmDescriptor.FLAG_ERR) != 0) {
+                conn.state = .closed;
+                return error.ConnectionResetByPeer;
+            }
+            // 非终结空描述符（如纯 ACK 包）— 跳过并继续读取下一个描述符
+            continue;
         }
-        if (desc.flags & (ShmDescriptor.FLAG_RST | ShmDescriptor.FLAG_ERR) != 0) {
-            conn.state = .closed;
-            return error.ConnectionResetByPeer;
+
+        const slice = if (shm.g_buffers) |buffers| buffers[desc.buf_index * shm.g_buffer_size .. desc.buf_index * shm.g_buffer_size + shm.g_buffer_size] else return error.WouldBlock;
+        const read_len = @min(desc.len, out.len, slice.len);
+        @memcpy(out[0..read_len], slice[desc.offset .. desc.offset + read_len]);
+
+        if (read_len < desc.len) {
+            var remaining_desc = desc;
+            remaining_desc.offset += @intCast(read_len);
+            remaining_desc.len -= @intCast(read_len);
+            conn.partial_desc = remaining_desc;
+        } else {
+            shm.shmReleaseBuffer(desc.buf_index);
         }
-        return 0;
+
+        return read_len;
     }
-
-    const slice = if (shm.g_buffers) |buffers| buffers[desc.buf_index * shm.g_buffer_size .. desc.buf_index * shm.g_buffer_size + shm.g_buffer_size] else return error.WouldBlock;
-    const read_len = @min(desc.len, out.len, slice.len);
-    @memcpy(out[0..read_len], slice[desc.offset .. desc.offset + read_len]);
-
-    if (read_len < desc.len) {
-        var remaining_desc = desc;
-        remaining_desc.offset += @intCast(read_len);
-        remaining_desc.len -= @intCast(read_len);
-        conn.partial_desc = remaining_desc;
-    } else {
-        shm.shmReleaseBuffer(desc.buf_index);
-    }
-
-    return read_len;
 }
 
 pub fn recvZcTcp(conn_id: u64) !ZcBuffer {
@@ -1384,42 +1413,46 @@ pub fn recvZcTcp(conn_id: u64) !ZcBuffer {
     conn.mutex.lock();
     defer conn.mutex.unlock();
 
-    // P0-PERF: 使用 head 索引替代 orderedRemove(0)，同 recv()。
-    if (conn.rx_head >= conn.rx_descs.items.len) {
-        conn.rx_head = 0;
-        conn.rx_descs.clearRetainingCapacity();
-        if (conn.state == .closed or conn.state == .closing) {
-            return ZcBuffer{ .data = &.{}, .handle = @ptrFromInt(1) };
+    while (true) {
+        // P0-PERF: 使用 head 索引替代 orderedRemove(0)，同 recv()。
+        if (conn.rx_head >= conn.rx_descs.items.len) {
+            conn.rx_head = 0;
+            conn.rx_descs.clearRetainingCapacity();
+            if (conn.state == .closed or conn.state == .closing) {
+                return ZcBuffer{ .data = &.{}, .handle = @ptrFromInt(1) };
+            }
+            return error.WouldBlock;
         }
-        return error.WouldBlock;
-    }
-    const desc = conn.rx_descs.items[conn.rx_head];
-    conn.rx_head += 1;
-    if (conn.rx_head >= conn.rx_descs.items.len / 2 and conn.rx_head > 0) {
-        const remaining = conn.rx_descs.items.len - conn.rx_head;
-        if (remaining > 0) {
-            std.mem.copyForwards(ShmDescriptor, conn.rx_descs.items[0..remaining], conn.rx_descs.items[conn.rx_head..conn.rx_descs.items.len]);
+        const desc = conn.rx_descs.items[conn.rx_head];
+        conn.rx_head += 1;
+        if (conn.rx_head >= conn.rx_descs.items.len / 2 and conn.rx_head > 0) {
+            const remaining = conn.rx_descs.items.len - conn.rx_head;
+            if (remaining > 0) {
+                std.mem.copyForwards(ShmDescriptor, conn.rx_descs.items[0..remaining], conn.rx_descs.items[conn.rx_head..conn.rx_descs.items.len]);
+            }
+            conn.rx_descs.items.len = remaining;
+            conn.rx_head = 0;
         }
-        conn.rx_descs.items.len = remaining;
-        conn.rx_head = 0;
-    }
 
-    if (desc.len == 0) {
-        if (desc.flags & ShmDescriptor.FLAG_FIN != 0) {
-            conn.state = .closed;
-        } else if (desc.flags & (ShmDescriptor.FLAG_RST | ShmDescriptor.FLAG_ERR) != 0) {
-            conn.state = .closed;
-            return error.ConnectionResetByPeer;
+        if (desc.len == 0) {
+            if (desc.flags & ShmDescriptor.FLAG_FIN != 0) {
+                conn.state = .closed;
+                return ZcBuffer{ .data = &.{}, .handle = @ptrFromInt(1) };
+            } else if (desc.flags & (ShmDescriptor.FLAG_RST | ShmDescriptor.FLAG_ERR) != 0) {
+                conn.state = .closed;
+                return error.ConnectionResetByPeer;
+            }
+            // 非终结空描述符（如纯 ACK 包）— 跳过并继续读取下一个描述符
+            continue;
         }
-        return ZcBuffer{ .data = &.{}, .handle = @ptrFromInt(1) };
+
+        const slice = if (shm.g_buffers) |buffers| buffers[desc.buf_index * shm.g_buffer_size .. desc.buf_index * shm.g_buffer_size + desc.len] else return error.WouldBlock;
+
+        return ZcBuffer{
+            .data = slice,
+            .handle = @ptrFromInt(@as(usize, desc.buf_index) + 2),
+        };
     }
-
-    const slice = if (shm.g_buffers) |buffers| buffers[desc.buf_index * shm.g_buffer_size .. desc.buf_index * shm.g_buffer_size + desc.len] else return error.WouldBlock;
-
-    return ZcBuffer{
-        .data = slice,
-        .handle = @ptrFromInt(@as(usize, desc.buf_index) + 2),
-    };
 }
 
 pub fn releaseZcBuffer(handle: *anyopaque) void {
@@ -1691,7 +1724,7 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
             if (count > 0) break;
             return error.WouldBlock;
         };
-        const buf_idx = shm.shmAllocBuffer() orelse {
+        const buf_idx = shm.shmAllocBufferWithWatermark(false) orelse {
             conn.mutex.unlock();
             if (count > 0) break;
             return error.WouldBlock;
@@ -1834,7 +1867,7 @@ pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8)
 
     const encoded_conn_id: u64 = @as(u64, dst_ip) << 32 | @as(u64, dst_port) << 16 | (handle & 0xFFFF);
 
-    const buf_ptr_idx = shm.shmAllocBuffer() orelse return error.WouldBlock;
+    const buf_ptr_idx = shm.shmAllocBufferWithWatermark(false) orelse return error.WouldBlock;
     const slice = if (shm.g_buffers) |buffers| buffers[buf_ptr_idx * shm.g_buffer_size .. buf_ptr_idx * shm.g_buffer_size + shm.g_buffer_size] else return error.WouldBlock;
     const write_len = @min(slice.len, buf.len);
     @memcpy(slice[0..write_len], buf[0..write_len]);
@@ -1915,11 +1948,17 @@ fn drainRxRing() usize {
                 .data = null,
                 .data_len = 0,
             }) catch {};
-            std.log.debug("drainRxRing: control event typ={any} conn_id={}", .{ event_type, desc.conn_id });
+            std.log.warn("ZLCORE drainRxRing: control event typ={any} conn_id={}", .{ event_type, desc.conn_id });
             continue;
         }
 
         const conn_opt = getConn(desc.conn_id);
+        std.log.warn("ZLCORE drainRxRing: pop desc conn_id={} len={} flags={} found_conn={}", .{
+            desc.conn_id,
+            desc.len,
+            desc.flags,
+            conn_opt != null,
+        });
 
         if (conn_opt) |conn| {
             conn.mutex.lock();
@@ -1981,9 +2020,9 @@ pub fn eventQueueProjection(handle: u64) u16 {
         // queue projection only for local event scheduling.
         var mixed = handle ^ (handle >> 29) ^ (handle >> 47);
         mixed ^= mixed >> 17;
-        return @intCast(mixed % @as(u64, @intCast(@max(g_queue_count, 1))));
+        return @intCast(mixed % @as(u64, @intCast(@max(g_worker_count, 1))));
     }
-    return zabi.Handle.decodeShard(handle);
+    return zabi.Handle.decodeShard(handle) % @as(u16, @intCast(@max(g_worker_count, 1)));
 }
 
 fn isIpcOwned(handle: u64) bool {

@@ -33,7 +33,48 @@ pub var g_buffers: ?[*]u8 = null;
 pub var g_buffer_count: u32 = 0;
 pub var g_buffer_size: u32 = 0;
 
-pub fn shmAllocBuffer() ?u32 {
+pub const WatermarkLevel = zabi.shm_pool.WatermarkLevel;
+pub const ShmPoolStats = zabi.shm_pool.ShmPoolStats;
+
+pub fn getStats() ShmPoolStats {
+    const header = g_pool_header orelse return .{
+        .total_buffers = 0,
+        .free_buffers = 0,
+        .used_buffers = 0,
+        .usage_ratio = 0.0,
+        .watermark = .normal,
+    };
+    const total = header.buffer_count -| 1;
+    const free = header.free_stack_top;
+    const used = total -| free;
+    const ratio = if (total > 0) @as(f32, @floatFromInt(used)) / @as(f32, @floatFromInt(total)) else 0.0;
+    const wm: WatermarkLevel = if (ratio >= 0.85)
+        .critical
+    else if (ratio >= 0.70)
+        .warning
+    else
+        .normal;
+    return .{
+        .total_buffers = total,
+        .free_buffers = free,
+        .used_buffers = used,
+        .usage_ratio = ratio,
+        .watermark = wm,
+    };
+}
+
+pub fn getWatermark() WatermarkLevel {
+    const header = g_pool_header orelse return .normal;
+    const total = header.buffer_count -| 1;
+    const free = header.free_stack_top;
+    const used = total -| free;
+    const ratio = if (total > 0) @as(f32, @floatFromInt(used)) / @as(f32, @floatFromInt(total)) else 0.0;
+    if (ratio >= 0.85) return .critical;
+    if (ratio >= 0.70) return .warning;
+    return .normal;
+}
+
+pub fn shmAllocBufferWithWatermark(allow_critical: bool) ?u32 {
     const header = g_pool_header orelse return null;
     const free_stack = g_free_stack orelse return null;
     const ref_counts = g_ref_counts orelse return null;
@@ -43,11 +84,25 @@ pub fn shmAllocBuffer() ?u32 {
     }
     defer header.alloc_lock.store(false, .release);
     if (header.free_stack_top == 0) return null;
+
+    // 非紧急分配（普通数据）在 Critical 水位线预留 15% buffer
+    if (!allow_critical) {
+        const total = header.buffer_count -| 1;
+        const critical_reserve = total * 15 / 100;
+        if (header.free_stack_top <= critical_reserve) {
+            return null;
+        }
+    }
+
     header.free_stack_top -= 1;
     const buf_idx = free_stack[header.free_stack_top];
     if (buf_idx == 0 or buf_idx >= header.buffer_count) return null;
     ref_counts[buf_idx].store(1, .release);
     return buf_idx;
+}
+
+pub fn shmAllocBuffer() ?u32 {
+    return shmAllocBufferWithWatermark(true);
 }
 
 pub fn shmReleaseBuffer(buf_idx: u32) void {
