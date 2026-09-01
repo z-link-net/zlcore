@@ -64,6 +64,8 @@ const ConnectReq = zabi.ipc.ConnectReq;
 const ConnectResp = zabi.ipc.ConnectResp;
 const AcceptConnReq = zabi.ipc.AcceptConnReq;
 const AcceptConnResp = zabi.ipc.AcceptConnResp;
+const AcceptBatchReq = zabi.ipc.AcceptBatchReq;
+const AcceptBatchResp = zabi.ipc.AcceptBatchResp;
 const CloseConnReq = zabi.ipc.CloseConnReq;
 const CloseConnResp = zabi.ipc.CloseConnResp;
 
@@ -71,6 +73,7 @@ const InitState = enum(u8) { uninit = 0, initing = 1, ready = 2, failed = 3 };
 var init_state = std.atomic.Value(u8).init(@intFromEnum(InitState.uninit));
 var control_mutex = Mutex{};
 var registered_worker_count = std.atomic.Value(usize).init(0);
+var g_conn_owner_counter = std.atomic.Value(u64).init(0);
 
 inline fn lockControlMutex(comptime caller: []const u8) void {
     var ts_before: std.os.linux.timespec = undefined;
@@ -825,7 +828,14 @@ fn queueAsyncEvent(record: *const ipc.IpcRecord) !void {
     if (record.payload_len != @sizeOf(AsyncEvent) or record.fd_count != 0) return error.InvalidAsyncEvent;
     const event: *align(1) const AsyncEvent = @ptrCast(record.payload[0..@sizeOf(AsyncEvent)].ptr);
     if (!std.mem.allEqual(u8, &event.reserved, 0) or event.event_type != .accept_ready or event.handle == 0) return error.InvalidAsyncEvent;
-    try enqueueLocalEvent(eventQueueProjection(event.handle), .{
+    // P0-PERF: accept_ready 按 round-robin 分散到所有 worker。原实现投影到
+    // listener_id，同 listener 的 accept_ready 全落到同一个 worker，8 worker
+    // 只有 1-2 个在处理 accept（WRK 1000 conn 只建立了 134）。
+    var mixed = g_conn_owner_counter.fetchAdd(1, .monotonic) ^ 0x9E3779B97F4A7C15;
+    mixed ^= mixed >> 17;
+    mixed ^= mixed >> 31;
+    const owner: u16 = @intCast(mixed % @as(u64, @intCast(@max(g_worker_count, 1))));
+    try enqueueLocalEvent(owner, .{
         .typ = .accept_ready,
         .listener_id = event.handle,
     });
@@ -882,14 +892,6 @@ fn enqueueLocalEvent(worker_id: u16, event: SocketEvent) !void {
     ws.mutex.lock();
     defer ws.mutex.unlock();
     try ws.event_queue.append(std.heap.c_allocator, event);
-    std.log.warn("ZLCORE enqueueLocalEvent: target_worker={} actual_id={} typ={any} conn_id={any} listener_id={any} q_len={}", .{
-        worker_id,
-        actual_id,
-        event.typ,
-        event.conn_id,
-        event.listener_id,
-        ws.event_queue.items.len - ws.event_head,
-    });
     if (ipc.queue_eventfd >= 0) {
         const one: u64 = 1;
         _ = std.os.linux.write(ipc.queue_eventfd, @ptrCast(&one), @sizeOf(u64));
@@ -909,12 +911,6 @@ fn dequeueLocalEvent(worker_id: u16) ?SocketEvent {
     }
     const ev = ws.event_queue.items[ws.event_head];
     ws.event_head += 1;
-    std.log.warn("ZLCORE dequeueLocalEvent: worker_id={} actual_id={} typ={any} conn_id={any}", .{
-        worker_id,
-        actual_id,
-        ev.typ,
-        ev.conn_id,
-    });
     // Compact: 当已消费超过一半时，将剩余元素移到前面
     if (ws.event_head >= ws.event_queue.items.len / 2 and ws.event_head > 0) {
         const remaining = ws.event_queue.items.len - ws.event_head;
@@ -1176,7 +1172,8 @@ pub fn accept(listener_id: u64) !u64 {
     return acceptOn(listener_id, eventQueueProjection(listener_id));
 }
 
-pub fn acceptOn(listener_id: u64, worker_id: u16) !u64 {
+pub fn acceptOn(listener_id: u64, _worker_id: u16) !u64 {
+    _ = _worker_id;
     // P0-PERF: Use per-connection parallel IPC path for accept_conn.
     // Instead of acquiring the global control_mutex and serializing on uds_fd,
     // pick an IpcConnection via round-robin — each has its own mutex,
@@ -1186,19 +1183,21 @@ pub fn acceptOn(listener_id: u64, worker_id: u16) !u64 {
     var rx_fd: i32 = -1;
     var tx_fd: i32 = -1;
     const resp = try issueAcceptConn(req, &rx_fd, &tx_fd);
-    std.log.warn("ZLCORE accept: returned status={} conn_id={} rx_fd={} tx_fd={} worker_id={}", .{
-        resp.status,
-        resp.conn_id,
-        rx_fd,
-        tx_fd,
-        worker_id,
-    });
     errdefer {
         ipc.epollDel(rx_fd);
         if (rx_fd >= 0) _ = std.os.linux.close(rx_fd);
         if (tx_fd >= 0) _ = std.os.linux.close(tx_fd);
     }
     if (resp.status != 0) return mapIpcError(resp.status);
+
+    // P0-PERF: 用全局 atomic 计数器做 round-robin 分配 owner worker。
+    // 原 hash(conn_id) 方案在 opaque token 顺序递增时只命中 2 个 bucket
+    // （WORKER_PATH_DIAG: 70% 流量集中在 worker 0/3）。
+    // accept 低频（1000 conns ≈ 20k accept/s），atomic CAS 开销可忽略。
+    var mixed = g_conn_owner_counter.fetchAdd(1, .monotonic) ^ 0x9E3779B97F4A7C15;
+    mixed ^= mixed >> 17;
+    mixed ^= mixed >> 31;
+    const conn_owner: u16 = @intCast(mixed % @as(u64, @intCast(@max(g_worker_count, 1))));
 
     const conn = std.heap.c_allocator.create(Connection) catch unreachable;
     var conn_installed = false;
@@ -1215,7 +1214,7 @@ pub fn acceptOn(listener_id: u64, worker_id: u16) !u64 {
         .rx_descs = std.ArrayList(ShmDescriptor).initCapacity(std.heap.c_allocator, 0) catch unreachable,
         .mutex = .{},
         .ipc_owned = true,
-        .owner_worker_id = worker_id,
+        .owner_worker_id = conn_owner,
     };
     if (rx_fd < 0 or tx_fd < 0) {
         std.log.warn("ZLCORE accept: missing eventfds for conn_id={} rx_fd={} tx_fd={}", .{ resp.conn_id, rx_fd, tx_fd });
@@ -1232,12 +1231,179 @@ pub fn acceptOn(listener_id: u64, worker_id: u16) !u64 {
     conn_installed = true;
     rx_fd = -1;
     tx_fd = -1;
-    const has_pending = hasPendingRx(resp.conn_id);
-    std.log.warn("ZLCORE accept: putConn conn_id={} has_pending={}", .{ resp.conn_id, has_pending });
-    if (has_pending) {
+    if (hasPendingRx(resp.conn_id)) {
         replayPendingRxForConn(resp.conn_id);
     }
     return resp.conn_id;
+}
+
+/// 一次 IPC 往返批量接受多个连接，替代逐连接 accept_conn 串行链。
+/// 返回实际接受的连接数；out_conns 前 count 项为已建立的 conn_id。
+/// count == 0 表示 listener 当前无待接受连接（daemon 已回空响应）。
+pub fn acceptBatch(listener_id: u64, max_count: usize, out_conns: []u64) !usize {
+    if (ipc.ipc_connection_count == 0 or ipc.uds_fd == -1) return error.NotConnected;
+    const want: u32 = @intCast(@min(max_count, zabi.ipc.ACCEPT_BATCH_MAX));
+    const req = AcceptBatchReq{ .listener_id = listener_id, .max_count = want };
+    var record = try issueAcceptBatch(req);
+    defer record.closeFds();
+    if (record.payload_len != @sizeOf(AcceptBatchResp)) return error.InvalidResponse;
+    const resp: *align(1) const AcceptBatchResp = @ptrCast(record.payload[0..@sizeOf(AcceptBatchResp)].ptr);
+    if (resp.status != 0) return mapIpcError(resp.status);
+    const count: usize = @min(@as(usize, resp.count), @min(want, zabi.ipc.ACCEPT_BATCH_MAX));
+    if (record.fd_count != 2 * count) return error.InvalidResponse;
+
+    var installed: usize = 0;
+    errdefer {
+        // 部分成功：释放已建立但尚未返回的连接，保持资源守恒。
+        while (installed > 0) {
+            installed -= 1;
+            if (getConn(out_conns[installed])) |c| {
+                c.mutex.lock();
+                if (c.rx_eventfd >= 0) {
+                    ipc.epollDel(c.rx_eventfd);
+                    _ = std.os.linux.close(c.rx_eventfd);
+                }
+                if (c.tx_eventfd >= 0) _ = std.os.linux.close(c.tx_eventfd);
+                c.mutex.unlock();
+                _ = removeConn(out_conns[installed]);
+                std.heap.c_allocator.destroy(c);
+            }
+        }
+    }
+    for (0..count) |i| {
+        const conn_id = resp.conn_ids[i];
+        // 转移 fd 所有权：从 record 摘除，避免 defer record.closeFds() 关闭
+        // 已交给 Connection 的 fd。
+        var rx_fd = record.fds[2 * i];
+        var tx_fd = record.fds[2 * i + 1];
+        record.fds[2 * i] = -1;
+        record.fds[2 * i + 1] = -1;
+        out_conns[i] = conn_id;
+
+        var mixed = g_conn_owner_counter.fetchAdd(1, .monotonic) ^ 0x9E3779B97F4A7C15;
+        mixed ^= mixed >> 17;
+        mixed ^= mixed >> 31;
+        const conn_owner: u16 = @intCast(mixed % @as(u64, @intCast(@max(g_worker_count, 1))));
+
+        const conn = std.heap.c_allocator.create(Connection) catch unreachable;
+        var conn_installed = false;
+        errdefer if (!conn_installed) {
+            conn.rx_descs.deinit(std.heap.c_allocator);
+            std.heap.c_allocator.destroy(conn);
+        };
+        conn.* = .{
+            .conn_id = conn_id,
+            .state = .connected,
+            .rx_eventfd = rx_fd,
+            .tx_eventfd = tx_fd,
+            .partial_desc = null,
+            .rx_descs = std.ArrayList(ShmDescriptor).initCapacity(std.heap.c_allocator, 0) catch unreachable,
+            .mutex = .{},
+            .ipc_owned = true,
+            .owner_worker_id = conn_owner,
+        };
+        if (rx_fd < 0 or tx_fd < 0) {
+            std.log.warn("ZLCORE acceptBatch: missing eventfds for conn_id={} rx_fd={} tx_fd={}", .{ conn_id, rx_fd, tx_fd });
+        } else {
+            ipc.epollAdd(rx_fd, std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP) catch |err| {
+                _ = std.os.linux.close(rx_fd);
+                _ = std.os.linux.close(tx_fd);
+                rx_fd = -1;
+                tx_fd = -1;
+                return err;
+            };
+        }
+        try putConn(conn_id, conn);
+        conn_installed = true;
+        rx_fd = -1;
+        tx_fd = -1;
+        installed += 1;
+        if (hasPendingRx(conn_id)) {
+            replayPendingRxForConn(conn_id);
+        }
+    }
+    return count;
+}
+
+/// 在指定 accept 连接上执行一次批量 accept IPC，返回原始 IpcRecord（调用方负责 closeFds）。
+/// 在指定 accept 连接上执行一次批量 accept IPC，返回原始 IpcRecord（调用方负责 closeFds）。
+fn issueAcceptBatch(req: AcceptBatchReq) !ipc.IpcRecord {
+    var conn = pickAcceptConn();
+    return issueAcceptBatchOnConn(conn, req) catch |err| {
+        // P0-PERF 2026-09-01: 锁被其他 worker 持有（并发 accept 池忙）时
+        // 快速失败，不自旋。daemon 在 batch 处理后若仍有 pending 会 re-notify，
+        // app 下轮 waitOn 会再次尝试，不会丢连接。
+        if (err == error.WouldBlock) return err;
+        if (conn != &ipc.ipc_connections[0]) {
+            invalidateAcceptConnection(conn);
+            conn = &ipc.ipc_connections[0];
+            return issueAcceptBatchOnConn(conn, req) catch return err;
+        }
+        return err;
+    };
+}
+
+fn issueAcceptBatchOnConn(conn: *ipc.IpcConnection, req: AcceptBatchReq) !ipc.IpcRecord {
+    if (!ipc.ipc_connected or conn.uds_fd < 0) return error.NotConnected;
+    if (conn.backend_epoll_fd < 0 or conn.uds_fd == ipc.uds_fd) {
+        return issueAcceptBatchMain(req);
+    }
+    // P0-PERF 2026-09-01: tryLock 而非阻塞 lock。8 worker 抢 3-4 个 accept
+    // IPC 连接锁时，阻塞自旋曾占 ~48% CPU（perf 实测 Mutex.lock）。批量 accept
+    // 一次取多个连接，单 worker 即可排空 listener，其他 worker 快速失败即可。
+    if (!conn.mutex.tryLock()) return error.WouldBlock;
+    defer conn.mutex.unlock();
+
+    var pending = PendingCommand{ .expected_type = .accept_conn_batch };
+    ipc.sendIpcRecord(conn.uds_fd, .accept_conn_batch, std.mem.asBytes(&req)) catch |err| {
+        if (err == error.SendFailed) {
+            std.log.warn("issueAcceptBatchOnConn: send failed (EPIPE?): {any}", .{err});
+        }
+        if (err == error.Eof or err == error.ReceiveFailed or err == error.SendFailed or err == error.IpcWaitFailed) {
+            invalidateAcceptConnection(conn);
+        }
+        return err;
+    };
+    waitForIpcResponseOnConn(conn, &pending) catch |err| {
+        if (err == error.Eof) {
+            std.log.warn("issueAcceptBatchOnConn: received EOF on accept connection", .{});
+        }
+        if (err == error.Eof or err == error.ReceiveFailed or err == error.SendFailed or err == error.IpcWaitFailed) {
+            invalidateAcceptConnection(conn);
+        }
+        return err;
+    };
+    const record = pending.response orelse return error.MissingResponse;
+    pending.response = null;
+    return record;
+}
+
+/// 主 UDS 连接上的批量 accept（并发 accept 池不可用时的兜底路径）。
+fn issueAcceptBatchMain(req: AcceptBatchReq) !ipc.IpcRecord {
+    if (!ipc.ipc_connected or !isIpcFd(ipc.uds_fd) or in_flight_command != null) return error.NotConnected;
+    var pending = PendingCommand{ .expected_type = .accept_conn_batch };
+    in_flight_command = &pending;
+    defer {
+        if (pending.response) |*record| record.closeFds();
+        in_flight_command = null;
+    }
+    ipc.sendIpcRecord(ipc.uds_fd, .accept_conn_batch, std.mem.asBytes(&req)) catch |err| {
+        if (err == error.SendFailed) {
+            std.log.warn("issueAcceptBatchMain: send failed (EPIPE?), closing UDS connection: {any}", .{err});
+            closeIpcConnection();
+        }
+        return err;
+    };
+    waitForIpcResponse(&pending) catch |err| {
+        if (err == error.Eof) {
+            std.log.warn("issueAcceptBatchMain: received EOF, closing UDS connection", .{});
+            closeIpcConnection();
+        }
+        return err;
+    };
+    const record = pending.response orelse return error.MissingResponse;
+    pending.response = null;
+    return record;
 }
 
 pub fn connect(host: []const u8, port: u16) !u64 {
@@ -1549,9 +1715,17 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
 
     const epoll_fd = ipc.backend_epoll_fd;
     if (epoll_fd < 0) return error.EpollWaitFailed;
-    var ts_start: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts_start);
-    const poll_start: u64 = @as(u64, @intCast(ts_start.sec)) * 1_000_000_000 + @as(u64, @intCast(ts_start.nsec));
+    // P0-PERF 2026-09-01: clock_gettime 采样化。perf 实测每次 waitOn 前后
+    // 两次 clock_gettime 占 ~5.6% CPU（vDSO 虽有 ~20-30ns，但高频 busy-poll
+    // 下放大明显）。仅在每 256 次 poll 中采样一次计时，其余迭代跳过 syscall。
+    const poll_call_snapshot = stats.g_poll_calls.load(.monotonic);
+    const do_poll_profile = (poll_call_snapshot & 0xFF) == 0;
+    var poll_start: u64 = 0;
+    if (do_poll_profile) {
+        var ts_start: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts_start);
+        poll_start = @as(u64, @intCast(ts_start.sec)) * 1_000_000_000 + @as(u64, @intCast(ts_start.nsec));
+    }
     const rc = std.os.linux.syscall4(
         std.os.linux.SYS.epoll_wait,
         @intCast(epoll_fd),
@@ -1559,19 +1733,21 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
         ws.events.len,
         @intCast(@max(timeout_ms, 0)),
     );
-    var ts_end: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts_end);
-    const poll_end: u64 = @as(u64, @intCast(ts_end.sec)) * 1_000_000_000 + @as(u64, @intCast(ts_end.nsec));
-    if (poll_end >= poll_start) {
-        const elapsed_ns = poll_end - poll_start;
-        _ = stats.g_poll_sys_calls.fetchAdd(1, .monotonic);
-        _ = stats.g_poll_sys_time_total_ns.fetchAdd(elapsed_ns, .monotonic);
-        var cur_max = stats.g_poll_sys_time_max_ns.load(.monotonic);
-        while (elapsed_ns > cur_max) {
-            if (stats.g_poll_sys_time_max_ns.cmpxchgWeak(cur_max, elapsed_ns, .monotonic, .monotonic)) |actual| {
-                cur_max = actual;
-            } else {
-                break;
+    if (do_poll_profile) {
+        var ts_end: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts_end);
+        const poll_end: u64 = @as(u64, @intCast(ts_end.sec)) * 1_000_000_000 + @as(u64, @intCast(ts_end.nsec));
+        if (poll_end >= poll_start) {
+            const elapsed_ns = poll_end - poll_start;
+            _ = stats.g_poll_sys_calls.fetchAdd(1, .monotonic);
+            _ = stats.g_poll_sys_time_total_ns.fetchAdd(elapsed_ns, .monotonic);
+            var cur_max = stats.g_poll_sys_time_max_ns.load(.monotonic);
+            while (elapsed_ns > cur_max) {
+                if (stats.g_poll_sys_time_max_ns.cmpxchgWeak(cur_max, elapsed_ns, .monotonic, .monotonic)) |actual| {
+                    cur_max = actual;
+                } else {
+                    break;
+                }
             }
         }
     }
@@ -1604,10 +1780,12 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
         } else {
             _ = stats.g_poll_wake_rx.fetchAdd(1, .monotonic);
             ipc.drainEventfd(fd);
-            count += drainRxRing();
         }
     }
 
+    // P0-PERF: drainRxRing 内部是 while(true) 循环取空整个共享 RX ring，
+    // 因此只需在事件循环结束后调用一次即可，循环内逐事件调用是冗余的
+    // （多事件时对同一 ring 重复 pop，加剧多 worker CAS 争用）。
     count += drainRxRing();
     ws.mutex.lock();
     const local_len = ws.event_queue.items.len;
@@ -1724,11 +1902,17 @@ pub fn reapOnBatch(worker_id: u16, out: []SocketEvent) usize {
 }
 
 pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
-    var count: usize = 0;
-    var unique_fds = [_]i32{-1} ** 16;
-    var fd_count: usize = 0;
+    if (reqs.len == 0) return 0;
+    const buffers = shm.g_buffers orelse return error.WouldBlock;
 
-    for (reqs) |req| {
+    var descs: [128]ShmDescriptor = undefined;
+    var unique_fds: [16]i32 = [_]i32{-1} ** 16;
+    var fd_count: usize = 0;
+    var count: usize = 0;
+
+    const max_batch = @min(reqs.len, descs.len);
+
+    for (reqs[0..max_batch]) |req| {
         const conn = getConn(req.conn_id) orelse {
             _ = stats.ipc_send_badfd.fetchAdd(1, .monotonic);
             // The caller consumes the returned count as a successful prefix
@@ -1744,11 +1928,6 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
             break;
         }
 
-        const buffers = shm.g_buffers orelse {
-            conn.mutex.unlock();
-            if (count > 0) break;
-            return error.WouldBlock;
-        };
         const buf_idx = shm.shmAllocBufferWithWatermark(false) orelse {
             conn.mutex.unlock();
             if (count > 0) break;
@@ -1760,21 +1939,13 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
         const write_len = @min(slice.len, req.buf.len);
         @memcpy(slice[0..write_len], req.buf[0..write_len]);
 
-        const desc = ShmDescriptor{
+        descs[count] = ShmDescriptor{
             .conn_id = req.conn_id,
             .buf_index = buf_idx,
             .offset = 0,
             .len = @intCast(write_len),
             .flags = 0,
         };
-
-        if (!shm.txPush(desc)) {
-            shm.shmReleaseBuffer(buf_idx);
-            conn.mutex.unlock();
-            if (count > 0) break;
-            return error.WouldBlock;
-        }
-        _ = stats.ipc_tx_push_ok.fetchAdd(1, .monotonic);
 
         const tx_efd = conn.tx_eventfd;
         conn.mutex.unlock();
@@ -1796,13 +1967,31 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
         count += 1;
     }
 
+    if (count == 0) return 0;
+
+    // 真正批量推送：通过 txPushBatch 一次性预留槽位并原子写入
+    const pushed = shm.txPushBatch(descs[0..count]);
+    if (pushed > 0) {
+        _ = stats.ipc_tx_push_ok.fetchAdd(pushed, .monotonic);
+    }
+
+    // 如果队列已满导致部分未能推送，释放未推入的 SHM 缓冲
+    if (pushed < count) {
+        for (descs[pushed..count]) |desc| {
+            if (desc.buf_index != 0) {
+                shm.shmReleaseBuffer(desc.buf_index);
+            }
+        }
+        if (pushed == 0) return error.WouldBlock;
+    }
+
     const val: u64 = 1;
     for (unique_fds[0..fd_count]) |ufd| {
         _ = std.os.linux.write(ufd, @ptrCast(&val), 8);
         _ = stats.ipc_tx_eventfd_write.fetchAdd(1, .monotonic);
     }
 
-    return count;
+    return pushed;
 }
 
 const UdpSocket = struct {
@@ -1951,76 +2140,76 @@ pub fn recvZc(handle: UdpHandle) !ZcBuffer {
 
 fn drainRxRing() usize {
     if (@as(InitState, @enumFromInt(init_state.load(.acquire))) != .ready) return 0;
-    rx_drain_mutex.lock();
-    defer rx_drain_mutex.unlock();
 
     const FLAG_CONNECTED = ShmDescriptor.FLAG_CONNECTED;
     const FLAG_SEND_READY = ShmDescriptor.FLAG_SEND_READY;
 
     var count: usize = 0;
-    var desc: ShmDescriptor = undefined;
+    var pop_buf: [64]ShmDescriptor = undefined;
 
-    while (shm.poolRxPop(&desc)) {
-        _ = stats.ipc_rx_pop_count.fetchAdd(1, .monotonic);
-        count += 1;
+    while (true) {
+        const popped = shm.poolRxPopBatch(&pop_buf);
+        if (popped == 0) break;
+        _ = stats.ipc_rx_pop_count.fetchAdd(popped, .monotonic);
+        count += popped;
 
-        if (desc.len == 0 and (desc.flags & FLAG_CONNECTED != 0 or desc.flags & FLAG_SEND_READY != 0)) {
-            const event_type: EventType = if (desc.flags & FLAG_CONNECTED != 0) .connected else .send_ready;
-            enqueueLocalEvent(eventQueueProjection(desc.conn_id), .{
-                .typ = event_type,
-                .conn_id = desc.conn_id,
-                .listener_id = null,
-                .data = null,
-                .data_len = 0,
-            }) catch {};
-            std.log.warn("ZLCORE drainRxRing: control event typ={any} conn_id={}", .{ event_type, desc.conn_id });
-            continue;
-        }
+        for (pop_buf[0..popped]) |desc| {
+            if (desc.len == 0 and (desc.flags & FLAG_CONNECTED != 0 or desc.flags & FLAG_SEND_READY != 0)) {
+                const event_type: EventType = if (desc.flags & FLAG_CONNECTED != 0) .connected else .send_ready;
+                enqueueLocalEvent(eventQueueProjection(desc.conn_id), .{
+                    .typ = event_type,
+                    .conn_id = desc.conn_id,
+                    .listener_id = null,
+                    .data = null,
+                    .data_len = 0,
+                }) catch {};
+                continue;
+            }
 
-        const conn_opt = getConn(desc.conn_id);
-        std.log.warn("ZLCORE drainRxRing: pop desc conn_id={} len={} flags={} found_conn={}", .{
-            desc.conn_id,
-            desc.len,
-            desc.flags,
-            conn_opt != null,
-        });
+            const conn_opt = getConn(desc.conn_id);
 
-        if (conn_opt) |conn| {
-            conn.mutex.lock();
+            if (conn_opt) |conn| {
+                conn.mutex.lock();
 
-            var event_type: EventType = .recv_ready;
-            var is_close_event = false;
-            if (desc.len == 0) {
-                if (desc.flags & ShmDescriptor.FLAG_FIN != 0) {
-                    event_type = .closed;
-                    conn.state = .closing;
-                    is_close_event = true;
-                } else if (desc.flags & ShmDescriptor.FLAG_RST != 0) {
-                    event_type = .reset;
-                    conn.state = .closed;
-                    is_close_event = true;
-                } else if (desc.flags & ShmDescriptor.FLAG_ERR != 0) {
-                    event_type = .err;
-                    conn.state = .closed;
-                    is_close_event = true;
+                var event_type: EventType = .recv_ready;
+                var is_close_event = false;
+                if (desc.len == 0) {
+                    if (desc.flags & ShmDescriptor.FLAG_FIN != 0) {
+                        event_type = .closed;
+                        conn.state = .closing;
+                        is_close_event = true;
+                    } else if (desc.flags & ShmDescriptor.FLAG_RST != 0) {
+                        event_type = .reset;
+                        conn.state = .closed;
+                        is_close_event = true;
+                    } else if (desc.flags & ShmDescriptor.FLAG_ERR != 0) {
+                        event_type = .err;
+                        conn.state = .closed;
+                        is_close_event = true;
+                    }
                 }
-            }
 
-            if (!is_close_event) {
-                conn.rx_descs.ensureTotalCapacity(std.heap.c_allocator, conn.rx_descs.items.len + 1) catch {};
-                conn.rx_descs.appendAssumeCapacity(desc);
-            }
-            conn.mutex.unlock();
+                if (!is_close_event) {
+                    conn.rx_descs.ensureTotalCapacity(std.heap.c_allocator, conn.rx_descs.items.len + 1) catch {};
+                    conn.rx_descs.appendAssumeCapacity(desc);
+                }
+                // P0-PERF: 持有 conn.mutex 时直接捕获 owner_worker_id，投递事件前
+                // 不再二次 getConn(eventQueueProjection) —— 消除每包第二次 shard
+                // mutex + conn.mutex 锁获取（8 worker 共享 RX ring 时的高频竞争点）。
+                // 与 eventQueueProjection 在 conn 存在时等价（都返回 conn.owner_worker_id）。
+                const owner_worker = conn.owner_worker_id;
+                conn.mutex.unlock();
 
-            enqueueLocalEvent(eventQueueProjection(desc.conn_id), .{
-                .typ = event_type,
-                .conn_id = desc.conn_id,
-                .listener_id = null,
-                .data = null,
-                .data_len = 0,
-            }) catch {};
-        } else {
-            appendPendingRx(desc.conn_id, desc);
+                enqueueLocalEvent(owner_worker, .{
+                    .typ = event_type,
+                    .conn_id = desc.conn_id,
+                    .listener_id = null,
+                    .data = null,
+                    .data_len = 0,
+                }) catch {};
+            } else {
+                appendPendingRx(desc.conn_id, desc);
+            }
         }
     }
     return count;

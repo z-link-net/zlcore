@@ -3,7 +3,9 @@ const zabi = @import("zlstack_abi");
 const Mutex = @import("../../utils/mutex.zig").Mutex;
 const builtin = @import("builtin");
 
-pub const max_record_fds = 2;
+// P0-PERF 2026-09-01: 批量 accept 一次返回 2*ACCEPT_BATCH_MAX 个 eventfd。
+// SCM_RIGHTS 单条 cmsg 可承载，control buffer 相应放大。
+pub const max_record_fds = 2 * zabi.ipc.ACCEPT_BATCH_MAX;
 pub const ipc_header_len = @sizeOf(zabi.ipc.IpcHeader);
 pub const max_ipc_payload_len = zabi.ipc.MAX_IPC_RECORD_BYTES - ipc_header_len;
 pub const ipc_control_len = std.mem.alignForward(
@@ -16,7 +18,7 @@ pub const IpcRecord = struct {
     header: zabi.ipc.IpcHeader,
     payload: [max_ipc_payload_len]u8 = undefined,
     payload_len: usize,
-    fds: [max_record_fds]i32 = .{ -1, -1 },
+    fds: [max_record_fds]i32 = [_]i32{-1} ** max_record_fds,
     fd_count: u8 = 0,
 
     pub fn payloadSlice(self: *const IpcRecord) []const u8 {
@@ -27,7 +29,7 @@ pub const IpcRecord = struct {
         for (self.fds[0..self.fd_count]) |fd| {
             if (fd >= 0) _ = std.os.linux.close(fd);
         }
-        self.fds = .{ -1, -1 };
+        self.fds = [_]i32{-1} ** max_record_fds;
         self.fd_count = 0;
     }
 };
@@ -214,11 +216,13 @@ fn decodeIpcMsgType(raw: u8) ?zabi.ipc.IpcMsgType {
         @intFromEnum(zabi.ipc.IpcMsgType.bind_port) => .bind_port,
         @intFromEnum(zabi.ipc.IpcMsgType.connect_req) => .connect_req,
         @intFromEnum(zabi.ipc.IpcMsgType.accept_conn) => .accept_conn,
+        @intFromEnum(zabi.ipc.IpcMsgType.accept_conn_batch) => .accept_conn_batch,
         @intFromEnum(zabi.ipc.IpcMsgType.close_conn) => .close_conn,
         @intFromEnum(zabi.ipc.IpcMsgType.async_event) => .async_event,
         @intFromEnum(zabi.ipc.IpcMsgType.bind_port_all) => .bind_port_all,
         @intFromEnum(zabi.ipc.IpcMsgType.bind_udp_port) => .bind_udp_port,
         @intFromEnum(zabi.ipc.IpcMsgType.register_worker) => .register_worker,
+        @intFromEnum(zabi.ipc.IpcMsgType.handoff_takeover) => .handoff_takeover,
         else => null,
     };
 }
@@ -229,17 +233,12 @@ fn expectedResponseLen(msg_type: zabi.ipc.IpcMsgType) ?usize {
         .bind_port, .bind_port_all, .bind_udp_port => @sizeOf(zabi.ipc.BindPortResp),
         .connect_req => @sizeOf(zabi.ipc.ConnectResp),
         .accept_conn => @sizeOf(zabi.ipc.AcceptConnResp),
+        .accept_conn_batch => @sizeOf(zabi.ipc.AcceptBatchResp),
         .close_conn => @sizeOf(zabi.ipc.CloseConnResp),
         .register_worker => @sizeOf(zabi.ipc.RegisterWorkerResp),
         .async_event => @sizeOf(zabi.ipc.AsyncEvent),
+        .handoff_takeover => @sizeOf(zabi.ipc.HandoffTakeoverResp),
         .register_async => null,
-    };
-}
-
-fn responseRequiresFds(record: *const IpcRecord) bool {
-    return switch (record.header.msg_type) {
-        .accept_conn, .connect_req => std.mem.readInt(i32, record.payload[0..@sizeOf(i32)], .little) == @intFromEnum(zabi.Error.SUCCESS),
-        else => false,
     };
 }
 
@@ -326,7 +325,15 @@ pub fn recvIpcRecordNonBlocking(fd: i32) !?IpcRecord {
 
     const expected_len = expectedResponseLen(record.header.msg_type) orelse return error.InvalidHeader;
     if (record.payload_len != expected_len) return error.InvalidHeader;
-    const expected_fds: u8 = if (responseRequiresFds(&record)) max_record_fds else 0;
+    // 单条 accept_conn/connect_req 成功返回 2 个 fd；批量 accept 返回 2*count。
+    const expected_fds: u8 = switch (record.header.msg_type) {
+        .accept_conn, .connect_req => if (std.mem.readInt(i32, record.payload[0..@sizeOf(i32)], .little) == @intFromEnum(zabi.Error.SUCCESS)) 2 else 0,
+        .accept_conn_batch => if (std.mem.readInt(i32, record.payload[0..@sizeOf(i32)], .little) == @intFromEnum(zabi.Error.SUCCESS))
+            @intCast(2 * std.mem.readInt(u32, record.payload[@sizeOf(i32) .. @sizeOf(i32) + @sizeOf(u32)], .little))
+        else
+            0,
+        else => 0,
+    };
     if (record.fd_count != expected_fds) return error.UnexpectedFdCount;
     return record;
 }

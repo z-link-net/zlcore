@@ -75,31 +75,63 @@ pub fn getWatermark() WatermarkLevel {
     return .normal;
 }
 
+pub const MAGAZINE_CAPACITY: usize = 64;
+pub const MAGAZINE_BATCH_REFILL: usize = 32;
+
+const LocalMagazine = struct {
+    buffers: [MAGAZINE_CAPACITY]u32 = [_]u32{0} ** MAGAZINE_CAPACITY,
+    count: usize = 0,
+};
+
+threadlocal var tl_magazine: LocalMagazine = .{};
+
 pub fn shmAllocBufferWithWatermark(allow_critical: bool) ?u32 {
+    // 快速路径：从本地线程私有 Magazine 栈分配 (0 自旋锁，纯下标操作 ~2ns)
+    if (tl_magazine.count > 0) {
+        tl_magazine.count -= 1;
+        const buf_idx = tl_magazine.buffers[tl_magazine.count];
+        return buf_idx;
+    }
+
     const header = g_pool_header orelse return null;
     const free_stack = g_free_stack orelse return null;
     const ref_counts = g_ref_counts orelse return null;
 
+    // 慢路径：单次获取全局锁，批量从全局 free_stack 预充 MAGAZINE_BATCH_REFILL 块到本地 Magazine
     while (header.alloc_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
         std.atomic.spinLoopHint();
     }
     defer header.alloc_lock.store(false, .release);
+
     if (header.free_stack_top == 0) return null;
 
-    // 非紧急分配（普通数据）在 Critical 水位线预留 15% buffer
+    var available = header.free_stack_top;
     if (!allow_critical) {
         const total = header.buffer_count -| 1;
         const critical_reserve = total * 15 / 100;
-        if (header.free_stack_top <= critical_reserve) {
+        if (available <= critical_reserve) {
             return null;
         }
+        available -= critical_reserve;
     }
 
-    header.free_stack_top -= 1;
-    const buf_idx = free_stack[header.free_stack_top];
-    if (buf_idx == 0 or buf_idx >= header.buffer_count) return null;
-    ref_counts[buf_idx].store(1, .release);
-    return buf_idx;
+    const refill_count = @min(MAGAZINE_BATCH_REFILL, available);
+    if (refill_count == 0) return null;
+
+    var i: usize = 0;
+    while (i < refill_count) : (i += 1) {
+        header.free_stack_top -= 1;
+        const buf_idx = free_stack[header.free_stack_top];
+        if (buf_idx == 0 or buf_idx >= header.buffer_count) continue;
+        ref_counts[buf_idx].store(1, .release);
+        tl_magazine.buffers[tl_magazine.count] = buf_idx;
+        tl_magazine.count += 1;
+    }
+
+    if (tl_magazine.count == 0) return null;
+
+    tl_magazine.count -= 1;
+    return tl_magazine.buffers[tl_magazine.count];
 }
 
 pub fn shmAllocBuffer() ?u32 {
@@ -140,9 +172,32 @@ pub fn shmReleaseBuffer(buf_idx: u32) void {
         if (current == 0) return;
         if (ref_counts[buf_idx].cmpxchgWeak(current, current - 1, .acq_rel, .acquire) == null) {
             if (current != 1) return;
+
+            // 快速路径：放入本地 Magazine (0 自旋锁)
+            if (tl_magazine.count < MAGAZINE_CAPACITY) {
+                // 维持 ref_counts 为 1 供本地复用分配
+                ref_counts[buf_idx].store(1, .release);
+                tl_magazine.buffers[tl_magazine.count] = buf_idx;
+                tl_magazine.count += 1;
+                return;
+            }
+
+            // 本地 Magazine 已满，批量将一半 (32块) 刷回全局 free_stack
             while (header.alloc_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
                 std.atomic.spinLoopHint();
             }
+            const flush_count = MAGAZINE_BATCH_REFILL;
+            var i: usize = 0;
+            while (i < flush_count and tl_magazine.count > 0) : (i += 1) {
+                tl_magazine.count -= 1;
+                const idx = tl_magazine.buffers[tl_magazine.count];
+                ref_counts[idx].store(0, .release);
+                if (header.free_stack_top < header.buffer_count - 1) {
+                    free_stack[header.free_stack_top] = idx;
+                    header.free_stack_top += 1;
+                }
+            }
+            // 将当前的 buf_idx 也归还全局
             if (header.free_stack_top < header.buffer_count - 1) {
                 free_stack[header.free_stack_top] = buf_idx;
                 header.free_stack_top += 1;
@@ -178,6 +233,45 @@ pub fn txPush(desc: ShmDescriptor) bool {
     }
 }
 
+pub fn txPushBatch(descs: []const ShmDescriptor) usize {
+    if (descs.len == 0 or g_tx_ring == null or g_pool_header == null) return 0;
+
+    const ring = g_tx_ring.?;
+    const header = g_pool_header.?;
+    const mask = header.ring_mask;
+    const cap = header.ring_capacity;
+
+    while (true) {
+        const w = header.tx_write_index.load(.monotonic);
+        const r = header.tx_read_index.load(.monotonic);
+        const used = w -% r;
+        if (used >= cap) return 0;
+
+        const available = cap - used;
+        const to_push: u32 = @intCast(@min(descs.len, available));
+
+        const slot0 = &ring[w & mask];
+        if (slot0.sequence.load(.acquire) != w) {
+            std.atomic.spinLoopHint();
+            continue;
+        }
+
+        if (header.tx_write_index.cmpxchgWeak(w, w + to_push, .acq_rel, .acquire) == null) {
+            var i: u32 = 0;
+            while (i < to_push) : (i += 1) {
+                const pos = w + i;
+                const slot = &ring[pos & mask];
+                while (slot.sequence.load(.acquire) != pos) {
+                    std.atomic.spinLoopHint();
+                }
+                slot.desc = descs[i];
+                slot.sequence.store(pos + 1, .release);
+            }
+            return to_push;
+        }
+    }
+}
+
 pub fn poolRxPop(out_desc: *ShmDescriptor) bool {
     if (g_rx_ring == null or g_pool_header == null) return false;
 
@@ -203,5 +297,43 @@ pub fn poolRxPop(out_desc: *ShmDescriptor) bool {
         if (r == w) return false;
 
         std.atomic.spinLoopHint();
+    }
+}
+
+pub fn poolRxPopBatch(out_descs: []ShmDescriptor) usize {
+    if (out_descs.len == 0 or g_rx_ring == null or g_pool_header == null) return 0;
+
+    const ring = g_rx_ring.?;
+    const header = g_pool_header.?;
+    const mask = header.ring_mask;
+    const cap = header.ring_capacity;
+
+    while (true) {
+        const r = header.rx_read_index.load(.monotonic);
+        const w = header.rx_write_index.load(.monotonic);
+        if (r == w) return 0;
+
+        const available = w -% r;
+        const to_pop_max = @min(out_descs.len, available);
+
+        var ready_count: u32 = 0;
+        while (ready_count < to_pop_max) : (ready_count += 1) {
+            const pos = r + ready_count;
+            const slot = &ring[pos & mask];
+            if (slot.sequence.load(.acquire) != pos + 1) break;
+        }
+
+        if (ready_count == 0) return 0;
+
+        if (header.rx_read_index.cmpxchgWeak(r, r + ready_count, .acq_rel, .acquire) == null) {
+            var i: u32 = 0;
+            while (i < ready_count) : (i += 1) {
+                const pos = r + i;
+                const slot = &ring[pos & mask];
+                out_descs[i] = slot.desc;
+                slot.sequence.store(pos + cap, .release);
+            }
+            return ready_count;
+        }
     }
 }
