@@ -217,8 +217,112 @@ const WorkerState = struct {
     events: [512]std.os.linux.epoll_event = undefined,
     mutex: Mutex,
     wait_mutex: Mutex,
+    /// P1-PERF 2026-09-01: 每 worker 独立 epoll 实例。原实现全部 worker 共享
+    /// ipc.backend_epoll_fd，level-triggered 下任意连接就绪事件会唤醒所有
+    /// worker（V6_POLL 实测 8 个 worker 的 wake_rx 完全相同），导致 8x 重复
+    /// drainEventfd + drainRxRing。改为每 worker 自己的 epoll fd，且连接
+    /// rx/tx eventfd 只注册到 owner worker 的 epoll，惊群消除。
+    epoll_fd: i32 = -1,
+    /// 每 worker 独立 queue eventfd：enqueueLocalEvent 定向唤醒目标 worker，
+    /// 替代共享 ipc.queue_eventfd 唤醒全部 worker。
+    queue_eventfd: i32 = -1,
 };
 var g_worker_states: [128]WorkerState = undefined;
+
+/// 为每个实际 worker 创建独立 epoll 实例 + queue eventfd。
+/// worker index = getActualWorkerId(worker_id) % len，many_to_many 模式为
+/// queue_count + worker_id。仅在 initRuntime 一次创建，避免惰性创建竞态。
+/// 每个 worker epoll 注册：自己的 queue_eventfd + 共享 uds_fd（控制面，
+/// pumpIpc 有 in_flight_command 原子保护多 worker 并发，保持行为与现状一致）。
+fn ensureWorkerEpolls() void {
+    const needed = @min(g_worker_states.len, g_queue_count + g_worker_count);
+    for (0..needed) |i| {
+        const ws = &g_worker_states[i];
+        const epoll_raw = std.os.linux.syscall1(std.os.linux.SYS.epoll_create1, 0);
+        if (std.os.linux.errno(epoll_raw) != .SUCCESS) {
+            ws.epoll_fd = -1;
+            continue;
+        }
+        ws.epoll_fd = @intCast(epoll_raw);
+        const efd_raw = std.os.linux.eventfd(0, std.os.linux.EFD.NONBLOCK | std.os.linux.EFD.CLOEXEC);
+        if (std.os.linux.errno(efd_raw) != .SUCCESS) {
+            _ = std.os.linux.close(ws.epoll_fd);
+            ws.epoll_fd = -1;
+            continue;
+        }
+        ws.queue_eventfd = @intCast(efd_raw);
+        var event = std.os.linux.epoll_event{ .events = std.os.linux.EPOLL.IN, .data = .{ .fd = ws.queue_eventfd } };
+        _ = std.os.linux.syscall4(
+            std.os.linux.SYS.epoll_ctl,
+            @intCast(ws.epoll_fd),
+            std.os.linux.EPOLL.CTL_ADD,
+            @intCast(ws.queue_eventfd),
+            @intFromPtr(&event),
+        );
+        if (ipc.uds_fd >= 0) {
+            var uevent = std.os.linux.epoll_event{ .events = std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP, .data = .{ .fd = ipc.uds_fd } };
+            _ = std.os.linux.syscall4(
+                std.os.linux.SYS.epoll_ctl,
+                @intCast(ws.epoll_fd),
+                std.os.linux.EPOLL.CTL_ADD,
+                @intCast(ipc.uds_fd),
+                @intFromPtr(&uevent),
+            );
+        }
+    }
+}
+
+/// 目标 worker 的 epoll fd；未初始化（测试环境）时回退共享 backend_epoll_fd。
+inline fn epollFdForWorker(worker_id: u16) i32 {
+    const actual_id = getActualWorkerId(worker_id);
+    const ws = &g_worker_states[actual_id % g_worker_states.len];
+    if (ws.epoll_fd >= 0) return ws.epoll_fd;
+    return ipc.backend_epoll_fd;
+}
+
+/// 将连接 eventfd 注册到 owner worker 的 epoll（惊群消除）。
+/// owner 未知/未初始化时回退共享 backend_epoll_fd（原行为）。
+fn connEpollAddOwner(owner_worker: u16, fd: i32, events: u32) !void {
+    if (fd < 0) return;
+    const epoll_fd = epollFdForWorker(owner_worker);
+    if (epoll_fd < 0) return error.EpollUnavailable;
+    var event = std.os.linux.epoll_event{ .events = events, .data = .{ .fd = fd } };
+    const rc = std.os.linux.syscall4(
+        std.os.linux.SYS.epoll_ctl,
+        @intCast(epoll_fd),
+        std.os.linux.EPOLL.CTL_ADD,
+        @intCast(fd),
+        @intFromPtr(&event),
+    );
+    if (std.os.linux.errno(rc) != .SUCCESS) {
+        if (std.os.linux.errno(rc) == .EXIST) {
+            const mod_rc = std.os.linux.syscall4(
+                std.os.linux.SYS.epoll_ctl,
+                @intCast(epoll_fd),
+                std.os.linux.EPOLL.CTL_MOD,
+                @intCast(fd),
+                @intFromPtr(&event),
+            );
+            if (std.os.linux.errno(mod_rc) == .SUCCESS) return;
+        }
+        return error.EpollAddFailed;
+    }
+}
+
+/// 从 owner worker 的 epoll 摘除连接 eventfd。fd close 时内核会自动从所有
+/// epoll 摘除，因此这里即使 miss（owner 在 setConnWorker 后变化）也无害。
+fn connEpollDelOwner(owner_worker: u16, fd: i32) void {
+    if (fd < 0) return;
+    const epoll_fd = epollFdForWorker(owner_worker);
+    if (epoll_fd < 0) return;
+    _ = std.os.linux.syscall4(
+        std.os.linux.SYS.epoll_ctl,
+        @intCast(epoll_fd),
+        std.os.linux.EPOLL.CTL_DEL,
+        @intCast(fd),
+        0,
+    );
+}
 
 var pending_closes_mutex = Mutex{};
 var pending_closes = std.ArrayList(u64).empty;
@@ -468,6 +572,7 @@ pub fn initRuntime() void {
         std.process.exit(1);
     };
     ipc.ipc_connected = true;
+    ensureWorkerEpolls();
 
     // P1-OPT: 创建附加 UDS 连接（用于并行 accept_conn IPC）。
     // 每个连接被 zlstackd 分配到不同 UDS worker（按 fd 哈希），
@@ -892,9 +997,12 @@ fn enqueueLocalEvent(worker_id: u16, event: SocketEvent) !void {
     ws.mutex.lock();
     defer ws.mutex.unlock();
     try ws.event_queue.append(std.heap.c_allocator, event);
-    if (ipc.queue_eventfd >= 0) {
+    // P1-PERF: 定向唤醒目标 worker（每 worker 独立 queue_eventfd），
+    // 替代写共享 ipc.queue_eventfd 唤醒全部 worker（惊群）。
+    const target_efd = if (ws.queue_eventfd >= 0) ws.queue_eventfd else ipc.queue_eventfd;
+    if (target_efd >= 0) {
         const one: u64 = 1;
-        _ = std.os.linux.write(ipc.queue_eventfd, @ptrCast(&one), @sizeOf(u64));
+        _ = std.os.linux.write(target_efd, @ptrCast(&one), @sizeOf(u64));
     }
 }
 
@@ -1219,7 +1327,7 @@ pub fn acceptOn(listener_id: u64, _worker_id: u16) !u64 {
     if (rx_fd < 0 or tx_fd < 0) {
         std.log.warn("ZLCORE accept: missing eventfds for conn_id={} rx_fd={} tx_fd={}", .{ resp.conn_id, rx_fd, tx_fd });
     } else {
-        ipc.epollAdd(rx_fd, std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP) catch |err| {
+        connEpollAddOwner(conn_owner, rx_fd, std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP) catch |err| {
             _ = std.os.linux.close(rx_fd);
             _ = std.os.linux.close(tx_fd);
             rx_fd = -1;
@@ -1260,7 +1368,7 @@ pub fn acceptBatch(listener_id: u64, max_count: usize, out_conns: []u64) !usize 
             if (getConn(out_conns[installed])) |c| {
                 c.mutex.lock();
                 if (c.rx_eventfd >= 0) {
-                    ipc.epollDel(c.rx_eventfd);
+                    connEpollDelOwner(c.owner_worker_id, c.rx_eventfd);
                     _ = std.os.linux.close(c.rx_eventfd);
                 }
                 if (c.tx_eventfd >= 0) _ = std.os.linux.close(c.tx_eventfd);
@@ -1305,7 +1413,7 @@ pub fn acceptBatch(listener_id: u64, max_count: usize, out_conns: []u64) !usize 
         if (rx_fd < 0 or tx_fd < 0) {
             std.log.warn("ZLCORE acceptBatch: missing eventfds for conn_id={} rx_fd={} tx_fd={}", .{ conn_id, rx_fd, tx_fd });
         } else {
-            ipc.epollAdd(rx_fd, std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP) catch |err| {
+            connEpollAddOwner(conn_owner, rx_fd, std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP) catch |err| {
                 _ = std.os.linux.close(rx_fd);
                 _ = std.os.linux.close(tx_fd);
                 rx_fd = -1;
@@ -1418,7 +1526,7 @@ pub fn connect(host: []const u8, port: u16) !u64 {
     var tx_fd: i32 = -1;
     const resp = try issueIpcCommand(ipc.uds_fd, ConnectResp, .connect_req, req, &rx_fd, &tx_fd);
     errdefer {
-        ipc.epollDel(rx_fd);
+        connEpollDelOwner(0, rx_fd);
         if (rx_fd >= 0) _ = std.os.linux.close(rx_fd);
         if (tx_fd >= 0) _ = std.os.linux.close(tx_fd);
     }
@@ -1443,7 +1551,7 @@ pub fn connect(host: []const u8, port: u16) !u64 {
         .mutex = .{},
         .ipc_owned = true,
     };
-    if (rx_fd >= 0) try ipc.epollAdd(rx_fd, std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP);
+    if (rx_fd >= 0) try connEpollAddOwner(0, rx_fd, std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP);
     try putConn(resp.conn_id, conn);
     conn_installed = true;
     rx_fd = -1;
@@ -1676,7 +1784,7 @@ pub fn close(conn_id: u64) !void {
 
     _ = removeConn(conn_id);
 
-    ipc.epollDel(conn.rx_eventfd);
+    connEpollDelOwner(conn.owner_worker_id, conn.rx_eventfd);
     if (conn.rx_eventfd != -1) _ = std.os.linux.close(conn.rx_eventfd);
     if (conn.tx_eventfd != -1) _ = std.os.linux.close(conn.tx_eventfd);
 
@@ -1713,7 +1821,8 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
 
     _ = stats.g_poll_calls.fetchAdd(1, .monotonic);
 
-    const epoll_fd = ipc.backend_epoll_fd;
+    // P1-PERF: 使用每 worker 独立 epoll（未初始化时回退共享 backend epoll）。
+    const epoll_fd = if (ws.epoll_fd >= 0) ws.epoll_fd else ipc.backend_epoll_fd;
     if (epoll_fd < 0) return error.EpollWaitFailed;
     // P0-PERF 2026-09-01: clock_gettime 采样化。perf 实测每次 waitOn 前后
     // 两次 clock_gettime 占 ~5.6% CPU（vDSO 虽有 ~20-30ns，但高频 busy-poll
@@ -1760,7 +1869,7 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     var count: usize = 0;
     for (ws.events[0..ev_count]) |event| {
         const fd = event.data.fd;
-        if (fd == ipc.queue_eventfd) {
+        if (fd == (if (ws.queue_eventfd >= 0) ws.queue_eventfd else ipc.queue_eventfd)) {
             _ = stats.g_poll_wake_eventfd.fetchAdd(1, .monotonic);
             ipc.drainEventfd(fd);
         } else if (isUdsFd(fd)) {
