@@ -556,7 +556,9 @@ pub fn initRuntime() void {
 
     for (0..128) |i| {
         g_worker_states[i] = .{
-            .event_queue = std.ArrayList(SocketEvent).initCapacity(std.heap.c_allocator, 0) catch unreachable,
+            // 预分配事件队列容量，避免高并发 accept/recv_ready 突发下每次
+            // append 触发 realloc（realloc 失败会中断 pumpIpc 事件投递链）。
+            .event_queue = std.ArrayList(SocketEvent).initCapacity(std.heap.c_allocator, 4096) catch unreachable,
             .mutex = .{},
             .wait_mutex = .{},
         };
@@ -687,9 +689,11 @@ fn pumpIpc() !bool {
         var record = record_value;
         read_any = true;
         if (record.header.msg_type == .async_event) {
-            queueAsyncEvent(&record) catch |err| {
+            // 单条 async_event 入队失败不得中断整个 pumpIpc 批处理：否则该
+            // UDS 连接上后续所有 async_event（accept_ready/recv_ready）都被
+            // 丢弃，高并发建连时 accept_ready 事件链断裂（App 卡死）。
+            queueAsyncEvent(&record) catch {
                 record.closeFds();
-                return err;
             };
             continue;
         }
@@ -933,17 +937,21 @@ fn queueAsyncEvent(record: *const ipc.IpcRecord) !void {
     if (record.payload_len != @sizeOf(AsyncEvent) or record.fd_count != 0) return error.InvalidAsyncEvent;
     const event: *align(1) const AsyncEvent = @ptrCast(record.payload[0..@sizeOf(AsyncEvent)].ptr);
     if (!std.mem.allEqual(u8, &event.reserved, 0) or event.event_type != .accept_ready or event.handle == 0) return error.InvalidAsyncEvent;
-    // P0-PERF: accept_ready 按 round-robin 分散到所有 worker。原实现投影到
-    // listener_id，同 listener 的 accept_ready 全落到同一个 worker，8 worker
-    // 只有 1-2 个在处理 accept（WRK 1000 conn 只建立了 134）。
-    var mixed = g_conn_owner_counter.fetchAdd(1, .monotonic) ^ 0x9E3779B97F4A7C15;
-    mixed ^= mixed >> 17;
-    mixed ^= mixed >> 31;
-    const owner: u16 = @intCast(mixed % @as(u64, @intCast(@max(g_worker_count, 1))));
-    try enqueueLocalEvent(owner, .{
-        .typ = .accept_ready,
-        .listener_id = event.handle,
-    });
+    // P0-3 2026-09-02: accept_ready 是共享的全局信号（per-listener 布尔合并），
+    // 不是 per-conn 事件。原 round-robin 分发到单一 owner 存在映射错位：
+    // owner = mixed % g_worker_count，而 decouple 消费侧 shard = worker_id %
+    // zlstack_shards_count，两者不同源（且 many_to_many 下有 q_count 偏移），
+    // 导致大量 accept_ready 入队到无 worker 消费的槽位（实测 1006 事件仅 303
+    // 送达，丢 70%）。改为广播到所有 worker：任一 worker 的 reapOn 都能消费，
+    // 彻底消除错位丢失。accept_ready 事件本身极轻量（listener_id 布尔信号），
+    // 广播成本可忽略。
+    var worker_id: usize = 0;
+    while (worker_id < @min(g_worker_states.len, g_worker_count)) : (worker_id += 1) {
+        enqueueLocalEvent(@intCast(worker_id), .{
+            .typ = .accept_ready,
+            .listener_id = event.handle,
+        }) catch {};
+    }
 }
 
 fn initTestWorkers() void {
@@ -999,6 +1007,19 @@ fn enqueueLocalEvent(worker_id: u16, event: SocketEvent) !void {
     try ws.event_queue.append(std.heap.c_allocator, event);
     // P1-PERF: 定向唤醒目标 worker（每 worker 独立 queue_eventfd），
     // 替代写共享 ipc.queue_eventfd 唤醒全部 worker（惊群）。
+    const target_efd = if (ws.queue_eventfd >= 0) ws.queue_eventfd else ipc.queue_eventfd;
+    if (target_efd >= 0) {
+        const one: u64 = 1;
+        _ = std.os.linux.write(target_efd, @ptrCast(&one), @sizeOf(u64));
+    }
+}
+
+/// P0-3 CPU-OPT 2026-09-03: 唤醒目标 worker 的 epoll_wait（写其 queue_eventfd）。
+/// worker 空闲时阻塞在 socket.waitOn 的 epoll_wait 上（内核睡眠），decouple 层
+/// 跨 worker 投递事件（incoming_event_queues）时需借此唤醒，替代原 futex WAKE。
+pub fn wakeWorker(worker_id: u16) void {
+    const actual_id = getActualWorkerId(worker_id);
+    const ws = &g_worker_states[actual_id % g_worker_states.len];
     const target_efd = if (ws.queue_eventfd >= 0) ws.queue_eventfd else ipc.queue_eventfd;
     if (target_efd >= 0) {
         const one: u64 = 1;
@@ -2328,7 +2349,25 @@ pub fn setConnWorker(conn_id: u64, worker_id: u16) void {
     if (getConn(conn_id)) |conn| {
         conn.mutex.lock();
         defer conn.mutex.unlock();
-        conn.owner_worker_id = worker_id;
+        if (conn.owner_worker_id != worker_id) {
+            // P0-3 CPU-OPT 2026-09-03: 迁移 rx_eventfd 的 epoll 注册。
+            // accept 时按 conn_owner（hash 映射）注册到某 worker 的 epoll，
+            // decouple 随后 round-robin 分配 owner 调本函数改 owner_worker_id。
+            // 若不迁移：关闭时 connEpollDelOwner 从新 owner 的 epoll DEL 落空，
+            // 已关闭 fd 残留原 worker epoll，level-triggered 持续返回 EPOLLIN
+            // （read→EBADF），epoll_wait 每轮返回数百个死 fd 事件 → 忙轮询，
+            // 实测负载后空闲 CPU 150~250%（7 worker 各 ~40%）。
+            const old_worker = conn.owner_worker_id;
+            if (conn.rx_eventfd >= 0) {
+                connEpollDelOwner(old_worker, conn.rx_eventfd);
+                connEpollAddOwner(worker_id, conn.rx_eventfd, std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP) catch {
+                    // 迁移失败：保留原 epoll 注册，owner 仍用旧值避免 DEL 落空。
+                    conn.owner_worker_id = old_worker;
+                    return;
+                };
+            }
+            conn.owner_worker_id = worker_id;
+        }
     }
 }
 
