@@ -1,0 +1,172 @@
+const std = @import("std");
+const ipc = @import("ipc.zig");
+const runtime = @import("runtime.zig");
+const socket_traits = @import("../../traits/socket.zig");
+const Mutex = @import("../../utils/mutex.zig").Mutex;
+
+const SocketEvent = socket_traits.SocketEvent;
+
+pub const WorkerState = struct {
+    event_queue: std.ArrayList(SocketEvent),
+    /// P0-PERF: 事件队列 head 索引，替代 orderedRemove(0)。
+    event_head: usize = 0,
+    /// Reuse the epoll result storage across waitOn calls. In Debug builds a
+    /// stack-local array is poison-initialized on every call, even though
+    /// epoll_wait only overwrites the returned prefix.
+    events: [512]std.os.linux.epoll_event = undefined,
+    mutex: Mutex,
+    wait_mutex: Mutex,
+    /// P1-PERF 2026-09-01: 每 worker 独立 epoll 实例。原实现全部 worker 共享
+    /// ipc.backend_epoll_fd，level-triggered 下任意连接就绪事件会唤醒所有
+    /// worker（V6_POLL 实测 8 个 worker 的 wake_rx 完全相同），导致 8x 重复
+    /// drainEventfd + drainRxRing。改为每 worker 自己的 epoll fd，且连接
+    /// rx/tx eventfd 只注册到 owner worker 的 epoll，惊群消除。
+    epoll_fd: i32 = -1,
+    /// 每 worker 独立 queue eventfd：enqueueLocalEvent 定向唤醒目标 worker，
+    /// 替代共享 ipc.queue_eventfd 唤醒全部 worker。
+    queue_eventfd: i32 = -1,
+};
+
+pub var g_worker_states: [128]WorkerState = undefined;
+
+pub fn initTestWorkers() void {
+    for (0..g_worker_states.len) |i| {
+        g_worker_states[i] = .{
+            .event_queue = std.ArrayList(SocketEvent).initCapacity(std.heap.c_allocator, 0) catch unreachable,
+            .mutex = .{},
+            .wait_mutex = .{},
+        };
+    }
+}
+
+/// 为每个实际 worker 创建独立 epoll 实例 + queue eventfd。
+/// worker index = getActualWorkerId(worker_id) % len，many_to_many 模式为
+/// queue_count + worker_id。仅在 initRuntime 一次创建，避免惰性创建竞态。
+/// 每个 worker epoll 注册：自己的 queue_eventfd + 共享 uds_fd（控制面，
+/// pumpIpc 有 in_flight_command 原子保护多 worker 并发，保持行为与现状一致）。
+pub fn ensureWorkerEpolls() void {
+    const needed = @min(g_worker_states.len, @max(runtime.g_queue_count + runtime.g_worker_count, 32));
+    for (0..needed) |i| {
+        const ws = &g_worker_states[i];
+        const epoll_raw = std.os.linux.syscall1(std.os.linux.SYS.epoll_create1, 0);
+        if (std.os.linux.errno(epoll_raw) != .SUCCESS) {
+            ws.epoll_fd = -1;
+            continue;
+        }
+        ws.epoll_fd = @intCast(epoll_raw);
+        const efd_raw = std.os.linux.eventfd(0, std.os.linux.EFD.NONBLOCK | std.os.linux.EFD.CLOEXEC);
+        if (std.os.linux.errno(efd_raw) != .SUCCESS) {
+            _ = std.os.linux.close(ws.epoll_fd);
+            ws.epoll_fd = -1;
+            continue;
+        }
+        ws.queue_eventfd = @intCast(efd_raw);
+        var event = std.os.linux.epoll_event{ .events = std.os.linux.EPOLL.IN, .data = .{ .fd = ws.queue_eventfd } };
+        _ = std.os.linux.syscall4(
+            std.os.linux.SYS.epoll_ctl,
+            @intCast(ws.epoll_fd),
+            std.os.linux.EPOLL.CTL_ADD,
+            @intCast(ws.queue_eventfd),
+            @intFromPtr(&event),
+        );
+        if (ipc.uds_fd >= 0) {
+            var uevent = std.os.linux.epoll_event{ .events = std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP, .data = .{ .fd = ipc.uds_fd } };
+            _ = std.os.linux.syscall4(
+                std.os.linux.SYS.epoll_ctl,
+                @intCast(ws.epoll_fd),
+                std.os.linux.EPOLL.CTL_ADD,
+                @intCast(ipc.uds_fd),
+                @intFromPtr(&uevent),
+            );
+        }
+    }
+}
+
+/// 将 App 级共享 rx_eventfd 以 EPOLLEXCLUSIVE 注册到所有 Worker 的 epoll。
+/// 消除惊群，让任意空闲 Worker 唤醒并驱动共享 SHM RX ring。
+pub fn registerAppRxEventfdInWorkerEpolls() void {
+    if (ipc.app_rx_eventfd < 0) return;
+    const needed = @min(g_worker_states.len, @max(runtime.g_queue_count + runtime.g_worker_count, 32));
+    const EPOLLEXCLUSIVE: u32 = 1 << 28;
+    for (0..needed) |i| {
+        const ws = &g_worker_states[i];
+        if (ws.epoll_fd < 0) continue;
+        var event = std.os.linux.epoll_event{
+            .events = std.os.linux.EPOLL.IN | EPOLLEXCLUSIVE,
+            .data = .{ .fd = ipc.app_rx_eventfd },
+        };
+        _ = std.os.linux.syscall4(
+            std.os.linux.SYS.epoll_ctl,
+            @intCast(ws.epoll_fd),
+            std.os.linux.EPOLL.CTL_ADD,
+            @intCast(ipc.app_rx_eventfd),
+            @intFromPtr(&event),
+        );
+    }
+    if (ipc.backend_epoll_fd >= 0) {
+        var event = std.os.linux.epoll_event{
+            .events = std.os.linux.EPOLL.IN,
+            .data = .{ .fd = ipc.app_rx_eventfd },
+        };
+        _ = std.os.linux.syscall4(
+            std.os.linux.SYS.epoll_ctl,
+            @intCast(ipc.backend_epoll_fd),
+            std.os.linux.EPOLL.CTL_ADD,
+            @intCast(ipc.app_rx_eventfd),
+            @intFromPtr(&event),
+        );
+    }
+    std.log.info("registerAppRxEventfdInWorkerEpolls: registered app_rx_eventfd={} into {} worker epolls", .{ ipc.app_rx_eventfd, needed });
+}
+
+/// 目标 worker 的 epoll fd；未初始化（测试环境）时回退共享 backend_epoll_fd。
+pub inline fn epollFdForWorker(worker_id: u16) i32 {
+    const actual_id = runtime.getActualWorkerId(worker_id);
+    const ws = &g_worker_states[actual_id % g_worker_states.len];
+    if (ws.epoll_fd >= 0) return ws.epoll_fd;
+    return ipc.backend_epoll_fd;
+}
+
+/// 将连接 eventfd 注册到 owner worker 的 epoll（惊群消除）。
+/// owner 未知/未初始化时回退共享 backend_epoll_fd（原行为）。
+pub fn connEpollAddOwner(owner_worker: u16, fd: i32, events: u32) !void {
+    if (fd < 0) return;
+    const epoll_fd = epollFdForWorker(owner_worker);
+    if (epoll_fd < 0) return error.EpollUnavailable;
+    var event = std.os.linux.epoll_event{ .events = events, .data = .{ .fd = fd } };
+    const rc = std.os.linux.syscall4(
+        std.os.linux.SYS.epoll_ctl,
+        @intCast(epoll_fd),
+        std.os.linux.EPOLL.CTL_ADD,
+        @intCast(fd),
+        @intFromPtr(&event),
+    );
+    if (std.os.linux.errno(rc) != .SUCCESS) {
+        if (std.os.linux.errno(rc) == .EXIST) {
+            const mod_rc = std.os.linux.syscall4(
+                std.os.linux.SYS.epoll_ctl,
+                @intCast(epoll_fd),
+                std.os.linux.EPOLL.CTL_MOD,
+                @intCast(fd),
+                @intFromPtr(&event),
+            );
+            if (std.os.linux.errno(mod_rc) == .SUCCESS) return;
+        }
+        return error.EpollAddFailed;
+    }
+}
+
+/// 从 owner worker 的 epoll 摘除连接 eventfd。fd close 时内核会自动从所有
+/// epoll 摘除，因此这里即使 miss（owner 在 setConnWorker 后变化）也无害。
+pub fn connEpollDelOwner(owner_worker: u16, fd: i32) void {
+    if (fd < 0) return;
+    const epoll_fd = epollFdForWorker(owner_worker);
+    if (epoll_fd < 0) return;
+    _ = std.os.linux.syscall4(
+        std.os.linux.SYS.epoll_ctl,
+        @intCast(epoll_fd),
+        std.os.linux.EPOLL.CTL_DEL,
+        @intCast(fd),
+        0,
+    );
+}

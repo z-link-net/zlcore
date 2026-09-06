@@ -1,0 +1,349 @@
+const std = @import("std");
+const zabi = @import("zlstack_abi");
+const ipc = @import("ipc.zig");
+const shm = @import("shm.zig");
+const stats = @import("stats.zig");
+const conn = @import("conn.zig");
+const worker_epoll = @import("worker_epoll.zig");
+const close_queue = @import("close_queue.zig");
+const ffi = @import("ffi.zig");
+const socket_traits = @import("../../traits/socket.zig");
+
+const ShmDescriptor = zabi.ipc.ShmDescriptor;
+const SendRequest = socket_traits.SendRequest;
+
+pub fn send(conn_id: u64, buf: []const u8) !usize {
+    // P0-PERF: 移除热路径中的 6 次 clock_gettime 系统调用和 3 个 CAS 循环。
+    // 原实现每次 send() 调用 6 次 clock_gettime (vDSO ~20-30ns/次 = 120-180ns)
+    // 加上 3 个 atomic CAS 循环用于 max 统计追踪，总计 ~200-300ns/send 开销。
+    // 在 5000+ QPS 下，这相当于 ~1-1.5ms/s 的纯统计开销（~0.1% CPU）。
+    // 统计信息改为采样模式：仅每 256 次 send 更新一次精确计时。
+    const send_count = stats.ipc_send_calls.fetchAdd(1, .monotonic);
+    const c = conn.getConn(conn_id) orelse {
+        _ = stats.ipc_send_badfd.fetchAdd(1, .monotonic);
+        return error.BadFd;
+    };
+
+    c.mutex.lock();
+    defer c.mutex.unlock();
+
+    if (c.state == .closed) return error.ConnectionResetByPeer;
+
+    // 采样统计：每 256 次 send 做一次完整计时
+    const do_profile = (send_count & 0xFF) == 0;
+    var sp_start: u64 = 0;
+    if (do_profile) {
+        var ts: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+        sp_start = @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+    }
+
+    const buffers = shm.g_buffers orelse return error.WouldBlock;
+    const buf_idx = shm.shmAllocBufferWithWatermark(false) orelse return error.WouldBlock;
+
+    const buf_offset = @as(usize, buf_idx) * @as(usize, shm.g_buffer_size);
+    const slice = buffers[buf_offset .. buf_offset + shm.g_buffer_size];
+    const write_len = @min(slice.len, buf.len);
+    @memcpy(slice[0..write_len], buf[0..write_len]);
+
+    if (do_profile) {
+        var ts: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+        const sp_end: u64 = @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+        if (sp_end >= sp_start) {
+            const sp_elapsed = sp_end - sp_start;
+            _ = stats.g_send_prepare_calls.fetchAdd(1, .monotonic);
+            _ = stats.g_send_prepare_total_ns.fetchAdd(sp_elapsed, .monotonic);
+            var sp_max = stats.g_send_prepare_max_ns.load(.monotonic);
+            while (sp_elapsed > sp_max) {
+                if (stats.g_send_prepare_max_ns.cmpxchgWeak(sp_max, sp_elapsed, .monotonic, .monotonic)) |actual| {
+                    sp_max = actual;
+                } else break;
+            }
+        }
+    }
+
+    const desc = ShmDescriptor{
+        .conn_id = conn_id,
+        .buf_index = buf_idx,
+        .offset = 0,
+        .len = @intCast(write_len),
+        .flags = 0,
+    };
+
+    if (!shm.txPush(desc)) {
+        shm.shmReleaseBuffer(buf_idx);
+        _ = stats.ipc_tx_push_fail.fetchAdd(1, .monotonic);
+        return error.WouldBlock;
+    }
+    _ = stats.ipc_tx_push_ok.fetchAdd(1, .monotonic);
+
+    if (c.tx_eventfd >= 0) {
+        var ts: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &ts);
+        const now: u64 = @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+        const last = c.last_tx_notify_ns.load(.monotonic);
+        if (now -% last >= 50_000) {
+            c.last_tx_notify_ns.store(now, .monotonic);
+            const val: u64 = 1;
+            _ = std.os.linux.write(c.tx_eventfd, @ptrCast(&val), 8);
+            _ = stats.ipc_tx_eventfd_write.fetchAdd(1, .monotonic);
+        }
+    }
+
+    return write_len;
+}
+
+pub fn recv(conn_id: u64, out: []u8) !usize {
+    const c = conn.getConn(conn_id) orelse return error.BadFd;
+
+    c.mutex.lock();
+    defer c.mutex.unlock();
+
+    while (true) {
+        var desc: ShmDescriptor = undefined;
+        if (c.partial_desc) |pd| {
+            desc = pd;
+            c.partial_desc = null;
+        } else {
+            // P0-PERF: 使用 head 索引替代 orderedRemove(0)。
+            if (c.rx_head < c.rx_descs.items.len) {
+                desc = c.rx_descs.items[c.rx_head];
+                c.rx_head += 1;
+                // Compact: 当已消费超过一半时，将剩余元素移到前面
+                if (c.rx_head >= c.rx_descs.items.len / 2 and c.rx_head > 0) {
+                    const remaining = c.rx_descs.items.len - c.rx_head;
+                    if (remaining > 0) {
+                        std.mem.copyForwards(ShmDescriptor, c.rx_descs.items[0..remaining], c.rx_descs.items[c.rx_head..c.rx_descs.items.len]);
+                    }
+                    c.rx_descs.items.len = remaining;
+                    c.rx_head = 0;
+                }
+            } else {
+                // 队列为空，重置 head 和 len
+                c.rx_head = 0;
+                c.rx_descs.clearRetainingCapacity();
+                if (c.state == .closed or c.state == .closing) return 0;
+                return error.WouldBlock;
+            }
+        }
+
+        if (desc.len == 0) {
+            if (desc.flags & ShmDescriptor.FLAG_FIN != 0) {
+                c.state = .closed;
+                return 0;
+            }
+            if (desc.flags & (ShmDescriptor.FLAG_RST | ShmDescriptor.FLAG_ERR) != 0) {
+                c.state = .closed;
+                return error.ConnectionResetByPeer;
+            }
+            // 非终结空描述符（如纯 ACK 包）— 跳过并继续读取下一个描述符
+            continue;
+        }
+
+        const slice = if (shm.g_buffers) |buffers| buffers[desc.buf_index * shm.g_buffer_size .. desc.buf_index * shm.g_buffer_size + shm.g_buffer_size] else return error.WouldBlock;
+        const read_len = @min(desc.len, out.len, slice.len);
+        @memcpy(out[0..read_len], slice[desc.offset .. desc.offset + read_len]);
+
+        if (read_len < desc.len) {
+            var remaining_desc = desc;
+            remaining_desc.offset += @intCast(read_len);
+            remaining_desc.len -= @intCast(read_len);
+            c.partial_desc = remaining_desc;
+        } else {
+            shm.shmReleaseBuffer(desc.buf_index);
+        }
+
+        return read_len;
+    }
+}
+
+pub fn recvZcTcp(conn_id: u64) !conn.ZcBuffer {
+    const c = conn.getConn(conn_id) orelse return error.BadFd;
+
+    c.mutex.lock();
+    defer c.mutex.unlock();
+
+    while (true) {
+        // P0-PERF: 使用 head 索引替代 orderedRemove(0)，同 recv()。
+        if (c.rx_head >= c.rx_descs.items.len) {
+            c.rx_head = 0;
+            c.rx_descs.clearRetainingCapacity();
+            if (c.state == .closed or c.state == .closing) {
+                return conn.ZcBuffer{ .data = &.{}, .handle = @ptrFromInt(1) };
+            }
+            return error.WouldBlock;
+        }
+        const desc = c.rx_descs.items[c.rx_head];
+        c.rx_head += 1;
+        if (c.rx_head >= c.rx_descs.items.len / 2 and c.rx_head > 0) {
+            const remaining = c.rx_descs.items.len - c.rx_head;
+            if (remaining > 0) {
+                std.mem.copyForwards(ShmDescriptor, c.rx_descs.items[0..remaining], c.rx_descs.items[c.rx_head..c.rx_descs.items.len]);
+            }
+            c.rx_descs.items.len = remaining;
+            c.rx_head = 0;
+        }
+
+        if (desc.len == 0) {
+            if (desc.flags & ShmDescriptor.FLAG_FIN != 0) {
+                c.state = .closed;
+                return conn.ZcBuffer{ .data = &.{}, .handle = @ptrFromInt(1) };
+            } else if (desc.flags & (ShmDescriptor.FLAG_RST | ShmDescriptor.FLAG_ERR) != 0) {
+                c.state = .closed;
+                return error.ConnectionResetByPeer;
+            }
+            // 非终结空描述符（如纯 ACK 包）— 跳过并继续读取下一个描述符
+            continue;
+        }
+
+        const slice = if (shm.g_buffers) |buffers| buffers[desc.buf_index * shm.g_buffer_size .. desc.buf_index * shm.g_buffer_size + desc.len] else return error.WouldBlock;
+
+        return conn.ZcBuffer{
+            .data = slice,
+            .handle = @ptrFromInt(@as(usize, desc.buf_index) + 2),
+        };
+    }
+}
+
+pub fn releaseZcBuffer(handle: *anyopaque) void {
+    const val = @intFromPtr(handle);
+    if (val > 1) {
+        shm.shmReleaseBuffer(@intCast(val - 2));
+    }
+}
+
+pub fn close(conn_id: u64) !void {
+    const c = conn.removeConn(conn_id) orelse return error.BadFd;
+
+    c.mutex.lock();
+    c.state = .closed;
+    const rx_fd = c.rx_eventfd;
+    const tx_fd = c.tx_eventfd;
+    const owner = c.owner_worker_id;
+    c.rx_eventfd = -1;
+    c.tx_eventfd = -1;
+    c.mutex.unlock();
+
+    if (c.ipc_owned) {
+        // P0-性能: fire-and-forget close — 发送 close 请求但不等待响应。
+        // 将 close 请求放入队列，由 waitOn/driveOnce 异步 flush，避免阻塞 worker。
+        // 即使对端已发 FIN (was_closed=true)，也通知 daemon 驱动本地状态机转为 CLOSED。
+        close_queue.enqueuePendingClose(conn_id);
+    } else {
+        ffi.zlstack_ipc_close_conn(conn_id);
+    }
+
+    if (rx_fd >= 0) {
+        worker_epoll.connEpollDelOwner(owner, rx_fd);
+        _ = std.os.linux.close(rx_fd);
+    }
+    if (tx_fd >= 0 and tx_fd != ipc.app_tx_eventfd) _ = std.os.linux.close(tx_fd);
+
+    // P0-PERF: 使用 head 索引遍历，避免 orderedRemove(0) 的 O(n²) 清理开销
+    while (c.rx_head < c.rx_descs.items.len) {
+        const desc = c.rx_descs.items[c.rx_head];
+        c.rx_head += 1;
+        if (desc.buf_index == 0) {
+            std.log.warn("ZLCORE close: skipping uninitialized rx_desc (conn_id={} buf_index=0 len={})", .{ conn_id, desc.len });
+            continue;
+        }
+        shm.shmReleaseBuffer(desc.buf_index);
+    }
+    c.rx_descs.deinit(std.heap.c_allocator);
+
+    std.heap.c_allocator.destroy(c);
+}
+
+pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
+    if (reqs.len == 0) return 0;
+    const buffers = shm.g_buffers orelse return error.WouldBlock;
+
+    var descs: [128]ShmDescriptor = undefined;
+    var unique_fds: [16]i32 = [_]i32{-1} ** 16;
+    var fd_count: usize = 0;
+    var count: usize = 0;
+
+    const max_batch = @min(reqs.len, descs.len);
+
+    for (reqs[0..max_batch]) |req| {
+        const c = conn.getConn(req.conn_id) orelse {
+            _ = stats.ipc_send_badfd.fetchAdd(1, .monotonic);
+            // The caller consumes the returned count as a successful prefix
+            // of reqs. Stop at the first invalid entry so a later success is
+            // never attributed to the wrong connection.
+            break;
+        };
+        c.mutex.lock();
+        if (c.state == .closed) {
+            c.mutex.unlock();
+            // Keep sendBatchMulti's prefix-count contract: the worker will
+            // requeue this and all following requests for the next round.
+            break;
+        }
+
+        const buf_idx = shm.shmAllocBufferWithWatermark(false) orelse {
+            c.mutex.unlock();
+            if (count > 0) break;
+            return error.WouldBlock;
+        };
+
+        const buf_offset = @as(usize, buf_idx) * @as(usize, shm.g_buffer_size);
+        const slice = buffers[buf_offset .. buf_offset + shm.g_buffer_size];
+        const write_len = @min(slice.len, req.buf.len);
+        @memcpy(slice[0..write_len], req.buf[0..write_len]);
+
+        descs[count] = ShmDescriptor{
+            .conn_id = req.conn_id,
+            .buf_index = buf_idx,
+            .offset = 0,
+            .len = @intCast(write_len),
+            .flags = 0,
+        };
+
+        const tx_efd = c.tx_eventfd;
+        c.mutex.unlock();
+
+        if (tx_efd >= 0) {
+            var found = false;
+            for (unique_fds[0..fd_count]) |ufd| {
+                if (ufd == tx_efd) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found and fd_count < unique_fds.len) {
+                unique_fds[fd_count] = tx_efd;
+                fd_count += 1;
+            }
+        }
+
+        count += 1;
+    }
+
+    if (count == 0) return 0;
+
+    // 真正批量推送：通过 txPushBatch 一次性预留槽位并原子写入
+    const pushed = shm.txPushBatch(descs[0..count]);
+    if (pushed > 0) {
+        _ = stats.ipc_tx_push_ok.fetchAdd(pushed, .monotonic);
+    }
+
+    // 如果队列已满导致部分未能推送，释放未推入的 SHM 缓冲
+    if (pushed < count) {
+        for (descs[pushed..count]) |desc| {
+            if (desc.buf_index != 0) {
+                shm.shmReleaseBuffer(desc.buf_index);
+            }
+        }
+        if (pushed == 0) return error.WouldBlock;
+    }
+
+    const val: u64 = 1;
+    for (unique_fds[0..fd_count]) |ufd| {
+        _ = std.os.linux.write(ufd, @ptrCast(&val), 8);
+        _ = stats.ipc_tx_eventfd_write.fetchAdd(1, .monotonic);
+    }
+
+    return pushed;
+}

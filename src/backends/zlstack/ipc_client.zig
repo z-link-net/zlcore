@@ -1,0 +1,900 @@
+const std = @import("std");
+const zabi = @import("zlstack_abi");
+const ipc = @import("ipc.zig");
+const shm = @import("shm.zig");
+const stats = @import("stats.zig");
+const runtime = @import("runtime.zig");
+const conn = @import("conn.zig");
+const worker_epoll = @import("worker_epoll.zig");
+const event_queue = @import("event_queue.zig");
+const pending_rx = @import("pending_rx.zig");
+const socket_traits = @import("../../traits/socket.zig");
+
+const SocketEvent = socket_traits.SocketEvent;
+const WorkerConfig = socket_traits.WorkerConfig;
+const ShmDescriptor = zabi.ipc.ShmDescriptor;
+
+const IpcMsgType = zabi.ipc.IpcMsgType;
+const RegisterAppReq = zabi.ipc.RegisterAppReq;
+const RegisterAppResp = zabi.ipc.RegisterAppResp;
+const BindPortReq = zabi.ipc.BindPortReq;
+const BindPortResp = zabi.ipc.BindPortResp;
+const ConnectReq = zabi.ipc.ConnectReq;
+const ConnectResp = zabi.ipc.ConnectResp;
+const AcceptConnReq = zabi.ipc.AcceptConnReq;
+const AcceptConnResp = zabi.ipc.AcceptConnResp;
+const AcceptBatchReq = zabi.ipc.AcceptBatchReq;
+const AcceptBatchResp = zabi.ipc.AcceptBatchResp;
+
+const PendingCommand = struct {
+    expected_type: IpcMsgType,
+    response: ?ipc.IpcRecord = null,
+};
+
+pub var in_flight_command: ?*PendingCommand = null;
+var test_pending_command: PendingCommand = undefined;
+
+fn registerAppOnFd(fd: i32, msg_type: IpcMsgType, pid: i32, worker_count: u32) !RegisterAppResp {
+    const req = RegisterAppReq{
+        .pid = pid,
+        .worker_count = worker_count,
+    };
+    return issueIpcCommand(fd, RegisterAppResp, msg_type, req, &ipc.app_rx_eventfd, &ipc.app_tx_eventfd);
+}
+
+pub fn closeIpcConnection() void {
+    // P1-OPT: 关闭所有 UDS 连接。
+    for (ipc.ipc_connections[0..ipc.ipc_connection_count]) |*c| {
+        if (c.uds_fd >= 0) {
+            ipc.epollDel(c.uds_fd);
+            _ = std.os.linux.close(c.uds_fd);
+        }
+        c.uds_fd = -1;
+        c.ipc_connected = false;
+        if (c.backend_epoll_fd >= 0 and c.backend_epoll_fd != ipc.backend_epoll_fd) {
+            _ = std.os.linux.close(c.backend_epoll_fd);
+        }
+        if (c.queue_eventfd >= 0 and c.queue_eventfd != ipc.queue_eventfd) {
+            _ = std.os.linux.close(c.queue_eventfd);
+        }
+    }
+    ipc.uds_fd = -1;
+    ipc.backend_epoll_fd = -1;
+    ipc.queue_eventfd = -1;
+    ipc.ipc_connected = false;
+    ipc.ipc_connection_count = 0;
+    if (in_flight_command) |pending| pending.response = null;
+}
+
+pub fn initRuntime() void {
+    const state = @as(runtime.InitState, @enumFromInt(runtime.init_state.load(.acquire)));
+    if (state == .ready) return;
+    if (state == .failed) std.process.exit(1);
+    if (runtime.init_state.cmpxchgStrong(@intFromEnum(runtime.InitState.uninit), @intFromEnum(runtime.InitState.initing), .acq_rel, .acquire)) |observed| {
+        switch (@as(runtime.InitState, @enumFromInt(observed))) {
+            .ready => return,
+            .failed => std.process.exit(1),
+            .initing => while (@as(runtime.InitState, @enumFromInt(runtime.init_state.load(.acquire))) == .initing) std.Thread.yield() catch {},
+            .uninit => {},
+        }
+        return;
+    }
+
+    runtime.loadRuntimeConfig(std.heap.c_allocator);
+
+    for (0..128) |i| {
+        worker_epoll.g_worker_states[i] = .{
+            // 预分配事件队列容量，避免高并发 accept/recv_ready 突发下每次
+            // append 触发 realloc（realloc 失败会中断 pumpIpc 事件投递链）。
+            .event_queue = std.ArrayList(SocketEvent).initCapacity(std.heap.c_allocator, 4096) catch unreachable,
+            .mutex = .{},
+            .wait_mutex = .{},
+        };
+    }
+
+    // 创建主 UDS 连接（用于 register_app + 控制面消息）。
+    ipc.uds_fd = ipc.connectUnixSeqpacket("/var/run/zlstack.sock") catch |err| {
+        std.log.err("initRuntime: connect to zlstackd failed: {any}", .{err});
+        std.process.exit(1);
+    };
+    ipc.createBackendPoller() catch |err| {
+        std.log.err("initRuntime: backend epoll setup failed: {any}", .{err});
+        std.process.exit(1);
+    };
+    ipc.ipc_connected = true;
+    worker_epoll.ensureWorkerEpolls();
+
+    // P1-OPT: 创建附加 UDS 连接（用于并行 accept_conn IPC）。
+    // 每个连接被 zlstackd 分配到不同 UDS worker（按 fd 哈希），
+    // 实现跨 worker 并行 IPC 消息处理。
+    ipc.ipc_connections[0] = .{ .uds_fd = ipc.uds_fd, .ipc_connected = true, .backend_epoll_fd = ipc.backend_epoll_fd, .queue_eventfd = ipc.queue_eventfd };
+    ipc.ipc_connection_count = 1;
+    const extra_conns = @min(ipc.MAX_IPC_CONNECTIONS - 1, 3);
+    for (1..extra_conns + 1) |i| {
+        const extra_fd = ipc.connectUnixSeqpacket("/var/run/zlstack.sock") catch |err| {
+            std.log.warn("initRuntime: extra UDS connection {} failed: {any}, continuing with {} connections", .{ i, err, i });
+            break;
+        };
+        ipc.ipc_connections[i] = .{ .uds_fd = extra_fd, .ipc_connected = true };
+        ipc.createConnectionEpoll(&ipc.ipc_connections[i]) catch |err| {
+            std.log.warn("initRuntime: extra connection {} epoll failed: {any}, continuing", .{ i, err });
+            _ = std.os.linux.close(extra_fd);
+            ipc.ipc_connections[i] = .{};
+            break;
+        };
+        ipc.ipc_connection_count = i + 1;
+        std.log.info("initRuntime: extra UDS connection {} created, fd={}", .{ i, extra_fd });
+    }
+
+    // Keep the control mutex limited to the synchronous register_app command.
+    // SHM pool open/mmap and local ring-pointer setup below are process-local
+    // work; holding the mutex across them blocks the main thread's
+    // listenOnAllShards call during startup.
+    const resp = blk: {
+        runtime.lockControlMutex("initRuntime.register_app");
+        defer runtime.control_mutex.unlock();
+        break :blk registerAppOnFd(ipc.uds_fd, .register_app, std.os.linux.getpid(), @intCast(runtime.g_worker_count)) catch |err| {
+            std.log.err("initRuntime: register app failed: {any}", .{err});
+            std.process.exit(1);
+        };
+    };
+
+    if (resp.status != 0) {
+        std.log.err("initRuntime: register app failed, status: {d}", .{resp.status});
+        std.process.exit(1);
+    }
+
+    worker_epoll.registerAppRxEventfdInWorkerEpolls();
+
+    std.log.info("initRuntime SUCCESS: uds_fd={} worker_count={} ipc_connections={}", .{ ipc.uds_fd, runtime.g_worker_count, ipc.ipc_connection_count });
+
+    const hugepage_path_len = std.mem.indexOfScalar(u8, &resp.hugepage_path, 0) orelse resp.hugepage_path.len;
+    const path_slice = resp.hugepage_path[0..hugepage_path_len];
+
+    var path_buf: [256:0]u8 = undefined;
+    const path_z = std.fmt.bufPrintZ(&path_buf, "{s}", .{path_slice}) catch unreachable;
+
+    const fd_raw2 = std.os.linux.open(path_z.ptr, @bitCast(@as(u32, 2)), 0o666);
+    const errno = std.os.linux.errno(fd_raw2);
+    if (errno != .SUCCESS) {
+        std.log.err("initRuntime: open pool file failed, path: {s}, errno: {any}", .{ path_slice, errno });
+        std.process.exit(1);
+    }
+    const pool_fd: i32 = @intCast(fd_raw2);
+
+    const mmap_ptr = std.posix.mmap(
+        null,
+        resp.pool_size,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .SHARED },
+        pool_fd,
+        0,
+    ) catch |err| {
+        _ = std.os.linux.close(pool_fd);
+        std.log.err("initRuntime: mmap pool file failed: {any}", .{err});
+        std.process.exit(1);
+    };
+    _ = std.os.linux.close(pool_fd);
+
+    shm.g_pool_header = @ptrCast(@alignCast(mmap_ptr.ptr));
+    const base_addr = @intFromPtr(mmap_ptr.ptr);
+
+    const rx_ring_offset = resp.rx_ring_offset;
+    const tx_ring_offset = resp.tx_ring_offset;
+    const ring_capacity = shm.g_pool_header.?.ring_capacity;
+    const buffer_count = shm.g_pool_header.?.buffer_count;
+
+    const ref_counts_offset = tx_ring_offset + ring_capacity * @sizeOf(shm.ShmSlot);
+    const free_stack_offset = ref_counts_offset + buffer_count * @sizeOf(std.atomic.Value(u32));
+    const buffers_offset = free_stack_offset + buffer_count * @sizeOf(u32);
+
+    shm.g_rx_ring = @as([*]shm.ShmSlot, @ptrFromInt(base_addr + rx_ring_offset));
+    shm.g_tx_ring = @as([*]shm.ShmSlot, @ptrFromInt(base_addr + tx_ring_offset));
+    shm.g_ref_counts = @as([*]std.atomic.Value(u32), @ptrFromInt(base_addr + ref_counts_offset));
+    shm.g_free_stack = @as([*]u32, @ptrFromInt(base_addr + free_stack_offset));
+    shm.g_buffers = @as([*]u8, @ptrFromInt(base_addr + buffers_offset));
+    shm.g_buffer_count = buffer_count;
+    shm.g_buffer_size = shm.g_pool_header.?.buffer_size;
+
+    runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
+    std.log.info("SDK client initialized successfully with pool_size={} MB, buffers={d}", .{ resp.pool_size / (1024 * 1024), buffer_count });
+}
+
+/// 检查 fd 是否属于任一 UDS 连接。
+pub fn isUdsFd(fd: i32) bool {
+    if (fd == ipc.uds_fd) return true;
+    for (ipc.ipc_connections[0..ipc.ipc_connection_count]) |c| {
+        if (c.uds_fd == fd) return true;
+    }
+    return false;
+}
+
+/// pumpIpc: drain MAIN UDS connection (connection 0), dispatching async events and routing
+/// sync responses to the global in_flight_command (used by non-accept IPC).
+pub fn pumpIpc() !bool {
+    if (!ipc.ipc_connected or ipc.uds_fd < 0) return error.NotConnected;
+    var read_any = false;
+    const fd = ipc.uds_fd;
+    while (try ipc.recvIpcRecordNonBlocking(fd)) |record_value| {
+        var record = record_value;
+        read_any = true;
+        if (record.header.msg_type == .async_event) {
+            // 单条 async_event 入队失败不得中断整个 pumpIpc 批处理：否则该
+            // UDS 连接上后续所有 async_event（accept_ready/recv_ready）都被
+            // 丢弃，高并发建连时 accept_ready 事件链断裂（App 卡死）。
+            event_queue.queueAsyncEvent(&record) catch {
+                record.closeFds();
+            };
+            continue;
+        }
+        if (record.header.msg_type == .close_conn and (in_flight_command == null or in_flight_command.?.expected_type != .close_conn)) {
+            record.closeFds();
+            continue;
+        }
+        const pending = in_flight_command orelse {
+            std.log.warn("pumpIpc: in_flight_command is null, discarding msg_type={any}", .{record.header.msg_type});
+            record.closeFds();
+            continue;
+        };
+        if (record.header.msg_type != pending.expected_type or pending.response != null) {
+            std.log.warn("pumpIpc: discarding stale/mismatched msg: got={any} expected={any}", .{ record.header.msg_type, pending.expected_type });
+            record.closeFds();
+            continue;
+        }
+        pending.response = record;
+    }
+    return read_any;
+}
+
+/// P0-PERF: pumpIpcOnConn — drain a SINGLE connection's fd, dispatching
+/// only to that connection's own pending command.
+/// Used by the parallel accept path to avoid cross-connection response routing.
+fn pumpIpcOnConn(c: *ipc.IpcConnection, pending: *PendingCommand) !bool {
+    const fd = c.uds_fd;
+    if (fd < 0) return error.NotConnected;
+    var read_any = false;
+    while (try ipc.recvIpcRecordNonBlocking(fd)) |record_value| {
+        var record = record_value;
+        read_any = true;
+        if (record.header.msg_type == .async_event) {
+            // Async events received on accept connections are enqueued globally.
+            event_queue.queueAsyncEvent(&record) catch {
+                record.closeFds();
+            };
+            continue;
+        }
+        if (record.header.msg_type == .close_conn and pending.expected_type != .close_conn) {
+            record.closeFds();
+            continue;
+        }
+        if (record.header.msg_type != pending.expected_type or pending.response != null) {
+            std.log.warn("pumpIpcOnConn: discarding stale/mismatched msg: got={any} expected={any}", .{ record.header.msg_type, pending.expected_type });
+            record.closeFds();
+            continue;
+        }
+        pending.response = record;
+    }
+    return read_any;
+}
+
+fn waitForIpcResponse(pending: *PendingCommand) !void {
+    var events: [4]std.os.linux.epoll_event = undefined;
+    while (pending.response == null) {
+        // Debug builds can spend several seconds creating listeners across all
+        // AF_XDP shards. Keep the control socket alive long enough for the
+        // synchronous response instead of timing out and closing the UDS.
+        const rc = std.os.linux.syscall4(std.os.linux.SYS.epoll_wait, @intCast(ipc.backend_epoll_fd), @intFromPtr(&events), events.len, 30000);
+        if (std.os.linux.errno(rc) != .SUCCESS) return error.IpcWaitFailed;
+        if (rc == 0) return error.IpcTimeout;
+        _ = try pumpIpc();
+    }
+}
+
+/// P0-PERF: waitForIpcResponseOnConn — wait on a specific connection's dedicated
+/// epoll fd. This avoids contention on the shared backend_epoll_fd and lets
+/// multiple accept() calls proceed concurrently, each waiting on its own fd.
+fn waitForIpcResponseOnConn(c: *ipc.IpcConnection, pending: *PendingCommand) !void {
+    var events: [4]std.os.linux.epoll_event = undefined;
+    const epoll_fd = c.backend_epoll_fd;
+    if (epoll_fd < 0) {
+        // Fallback: connection has no dedicated epoll, spin on recv.
+        return waitForIpcResponse(pending);
+    }
+    while (pending.response == null) {
+        const rc = std.os.linux.syscall4(std.os.linux.SYS.epoll_wait, @intCast(epoll_fd), @intFromPtr(&events), events.len, 30000);
+        if (std.os.linux.errno(rc) != .SUCCESS) return error.IpcWaitFailed;
+        if (rc == 0) return error.IpcTimeout;
+        _ = try pumpIpcOnConn(c, pending);
+    }
+}
+
+/// P0-PERF: issueIpcCommandOnConn — issue an IPC command on a SPECIFIC connection
+/// using that connection's per-connection mutex.
+/// This allows concurrent accept() calls on different UDS connections.
+fn issueIpcCommandOnConn(
+    c: *ipc.IpcConnection,
+    comptime Resp: type,
+    msg_type: IpcMsgType,
+    req: anytype,
+    rx_fd_out: ?*i32,
+    tx_fd_out: ?*i32,
+) !Resp {
+    if (!ipc.ipc_connected or c.uds_fd < 0) return error.NotConnected;
+    if (c.backend_epoll_fd < 0 or c.uds_fd == ipc.uds_fd) {
+        return issueIpcCommand(c.uds_fd, Resp, msg_type, req, rx_fd_out, tx_fd_out);
+    }
+    c.mutex.lock();
+    defer c.mutex.unlock();
+
+    var pending = PendingCommand{ .expected_type = msg_type };
+    ipc.sendIpcRecord(c.uds_fd, msg_type, std.mem.asBytes(&req)) catch |err| {
+        if (err == error.SendFailed) {
+            std.log.warn("issueIpcCommandOnConn: send failed (EPIPE?): {any}", .{err});
+        }
+        if (err == error.Eof or err == error.ReceiveFailed or err == error.SendFailed or err == error.IpcWaitFailed) {
+            invalidateAcceptConnection(c);
+        }
+        return err;
+    };
+    waitForIpcResponseOnConn(c, &pending) catch |err| {
+        if (err == error.Eof) {
+            std.log.warn("issueIpcCommandOnConn: received EOF on accept connection", .{});
+        }
+        if (err == error.Eof or err == error.ReceiveFailed or err == error.SendFailed or err == error.IpcWaitFailed) {
+            invalidateAcceptConnection(c);
+        }
+        return err;
+    };
+    var record = pending.response orelse return error.MissingResponse;
+    pending.response = null;
+    defer record.closeFds();
+    if (record.payload_len != @sizeOf(Resp)) return error.InvalidResponse;
+    if (rx_fd_out) |out| out.* = if (record.fd_count == 2) record.fds[0] else -1;
+    if (tx_fd_out) |out| out.* = if (record.fd_count == 2) record.fds[1] else -1;
+    if (record.fd_count == 2) record.fd_count = 0;
+    const response: *align(1) const Resp = @ptrCast(record.payload[0..@sizeOf(Resp)].ptr);
+    return response.*;
+}
+
+/// Atomic round-robin counter for accept connection selection.
+var accept_conn_rr: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+
+fn invalidateAcceptConnection(c: *ipc.IpcConnection) void {
+    // The main UDS connection owns registration, bind, connect, and async
+    // events. Only retire a dedicated accept connection here; losing it must
+    // never tear down the App or the physical IO plane.
+    if (c == &ipc.ipc_connections[0]) return;
+    const fd = c.uds_fd;
+    if (fd >= 0) {
+        ipc.connEpollDel(c, fd);
+        _ = std.os.linux.close(fd);
+    }
+    if (c.backend_epoll_fd >= 0) _ = std.os.linux.close(c.backend_epoll_fd);
+    if (c.queue_eventfd >= 0) _ = std.os.linux.close(c.queue_eventfd);
+    c.uds_fd = -1;
+    c.ipc_connected = false;
+    c.backend_epoll_fd = -1;
+    c.queue_eventfd = -1;
+}
+
+/// Pick the best IpcConnection for an accept_conn IPC call.
+/// Uses round-robin across available connections (all have per-conn epoll).
+/// Connections index 1..N have their own backend_epoll_fd; index 0 is main.
+fn pickAcceptConn() *ipc.IpcConnection {
+    const count = ipc.ipc_connection_count;
+    if (count <= 1) return &ipc.ipc_connections[0];
+    // Pick exclusively from dedicated accept connections 1..(count-1).
+    // Connection 0 is reserved for main waitOn epoll & control transactions.
+    const dedicated_count = count - 1;
+    const start = accept_conn_rr.fetchAdd(1, .monotonic) % @as(u32, @intCast(dedicated_count));
+    for (0..dedicated_count) |offset| {
+        const idx = 1 + ((@as(usize, @intCast(start)) + offset) % dedicated_count);
+        const c = &ipc.ipc_connections[idx];
+        if (c.ipc_connected and c.uds_fd >= 0 and c.backend_epoll_fd >= 0) return c;
+    }
+    // A transiently lost accept pool is recoverable through the main UDS
+    // connection. The next process initialization can repopulate the pool.
+    return &ipc.ipc_connections[0];
+}
+
+fn issueAcceptConn(req: AcceptConnReq, rx_fd_out: *i32, tx_fd_out: *i32) !AcceptConnResp {
+    var c = pickAcceptConn();
+    return issueIpcCommandOnConn(c, AcceptConnResp, .accept_conn, req, rx_fd_out, tx_fd_out) catch |err| {
+        if (c != &ipc.ipc_connections[0]) {
+            invalidateAcceptConnection(c);
+            c = &ipc.ipc_connections[0];
+            return issueIpcCommandOnConn(c, AcceptConnResp, .accept_conn, req, rx_fd_out, tx_fd_out) catch return err;
+        }
+        return err;
+    };
+}
+
+pub fn issueIpcCommand(fd: i32, comptime Resp: type, msg_type: IpcMsgType, req: anytype, rx_fd_out: ?*i32, tx_fd_out: ?*i32) !Resp {
+    if (!ipc.ipc_connected or !isUdsFd(fd) or in_flight_command != null) return error.NotConnected;
+    var pending = PendingCommand{ .expected_type = msg_type };
+    in_flight_command = &pending;
+    defer {
+        if (pending.response) |*record| record.closeFds();
+        in_flight_command = null;
+    }
+    ipc.sendIpcRecord(fd, msg_type, std.mem.asBytes(&req)) catch |err| {
+        // P0-FIX: 不在瞬态错误时关闭 UDS 连接。
+        // 根因：高负载下 IPC 命令发送失败（WouldBlock）或响应超时（IpcTimeout）
+        // 会触发 closeIpcConnection() → UDS 断开 → zlstackd 检测 EOF
+        // → cleanupAppByFd → 销毁所有 listeners → XDP 停止 redirect → 系统不可用。
+        //
+        // 修复：只在真正的连接断开错误（SendFailed=EPIPE）时关闭连接。
+        // WouldBlock/PartialRecord 等瞬态错误只返回错误，连接保持打开。
+        // 真正的断连会被 pumpIpc 的 recv EOF 路径检测到并正确处理。
+        if (err == error.SendFailed) {
+            std.log.warn("issueIpcCommand: send failed (EPIPE?), closing UDS connection: {any}", .{err});
+            closeIpcConnection();
+        }
+        return err;
+    };
+    waitForIpcResponse(&pending) catch |err| {
+        // P0-FIX: 不在超时或瞬态错误时关闭 UDS 连接。
+        // IpcTimeout = zlstackd 5 秒内未响应（高负载下正常）
+        // IpcWaitFailed = epoll_wait 失败（可恢复）
+        // 这些错误不应导致 UDS 连接断开。
+        // 只有 pumpIpc 检测到 EOF 才表示真正的断连。
+        if (err == error.Eof) {
+            std.log.warn("issueIpcCommand: received EOF, closing UDS connection", .{});
+            closeIpcConnection();
+        }
+        return err;
+    };
+    var record = pending.response orelse return error.MissingResponse;
+    pending.response = null;
+    defer record.closeFds();
+    if (record.payload_len != @sizeOf(Resp)) return error.InvalidResponse;
+    if (rx_fd_out) |out| out.* = if (record.fd_count == 2) record.fds[0] else -1;
+    if (tx_fd_out) |out| out.* = if (record.fd_count == 2) record.fds[1] else -1;
+    if (record.fd_count == 2) record.fd_count = 0;
+    const response: *align(1) const Resp = @ptrCast(record.payload[0..@sizeOf(Resp)].ptr);
+    return response.*;
+}
+
+pub fn testPrepareIpcPump(fd: i32, expected_type: IpcMsgType) void {
+    worker_epoll.initTestWorkers();
+    ipc.uds_fd = fd;
+    ipc.ipc_connected = true;
+    ipc.queue_eventfd = -1;
+    test_pending_command = .{ .expected_type = expected_type };
+    in_flight_command = &test_pending_command;
+}
+
+pub fn testPumpIpc() !void {
+    _ = try pumpIpc();
+}
+
+pub fn testTakeResponse(comptime Resp: type) !Resp {
+    var record = test_pending_command.response orelse return error.MissingResponse;
+    test_pending_command.response = null;
+    defer record.closeFds();
+    if (record.payload_len != @sizeOf(Resp)) return error.InvalidResponse;
+    const response: *align(1) const Resp = @ptrCast(record.payload[0..@sizeOf(Resp)].ptr);
+    return response.*;
+}
+
+pub fn testFinishIpcPump() void {
+    if (test_pending_command.response) |*record| record.closeFds();
+    test_pending_command.response = null;
+    in_flight_command = null;
+    ipc.uds_fd = -1;
+    ipc.ipc_connected = false;
+}
+
+pub fn registerWorker(config: WorkerConfig) !u32 {
+    runtime.lockControlMutex("registerWorker");
+    defer runtime.control_mutex.unlock();
+
+    const req = zabi.ipc.RegisterWorkerReq{
+        .worker_id = config.worker_id,
+        .numa_node = config.numa_node,
+        .cpu_id = config.cpu_id,
+    };
+    const resp = try issueIpcCommand(ipc.uds_fd, zabi.ipc.RegisterWorkerResp, .register_worker, req, null, null);
+
+    if (resp.status != 0) {
+        std.log.err("registerWorker: IPC failed, status={d}", .{resp.status});
+        return 0;
+    }
+    _ = runtime.registered_worker_count.fetchAdd(1, .release);
+    return resp.queue_id;
+}
+
+/// The zlwebserver main thread calls this before binding its listener.  The
+/// worker thread must finish its first daemon-side queue registration first;
+/// otherwise listenOnAllShards competes with register_worker for the process
+/// control mutex during startup.
+pub fn waitForWorkerCount(n: usize) void {
+    while (runtime.registered_worker_count.load(.acquire) < n) {
+        std.Thread.yield() catch {};
+    }
+}
+
+pub fn unregisterWorker(queue_id: u32) void {
+    _ = queue_id;
+}
+
+pub fn listen(port: u16) !u64 {
+    initRuntime();
+
+    runtime.lockControlMutex("listen");
+    defer runtime.control_mutex.unlock();
+
+    const req = BindPortReq{ .port = port };
+    const resp = try issueIpcCommand(ipc.uds_fd, BindPortResp, .bind_port, req, null, null);
+
+    if (resp.status != 0) {
+        std.log.err("ZLCORE listen: bind_port resp.status={d} listener_id={}", .{ resp.status, resp.listener_id });
+        return mapIpcError(resp.status);
+    }
+
+    const c = std.heap.c_allocator.create(conn.Connection) catch unreachable;
+    c.* = .{
+        .conn_id = resp.listener_id,
+        .state = .listening,
+        .rx_eventfd = -1,
+        .tx_eventfd = -1,
+        .partial_desc = null,
+        .rx_descs = std.ArrayList(ShmDescriptor).initCapacity(std.heap.c_allocator, 0) catch unreachable,
+        .mutex = .{},
+        .ipc_owned = true,
+    };
+    try conn.putConn(resp.listener_id, c);
+    return resp.listener_id;
+}
+
+pub fn listenOnAllShards(port: u16) !void {
+    std.log.debug("listenOnAllShards ENTRY: port={} uds_fd={}", .{ port, ipc.uds_fd });
+    initRuntime();
+
+    runtime.lockControlMutex("listenOnAllShards");
+    defer runtime.control_mutex.unlock();
+
+    const req = BindPortReq{ .port = port };
+    const resp = try issueIpcCommand(ipc.uds_fd, BindPortResp, .bind_port_all, req, null, null);
+
+    std.log.debug("listenOnAllShards RESP: port={} status={} listener_id={}", .{ port, resp.status, resp.listener_id });
+
+    if (resp.status != 0) {
+        std.log.err("ZLCORE listenOnAllShards: bind_port_all resp.status={d}", .{resp.status});
+        return mapIpcError(resp.status);
+    }
+
+    std.log.info("listenOnAllShards SUCCESS: port={} listener_id={}", .{ port, resp.listener_id });
+}
+
+pub fn handoffTakeover(old_pid: i32, port: u16) !u32 {
+    initRuntime();
+
+    runtime.lockControlMutex("handoffTakeover");
+    defer runtime.control_mutex.unlock();
+
+    const my_pid = std.os.linux.getpid();
+    const req = zabi.ipc.HandoffTakeoverReq{
+        .old_pid = old_pid,
+        .new_pid = @intCast(my_pid),
+        .port = port,
+    };
+    const resp = try issueIpcCommand(ipc.uds_fd, zabi.ipc.HandoffTakeoverResp, .handoff_takeover, req, null, null);
+
+    if (resp.status != 0) {
+        std.log.err("ZLCORE handoffTakeover failed: status={d}", .{resp.status});
+        return mapIpcError(resp.status);
+    }
+
+    std.log.info("ZLCORE handoffTakeover SUCCESS: old_pid={} new_pid={} port={} active_conns={}", .{
+        old_pid, my_pid, port, resp.active_conn_count,
+    });
+    return resp.active_conn_count;
+}
+
+pub fn accept(listener_id: u64) !u64 {
+    return acceptOn(listener_id, conn.eventQueueProjection(listener_id));
+}
+
+pub fn acceptOn(listener_id: u64, _worker_id: u16) !u64 {
+    _ = _worker_id;
+    // P0-PERF: Use per-connection parallel IPC path for accept_conn.
+    // Instead of acquiring the global control_mutex and serializing on uds_fd,
+    // pick an IpcConnection via round-robin — each has its own mutex,
+    // allowing up to ipc_connection_count (≤4) concurrent accept() calls.
+    if (ipc.ipc_connection_count == 0 or ipc.uds_fd == -1) return error.NotConnected;
+    const req = AcceptConnReq{ .listener_id = listener_id };
+    var rx_fd: i32 = -1;
+    var tx_fd: i32 = -1;
+    const resp = try issueAcceptConn(req, &rx_fd, &tx_fd);
+    errdefer {
+        ipc.epollDel(rx_fd);
+        if (rx_fd >= 0) _ = std.os.linux.close(rx_fd);
+        if (tx_fd >= 0) _ = std.os.linux.close(tx_fd);
+    }
+    if (resp.status != 0) return mapIpcError(resp.status);
+
+    // P0-PERF: 用全局 atomic 计数器做 round-robin 分配 owner worker。
+    // 原 hash(conn_id) 方案在 opaque token 顺序递增时只命中 2 个 bucket
+    // （WORKER_PATH_DIAG: 70% 流量集中在 worker 0/3）。
+    // accept 低频（1000 conns ≈ 20k accept/s），atomic CAS 开销可忽略。
+    var mixed = runtime.g_conn_owner_counter.fetchAdd(1, .monotonic) ^ 0x9E3779B97F4A7C15;
+    mixed ^= mixed >> 17;
+    mixed ^= mixed >> 31;
+    const conn_owner: u16 = @intCast(mixed % @as(u64, @intCast(@max(runtime.g_worker_count, 1))));
+
+    const c = std.heap.c_allocator.create(conn.Connection) catch unreachable;
+    var conn_installed = false;
+    errdefer if (!conn_installed) {
+        c.rx_descs.deinit(std.heap.c_allocator);
+        std.heap.c_allocator.destroy(c);
+    };
+    c.* = .{
+        .conn_id = resp.conn_id,
+        .state = .connected,
+        .rx_eventfd = rx_fd,
+        .tx_eventfd = tx_fd,
+        .partial_desc = null,
+        .rx_descs = std.ArrayList(ShmDescriptor).initCapacity(std.heap.c_allocator, 0) catch unreachable,
+        .mutex = .{},
+        .ipc_owned = true,
+        .owner_worker_id = conn_owner,
+    };
+    if (rx_fd < 0 or tx_fd < 0) {
+        std.log.warn("ZLCORE accept: missing eventfds for conn_id={} rx_fd={} tx_fd={}", .{ resp.conn_id, rx_fd, tx_fd });
+    } else {
+        worker_epoll.connEpollAddOwner(conn_owner, rx_fd, std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP) catch |err| {
+            _ = std.os.linux.close(rx_fd);
+            _ = std.os.linux.close(tx_fd);
+            rx_fd = -1;
+            tx_fd = -1;
+            return err;
+        };
+    }
+    try conn.putConn(resp.conn_id, c);
+    conn_installed = true;
+    rx_fd = -1;
+    tx_fd = -1;
+    if (pending_rx.hasPendingRx(resp.conn_id)) {
+        pending_rx.replayPendingRxForConn(resp.conn_id);
+    }
+    return resp.conn_id;
+}
+
+/// 一次 IPC 往返批量接受多个连接，替代逐连接 accept_conn 串行链。
+/// 返回实际接受的连接数；out_conns 前 count 项为已建立的 conn_id。
+/// count == 0 表示 listener 当前无待接受连接（daemon 已回空响应）。
+pub fn acceptBatch(listener_id: u64, max_count: usize, out_conns: []u64) !usize {
+    if (ipc.ipc_connection_count == 0 or ipc.uds_fd == -1) return error.NotConnected;
+    const want: u32 = @intCast(@min(max_count, zabi.ipc.ACCEPT_BATCH_MAX));
+    const req = AcceptBatchReq{ .listener_id = listener_id, .max_count = want };
+    var record = try issueAcceptBatch(req);
+    defer record.closeFds();
+    if (record.payload_len != @sizeOf(AcceptBatchResp)) return error.InvalidResponse;
+    const resp: *align(1) const AcceptBatchResp = @ptrCast(record.payload[0..@sizeOf(AcceptBatchResp)].ptr);
+    if (resp.status != 0) return mapIpcError(resp.status);
+    const count: usize = @min(@as(usize, resp.count), @min(want, zabi.ipc.ACCEPT_BATCH_MAX));
+    const is_shared_channel = (record.fd_count == 0 and ipc.app_rx_eventfd >= 0);
+    if (!is_shared_channel and record.fd_count != 2 * count) return error.InvalidResponse;
+
+    var installed: usize = 0;
+    errdefer {
+        // 部分成功：释放已建立但尚未返回的连接，保持资源守恒。
+        while (installed > 0) {
+            installed -= 1;
+            if (conn.getConn(out_conns[installed])) |c| {
+                c.mutex.lock();
+                if (c.rx_eventfd >= 0) {
+                    worker_epoll.connEpollDelOwner(c.owner_worker_id, c.rx_eventfd);
+                    _ = std.os.linux.close(c.rx_eventfd);
+                }
+                if (c.tx_eventfd >= 0 and c.tx_eventfd != ipc.app_tx_eventfd) _ = std.os.linux.close(c.tx_eventfd);
+                c.mutex.unlock();
+                _ = conn.removeConn(out_conns[installed]);
+                std.heap.c_allocator.destroy(c);
+            }
+        }
+    }
+    for (0..count) |i| {
+        const conn_id = resp.conn_ids[i];
+        var rx_fd: i32 = -1;
+        var tx_fd: i32 = ipc.app_tx_eventfd;
+        if (!is_shared_channel) {
+            rx_fd = record.fds[2 * i];
+            tx_fd = record.fds[2 * i + 1];
+            record.fds[2 * i] = -1;
+            record.fds[2 * i + 1] = -1;
+        }
+        out_conns[i] = conn_id;
+
+        var mixed = runtime.g_conn_owner_counter.fetchAdd(1, .monotonic) ^ 0x9E3779B97F4A7C15;
+        mixed ^= mixed >> 17;
+        mixed ^= mixed >> 31;
+        const conn_owner: u16 = @intCast(mixed % @as(u64, @intCast(@max(runtime.g_worker_count, 1))));
+
+        const c = std.heap.c_allocator.create(conn.Connection) catch unreachable;
+        var conn_installed = false;
+        errdefer if (!conn_installed) {
+            c.rx_descs.deinit(std.heap.c_allocator);
+            std.heap.c_allocator.destroy(c);
+        };
+        c.* = .{
+            .conn_id = conn_id,
+            .state = .connected,
+            .rx_eventfd = rx_fd,
+            .tx_eventfd = tx_fd,
+            .partial_desc = null,
+            .rx_descs = std.ArrayList(ShmDescriptor).initCapacity(std.heap.c_allocator, 0) catch unreachable,
+            .mutex = .{},
+            .ipc_owned = true,
+            .owner_worker_id = conn_owner,
+        };
+        if (!is_shared_channel) {
+            if (rx_fd < 0 or tx_fd < 0) {
+                std.log.warn("ZLCORE acceptBatch: missing eventfds for conn_id={} rx_fd={} tx_fd={}", .{ conn_id, rx_fd, tx_fd });
+            } else {
+                worker_epoll.connEpollAddOwner(conn_owner, rx_fd, std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP) catch |err| {
+                    _ = std.os.linux.close(rx_fd);
+                    _ = std.os.linux.close(tx_fd);
+                    rx_fd = -1;
+                    tx_fd = -1;
+                    return err;
+                };
+            }
+        }
+        try conn.putConn(conn_id, c);
+        conn_installed = true;
+        rx_fd = -1;
+        tx_fd = -1;
+        installed += 1;
+        if (pending_rx.hasPendingRx(conn_id)) {
+            pending_rx.replayPendingRxForConn(conn_id);
+        }
+    }
+    return count;
+}
+
+/// 在指定 accept 连接上执行一次批量 accept IPC，返回原始 IpcRecord（调用方负责 closeFds）。
+fn issueAcceptBatch(req: AcceptBatchReq) !ipc.IpcRecord {
+    var c = pickAcceptConn();
+    return issueAcceptBatchOnConn(c, req) catch |err| {
+        // P0-PERF 2026-09-01: 锁被其他 worker 持有（并发 accept 池忙）时
+        // 快速失败，不自旋。daemon 在 batch 处理后若仍有 pending 会 re-notify，
+        // app 下轮 waitOn 会再次尝试，不会丢连接。
+        if (err == error.WouldBlock) return err;
+        if (c != &ipc.ipc_connections[0]) {
+            invalidateAcceptConnection(c);
+            c = &ipc.ipc_connections[0];
+            return issueAcceptBatchOnConn(c, req) catch return err;
+        }
+        return err;
+    };
+}
+
+fn issueAcceptBatchOnConn(c: *ipc.IpcConnection, req: AcceptBatchReq) !ipc.IpcRecord {
+    if (!ipc.ipc_connected or c.uds_fd < 0) return error.NotConnected;
+    if (c.backend_epoll_fd < 0 or c.uds_fd == ipc.uds_fd) {
+        return issueAcceptBatchMain(req);
+    }
+    // P0-PERF 2026-09-01: tryLock 而非阻塞 lock。8 worker 抢 3-4 个 accept
+    // IPC 连接锁时，阻塞自旋曾占 ~48% CPU（perf 实测 Mutex.lock）。批量 accept
+    // 一次取多个连接，单 worker 即可排空 listener，其他 worker 快速失败即可。
+    if (!c.mutex.tryLock()) return error.WouldBlock;
+    defer c.mutex.unlock();
+
+    var pending = PendingCommand{ .expected_type = .accept_conn_batch };
+    ipc.sendIpcRecord(c.uds_fd, .accept_conn_batch, std.mem.asBytes(&req)) catch |err| {
+        if (err == error.SendFailed) {
+            std.log.warn("issueAcceptBatchOnConn: send failed (EPIPE?): {any}", .{err});
+        }
+        if (err == error.Eof or err == error.ReceiveFailed or err == error.SendFailed or err == error.IpcWaitFailed) {
+            invalidateAcceptConnection(c);
+        }
+        return err;
+    };
+    waitForIpcResponseOnConn(c, &pending) catch |err| {
+        if (err == error.Eof) {
+            std.log.warn("issueAcceptBatchOnConn: received EOF on accept connection", .{});
+        }
+        if (err == error.Eof or err == error.ReceiveFailed or err == error.SendFailed or err == error.IpcWaitFailed) {
+            invalidateAcceptConnection(c);
+        }
+        return err;
+    };
+    const record = pending.response orelse return error.MissingResponse;
+    pending.response = null;
+    return record;
+}
+
+/// 主 UDS 连接上的批量 accept（并发 accept 池不可用时的兜底路径）。
+fn issueAcceptBatchMain(req: AcceptBatchReq) !ipc.IpcRecord {
+    if (!ipc.ipc_connected or !isUdsFd(ipc.uds_fd) or in_flight_command != null) return error.NotConnected;
+    var pending = PendingCommand{ .expected_type = .accept_conn_batch };
+    in_flight_command = &pending;
+    defer {
+        if (pending.response) |*record| record.closeFds();
+        in_flight_command = null;
+    }
+    ipc.sendIpcRecord(ipc.uds_fd, .accept_conn_batch, std.mem.asBytes(&req)) catch |err| {
+        if (err == error.SendFailed) {
+            std.log.warn("issueAcceptBatchMain: send failed (EPIPE?), closing UDS connection: {any}", .{err});
+            closeIpcConnection();
+        }
+        return err;
+    };
+    waitForIpcResponse(&pending) catch |err| {
+        if (err == error.Eof) {
+            std.log.warn("issueAcceptBatchMain: received EOF, closing UDS connection", .{});
+            closeIpcConnection();
+        }
+        return err;
+    };
+    const record = pending.response orelse return error.MissingResponse;
+    pending.response = null;
+    return record;
+}
+
+pub fn connect(host: []const u8, port: u16) !u64 {
+    initRuntime();
+
+    const ip = try resolveHost(host);
+
+    runtime.lockControlMutex("connect");
+    defer runtime.control_mutex.unlock();
+    const req = ConnectReq{ .remote_ip = ip, .remote_port = port };
+    var rx_fd: i32 = -1;
+    var tx_fd: i32 = -1;
+    const resp = try issueIpcCommand(ipc.uds_fd, ConnectResp, .connect_req, req, &rx_fd, &tx_fd);
+    errdefer {
+        worker_epoll.connEpollDelOwner(0, rx_fd);
+        if (rx_fd >= 0) _ = std.os.linux.close(rx_fd);
+        if (tx_fd >= 0) _ = std.os.linux.close(tx_fd);
+    }
+
+    if (resp.status != 0) {
+        return mapIpcError(resp.status);
+    }
+
+    const c = std.heap.c_allocator.create(conn.Connection) catch unreachable;
+    var conn_installed = false;
+    errdefer if (!conn_installed) {
+        c.rx_descs.deinit(std.heap.c_allocator);
+        std.heap.c_allocator.destroy(c);
+    };
+    c.* = .{
+        .conn_id = resp.conn_id,
+        .state = .connecting,
+        .rx_eventfd = rx_fd,
+        .tx_eventfd = tx_fd,
+        .partial_desc = null,
+        .rx_descs = std.ArrayList(ShmDescriptor).initCapacity(std.heap.c_allocator, 0) catch unreachable,
+        .mutex = .{},
+        .ipc_owned = true,
+    };
+    if (rx_fd >= 0) try worker_epoll.connEpollAddOwner(0, rx_fd, std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP);
+    try conn.putConn(resp.conn_id, c);
+    conn_installed = true;
+    rx_fd = -1;
+    tx_fd = -1;
+
+    return resp.conn_id;
+}
+
+fn resolveHost(host: []const u8) !u32 {
+    const addr = try std.Io.net.Ip4Address.parse(host, 0);
+    return std.mem.readInt(u32, &addr.bytes, .big);
+}
+
+pub fn mapIpcError(status: i32) anyerror {
+    const err: zabi.Error = @enumFromInt(status);
+    return switch (err) {
+        .SUCCESS => unreachable,
+        .WOULD_BLOCK => error.WouldBlock,
+        .BAD_FD => error.BadFd,
+        .NO_MEMORY => error.OutOfMemory,
+        .INVALID => error.InvalidArgument,
+        .NOT_SUPPORTED => error.NotSupported,
+        .BACKEND_UNAVAILABLE => error.BackendUnavailable,
+        .UNKNOWN => error.Unknown,
+    };
+}
