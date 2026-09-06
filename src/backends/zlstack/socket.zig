@@ -272,6 +272,43 @@ fn ensureWorkerEpolls() void {
     }
 }
 
+/// 将 App 级共享 rx_eventfd 以 EPOLLEXCLUSIVE 注册到所有 Worker 的 epoll。
+/// 消除惊群，让任意空闲 Worker 唤醒并驱动共享 SHM RX ring。
+fn registerAppRxEventfdInWorkerEpolls() void {
+    if (ipc.app_rx_eventfd < 0) return;
+    const needed = @min(g_worker_states.len, @max(g_queue_count + g_worker_count, 32));
+    const EPOLLEXCLUSIVE: u32 = 1 << 28;
+    for (0..needed) |i| {
+        const ws = &g_worker_states[i];
+        if (ws.epoll_fd < 0) continue;
+        var event = std.os.linux.epoll_event{
+            .events = std.os.linux.EPOLL.IN | EPOLLEXCLUSIVE,
+            .data = .{ .fd = ipc.app_rx_eventfd },
+        };
+        _ = std.os.linux.syscall4(
+            std.os.linux.SYS.epoll_ctl,
+            @intCast(ws.epoll_fd),
+            std.os.linux.EPOLL.CTL_ADD,
+            @intCast(ipc.app_rx_eventfd),
+            @intFromPtr(&event),
+        );
+    }
+    if (ipc.backend_epoll_fd >= 0) {
+        var event = std.os.linux.epoll_event{
+            .events = std.os.linux.EPOLL.IN,
+            .data = .{ .fd = ipc.app_rx_eventfd },
+        };
+        _ = std.os.linux.syscall4(
+            std.os.linux.SYS.epoll_ctl,
+            @intCast(ipc.backend_epoll_fd),
+            std.os.linux.EPOLL.CTL_ADD,
+            @intCast(ipc.app_rx_eventfd),
+            @intFromPtr(&event),
+        );
+    }
+    std.log.info("registerAppRxEventfdInWorkerEpolls: registered app_rx_eventfd={} into {} worker epolls", .{ ipc.app_rx_eventfd, needed });
+}
+
 /// 目标 worker 的 epoll fd；未初始化（测试环境）时回退共享 backend_epoll_fd。
 inline fn epollFdForWorker(worker_id: u16) i32 {
     const actual_id = getActualWorkerId(worker_id);
@@ -509,7 +546,7 @@ fn registerAppOnFd(fd: i32, msg_type: IpcMsgType, pid: i32, worker_count: u32) !
         .pid = pid,
         .worker_count = worker_count,
     };
-    return issueIpcCommand(fd, RegisterAppResp, msg_type, req, null, null);
+    return issueIpcCommand(fd, RegisterAppResp, msg_type, req, &ipc.app_rx_eventfd, &ipc.app_tx_eventfd);
 }
 
 fn closeIpcConnection() void {
@@ -615,6 +652,8 @@ pub fn initRuntime() void {
         std.log.err("initRuntime: register app failed, status: {d}", .{resp.status});
         std.process.exit(1);
     }
+
+    registerAppRxEventfdInWorkerEpolls();
 
     std.log.info("initRuntime SUCCESS: uds_fd={} worker_count={} ipc_connections={}", .{ ipc.uds_fd, g_worker_count, ipc.ipc_connection_count });
 
@@ -1379,7 +1418,8 @@ pub fn acceptBatch(listener_id: u64, max_count: usize, out_conns: []u64) !usize 
     const resp: *align(1) const AcceptBatchResp = @ptrCast(record.payload[0..@sizeOf(AcceptBatchResp)].ptr);
     if (resp.status != 0) return mapIpcError(resp.status);
     const count: usize = @min(@as(usize, resp.count), @min(want, zabi.ipc.ACCEPT_BATCH_MAX));
-    if (record.fd_count != 2 * count) return error.InvalidResponse;
+    const is_shared_channel = (record.fd_count == 0 and ipc.app_rx_eventfd >= 0);
+    if (!is_shared_channel and record.fd_count != 2 * count) return error.InvalidResponse;
 
     var installed: usize = 0;
     errdefer {
@@ -1392,7 +1432,7 @@ pub fn acceptBatch(listener_id: u64, max_count: usize, out_conns: []u64) !usize 
                     connEpollDelOwner(c.owner_worker_id, c.rx_eventfd);
                     _ = std.os.linux.close(c.rx_eventfd);
                 }
-                if (c.tx_eventfd >= 0) _ = std.os.linux.close(c.tx_eventfd);
+                if (c.tx_eventfd >= 0 and c.tx_eventfd != ipc.app_tx_eventfd) _ = std.os.linux.close(c.tx_eventfd);
                 c.mutex.unlock();
                 _ = removeConn(out_conns[installed]);
                 std.heap.c_allocator.destroy(c);
@@ -1401,12 +1441,14 @@ pub fn acceptBatch(listener_id: u64, max_count: usize, out_conns: []u64) !usize 
     }
     for (0..count) |i| {
         const conn_id = resp.conn_ids[i];
-        // 转移 fd 所有权：从 record 摘除，避免 defer record.closeFds() 关闭
-        // 已交给 Connection 的 fd。
-        var rx_fd = record.fds[2 * i];
-        var tx_fd = record.fds[2 * i + 1];
-        record.fds[2 * i] = -1;
-        record.fds[2 * i + 1] = -1;
+        var rx_fd: i32 = -1;
+        var tx_fd: i32 = ipc.app_tx_eventfd;
+        if (!is_shared_channel) {
+            rx_fd = record.fds[2 * i];
+            tx_fd = record.fds[2 * i + 1];
+            record.fds[2 * i] = -1;
+            record.fds[2 * i + 1] = -1;
+        }
         out_conns[i] = conn_id;
 
         var mixed = g_conn_owner_counter.fetchAdd(1, .monotonic) ^ 0x9E3779B97F4A7C15;
@@ -1431,16 +1473,18 @@ pub fn acceptBatch(listener_id: u64, max_count: usize, out_conns: []u64) !usize 
             .ipc_owned = true,
             .owner_worker_id = conn_owner,
         };
-        if (rx_fd < 0 or tx_fd < 0) {
-            std.log.warn("ZLCORE acceptBatch: missing eventfds for conn_id={} rx_fd={} tx_fd={}", .{ conn_id, rx_fd, tx_fd });
-        } else {
-            connEpollAddOwner(conn_owner, rx_fd, std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP) catch |err| {
-                _ = std.os.linux.close(rx_fd);
-                _ = std.os.linux.close(tx_fd);
-                rx_fd = -1;
-                tx_fd = -1;
-                return err;
-            };
+        if (!is_shared_channel) {
+            if (rx_fd < 0 or tx_fd < 0) {
+                std.log.warn("ZLCORE acceptBatch: missing eventfds for conn_id={} rx_fd={} tx_fd={}", .{ conn_id, rx_fd, tx_fd });
+            } else {
+                connEpollAddOwner(conn_owner, rx_fd, std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP) catch |err| {
+                    _ = std.os.linux.close(rx_fd);
+                    _ = std.os.linux.close(tx_fd);
+                    rx_fd = -1;
+                    tx_fd = -1;
+                    return err;
+                };
+            }
         }
         try putConn(conn_id, conn);
         conn_installed = true;
@@ -1805,9 +1849,11 @@ pub fn close(conn_id: u64) !void {
         zlstack_ipc_close_conn(conn_id);
     }
 
-    connEpollDelOwner(owner, rx_fd);
-    if (rx_fd != -1) _ = std.os.linux.close(rx_fd);
-    if (tx_fd != -1) _ = std.os.linux.close(tx_fd);
+    if (rx_fd >= 0) {
+        connEpollDelOwner(owner, rx_fd);
+        _ = std.os.linux.close(rx_fd);
+    }
+    if (tx_fd >= 0 and tx_fd != ipc.app_tx_eventfd) _ = std.os.linux.close(tx_fd);
 
     // P0-PERF: 使用 head 索引遍历，避免 orderedRemove(0) 的 O(n²) 清理开销
     while (conn.rx_head < conn.rx_descs.items.len) {

@@ -52,6 +52,9 @@ pub var uds_fd: i32 = -1;
 pub var ipc_connected = false;
 pub var backend_epoll_fd: i32 = -1;
 pub var queue_eventfd: i32 = -1;
+/// App 级共享通知通道（替代逐连接 eventfd）。
+pub var app_rx_eventfd: i32 = -1;
+pub var app_tx_eventfd: i32 = -1;
 
 /// 多连接 IPC 池：每个连接独立处理 IPC 消息，实现并行 accept_conn 处理。
 pub var ipc_connections: [MAX_IPC_CONNECTIONS]IpcConnection = [_]IpcConnection{.{}} ** MAX_IPC_CONNECTIONS;
@@ -325,15 +328,24 @@ pub fn recvIpcRecordNonBlocking(fd: i32) !?IpcRecord {
 
     const expected_len = expectedResponseLen(record.header.msg_type) orelse return error.InvalidHeader;
     if (record.payload_len != expected_len) return error.InvalidHeader;
-    // 单条 accept_conn/connect_req 成功返回 2 个 fd；批量 accept 返回 2*count。
-    const expected_fds: u8 = switch (record.header.msg_type) {
-        .accept_conn, .connect_req => if (std.mem.readInt(i32, record.payload[0..@sizeOf(i32)], .little) == @intFromEnum(zabi.Error.SUCCESS)) 2 else 0,
-        .accept_conn_batch => if (std.mem.readInt(i32, record.payload[0..@sizeOf(i32)], .little) == @intFromEnum(zabi.Error.SUCCESS))
+    // 单条 accept_conn/connect_req 成功返回 2 个 fd；
+    // register_app 共享通道模式返回 2 个 fd（rx/tx eventfd），旧模式返回 0 个 fd；
+    // 批量 accept 在共享通道模式返回 0 个 fd，旧模式返回 2*count 个 fd。
+    if (record.header.msg_type == .register_app) {
+        if (record.fd_count != 2 and record.fd_count != 0) return error.UnexpectedFdCount;
+    } else if (record.header.msg_type == .accept_conn_batch) {
+        const is_success = std.mem.readInt(i32, record.payload[0..@sizeOf(i32)], .little) == @intFromEnum(zabi.Error.SUCCESS);
+        const legacy_expected: u8 = if (is_success)
             @intCast(2 * std.mem.readInt(u32, record.payload[@sizeOf(i32) .. @sizeOf(i32) + @sizeOf(u32)], .little))
         else
-            0,
-        else => 0,
-    };
-    if (record.fd_count != expected_fds) return error.UnexpectedFdCount;
+            0;
+        if (record.fd_count != 0 and record.fd_count != legacy_expected) return error.UnexpectedFdCount;
+    } else {
+        const expected_fds: u8 = switch (record.header.msg_type) {
+            .accept_conn, .connect_req => if (std.mem.readInt(i32, record.payload[0..@sizeOf(i32)], .little) == @intFromEnum(zabi.Error.SUCCESS)) 2 else 0,
+            else => 0,
+        };
+        if (record.fd_count != expected_fds) return error.UnexpectedFdCount;
+    }
     return record;
 }
