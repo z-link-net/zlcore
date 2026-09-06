@@ -235,7 +235,7 @@ var g_worker_states: [128]WorkerState = undefined;
 /// 每个 worker epoll 注册：自己的 queue_eventfd + 共享 uds_fd（控制面，
 /// pumpIpc 有 in_flight_command 原子保护多 worker 并发，保持行为与现状一致）。
 fn ensureWorkerEpolls() void {
-    const needed = @min(g_worker_states.len, g_queue_count + g_worker_count);
+    const needed = @min(g_worker_states.len, @max(g_queue_count + g_worker_count, 32));
     for (0..needed) |i| {
         const ws = &g_worker_states[i];
         const epoll_raw = std.os.linux.syscall1(std.os.linux.SYS.epoll_create1, 0);
@@ -946,7 +946,7 @@ fn queueAsyncEvent(record: *const ipc.IpcRecord) !void {
     // 彻底消除错位丢失。accept_ready 事件本身极轻量（listener_id 布尔信号），
     // 广播成本可忽略。
     var worker_id: usize = 0;
-    while (worker_id < @min(g_worker_states.len, g_worker_count)) : (worker_id += 1) {
+    while (worker_id < @min(g_worker_states.len, @max(g_worker_count, 16))) : (worker_id += 1) {
         enqueueLocalEvent(@intCast(worker_id), .{
             .typ = .accept_ready,
             .listener_id = event.handle,
@@ -1783,19 +1783,21 @@ pub fn releaseZcBuffer(handle: *anyopaque) void {
 }
 
 pub fn close(conn_id: u64) !void {
-    const conn = getConn(conn_id) orelse return error.BadFd;
+    const conn = removeConn(conn_id) orelse return error.BadFd;
 
     conn.mutex.lock();
-    if (conn.state == .closed) {
-        conn.mutex.unlock();
-        return;
-    }
     conn.state = .closed;
+    const rx_fd = conn.rx_eventfd;
+    const tx_fd = conn.tx_eventfd;
+    const owner = conn.owner_worker_id;
+    conn.rx_eventfd = -1;
+    conn.tx_eventfd = -1;
     conn.mutex.unlock();
 
     if (conn.ipc_owned) {
         // P0-性能: fire-and-forget close — 发送 close 请求但不等待响应。
         // 将 close 请求放入队列，由 waitOn/driveOnce 异步 flush，避免阻塞 worker。
+        // 即使对端已发 FIN (was_closed=true)，也通知 daemon 驱动本地状态机转为 CLOSED。
         pending_closes_mutex.lock();
         pending_closes.append(std.heap.c_allocator, conn_id) catch {};
         pending_closes_mutex.unlock();
@@ -1803,11 +1805,9 @@ pub fn close(conn_id: u64) !void {
         zlstack_ipc_close_conn(conn_id);
     }
 
-    _ = removeConn(conn_id);
-
-    connEpollDelOwner(conn.owner_worker_id, conn.rx_eventfd);
-    if (conn.rx_eventfd != -1) _ = std.os.linux.close(conn.rx_eventfd);
-    if (conn.tx_eventfd != -1) _ = std.os.linux.close(conn.tx_eventfd);
+    connEpollDelOwner(owner, rx_fd);
+    if (rx_fd != -1) _ = std.os.linux.close(rx_fd);
+    if (tx_fd != -1) _ = std.os.linux.close(tx_fd);
 
     // P0-PERF: 使用 head 索引遍历，避免 orderedRemove(0) 的 O(n²) 清理开销
     while (conn.rx_head < conn.rx_descs.items.len) {
