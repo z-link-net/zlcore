@@ -17,7 +17,56 @@ const ShmPoolHeader = extern struct {
     ring_mask: u32,
     alloc_lock: std.atomic.Value(bool) align(64),
     free_stack_top: u32,
+    // 必须与 zlstack-abi ShmPoolHeader 布局完全一致（append-only ABI）。
+    flags: std.atomic.Value(u32) align(64),
+    /// Task4: 睡眠 worker 计数（fetchAdd/fetchSub 语义），多 worker 共享
+    /// app SHM pool 时用计数保证任何睡眠 worker 都不会遗漏 eventfd 唤醒。
+    app_sleeping_count: std.atomic.Value(u32) align(64),
 };
+
+// 编译期强制：本地副本必须与 zlstack-abi 的 ShmPoolHeader 尺寸一致，
+// 否则 mmap 后 ring 偏移错位导致跨进程投递损坏。
+comptime {
+    std.debug.assert(@sizeOf(ShmPoolHeader) == @sizeOf(zabi.shm_pool.ShmPoolHeader));
+}
+
+pub const SHM_FLAG_APP_SLEEPING: u32 = 1 << 0;
+pub const SHM_FLAG_DAEMON_SLEEPING: u32 = 1 << 1;
+
+/// P1-PERF 2026-09-08: need_wakeup 状态操作。
+/// 每个 app worker 进入 epoll_wait 睡眠前置位（fetchAdd），醒来后清除
+/// （fetchSub）。daemon 投递前读 app_sleeping_count：为 0 表示全部 worker
+/// 忙轮询，可跳过 write(eventfd)（零内核调用）。
+pub fn markAppSleeping() void {
+    if (g_pool_header) |header| {
+        _ = header.app_sleeping_count.fetchAdd(1, .release);
+    }
+}
+
+pub fn clearAppSleeping() void {
+    if (g_pool_header) |header| {
+        _ = header.app_sleeping_count.fetchSub(1, .release);
+    }
+}
+
+/// daemon 侧使用：返回 app 是否处于睡眠（需要 eventfd 唤醒）。
+/// 任何 worker 睡眠（计数>0）都返回 true，确保事件不遗漏。
+pub fn appIsSleeping() bool {
+    if (g_pool_header) |header| {
+        return header.app_sleeping_count.load(.acquire) != 0;
+    }
+    return true; // header 未映射时保守视为睡眠，确保唤醒
+}
+
+/// 应用侧双检：睡眠前置位后再次确认 RX 环无包才真正入睡。
+/// 返回 true 表示环上仍有待消费数据（不应入睡）。
+pub fn rxRingHasPending() bool {
+    if (g_rx_ring == null or g_pool_header == null) return false;
+    const header = g_pool_header.?;
+    const w = header.rx_write_index.load(.acquire);
+    const r = header.rx_read_index.load(.acquire);
+    return w != r;
+}
 
 pub const ShmSlot = extern struct {
     sequence: std.atomic.Value(u64) align(64),

@@ -6,6 +6,7 @@ const stats = @import("stats.zig");
 const pending_rx = @import("pending_rx.zig");
 
 const CloseConnReq = zabi.ipc.CloseConnReq;
+const CloseBatchReq = zabi.ipc.CloseBatchReq;
 
 var pending_closes_mutex = Mutex{};
 var pending_closes = std.ArrayList(u64).empty;
@@ -18,26 +19,43 @@ pub fn flushPendingCloses() void {
 
     var i: usize = 0;
     const conn_count = if (ipc.ipc_connection_count > 0) ipc.ipc_connection_count else 1;
+    var conn_idx: usize = 0;
     var blocked_count: usize = 0;
     while (i < pending_closes.items.len) {
-        // P0-PERF 2026-08-21: 一条 UDS fd 打满不应阻塞其它 fd 上的 close。
-        // 只有所有 fd 都 WouldBlock 才让整个队列暂停，否则其余 close 照发，
-        // 避免 close_conn 永不到 daemon 导致 est_live 无限累积。
-        const conn_idx = i % conn_count;
-        const target_fd = if (ipc.ipc_connections[conn_idx].uds_fd >= 0) ipc.ipc_connections[conn_idx].uds_fd else ipc.uds_fd;
-        const req = CloseConnReq{ .conn_id = pending_closes.items[i] };
-        if (ipc.sendIpcRecord(target_fd, .close_conn, std.mem.asBytes(&req))) {
-            i += 1;
+        // P0-PERF 2026-09-08: 批量断连。每次从队列取出至多 CLOSE_BATCH_MAX
+        // 个 conn_id，组装单条 CloseBatchReq 单次 sendIpcRecord，替代 FIN 洪峰
+        // 下逐连接 close_conn 的 N 次 sendmsg + N 次 UDS 往返（UDS 拥塞根因）。
+        // close_conn=5 单发接口仍保留，供旧版/非批处理客户端向后兼容。
+        const target_idx = conn_idx % conn_count;
+        const target_fd = if (ipc.ipc_connections[target_idx].uds_fd >= 0) ipc.ipc_connections[target_idx].uds_fd else ipc.uds_fd;
+        const remaining = pending_closes.items.len - i;
+        const batch_size: usize = @min(remaining, zabi.ipc.CLOSE_BATCH_MAX);
+        var batch = CloseBatchReq{
+            .count = @intCast(batch_size),
+            .reserved = 0,
+            .conn_ids = [_]u64{0} ** zabi.ipc.CLOSE_BATCH_MAX,
+        };
+        for (0..batch_size) |k| {
+            batch.conn_ids[k] = pending_closes.items[i + k];
+        }
+        if (ipc.sendIpcRecord(target_fd, .close_conn_batch, std.mem.asBytes(&batch))) {
+            i += batch_size;
+            blocked_count = 0;
+            conn_idx +%= 1;
             _ = stats.g_ipc_close_calls.fetchAdd(1, .monotonic);
         } else |err| {
             if (err == error.WouldBlock) {
                 blocked_count += 1;
+                conn_idx +%= 1;
                 if (blocked_count >= conn_count) {
-                    break; // every UDS fd is full; nothing more we can do this pass
+                    // 所有 UDS fd 均满，保留当前未发送的批次（不推进 i），待下轮 flush 重试
+                    break;
                 }
-                i += 1; // skip this conn; try the next fd later in the loop
+                // 尝试下一个 UDS fd 发送同一批次
             } else {
-                i += 1; // permanent error: drop this conn's close request
+                // 永久性错误（如 BrokenPipe）：丢弃此批次避免死循环
+                i += batch_size;
+                conn_idx +%= 1;
             }
         }
     }

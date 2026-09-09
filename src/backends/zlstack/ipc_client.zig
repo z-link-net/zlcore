@@ -227,9 +227,11 @@ pub fn pumpIpc() !bool {
             };
             continue;
         }
-        if (record.header.msg_type == .close_conn and (in_flight_command == null or in_flight_command.?.expected_type != .close_conn)) {
-            record.closeFds();
-            continue;
+        if (record.header.msg_type == .close_conn or record.header.msg_type == .close_conn_batch) {
+            if (in_flight_command == null or (in_flight_command.?.expected_type != .close_conn and in_flight_command.?.expected_type != .close_conn_batch)) {
+                record.closeFds();
+                continue;
+            }
         }
         const pending = in_flight_command orelse {
             std.log.warn("pumpIpc: in_flight_command is null, discarding msg_type={any}", .{record.header.msg_type});
@@ -263,9 +265,11 @@ fn pumpIpcOnConn(c: *ipc.IpcConnection, pending: *PendingCommand) !bool {
             };
             continue;
         }
-        if (record.header.msg_type == .close_conn and pending.expected_type != .close_conn) {
-            record.closeFds();
-            continue;
+        if (record.header.msg_type == .close_conn or record.header.msg_type == .close_conn_batch) {
+            if (pending.expected_type != .close_conn and pending.expected_type != .close_conn_batch) {
+                record.closeFds();
+                continue;
+            }
         }
         if (record.header.msg_type != pending.expected_type or pending.response != null) {
             std.log.warn("pumpIpcOnConn: discarding stale/mismatched msg: got={any} expected={any}", .{ record.header.msg_type, pending.expected_type });

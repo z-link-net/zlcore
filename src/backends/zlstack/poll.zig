@@ -9,6 +9,7 @@ const event_queue = @import("event_queue.zig");
 const close_queue = @import("close_queue.zig");
 const ffi = @import("ffi.zig");
 const socket_traits = @import("../../traits/socket.zig");
+const shm = @import("shm.zig");
 
 const SocketEvent = socket_traits.SocketEvent;
 
@@ -22,6 +23,28 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     defer ws.wait_mutex.unlock();
 
     _ = stats.g_poll_calls.fetchAdd(1, .monotonic);
+
+    // P1-PERF 2026-09-08 (Task4): need_wakeup 闭环。
+    // daemon 投递 desc 前检查此标志：app 忙于轮询（未置位）时跳过
+    // write(eventfd)，消除高吞吐下每次投递的一次内核 write。
+    // 睡眠协议（标准 need_wakeup 双检）：
+    //   1. timeout>0（即将阻塞）才置位，wait(0) 预检不置位，避免瞬时标记；
+    //   2. 置位后双检 RX 环，环上有已 commit 数据则跳过 epoll_wait 直接
+    //      drain（消除丢唤醒窗口）；
+    //   3. epoll_wait 返回后立即清除标志，恢复 daemon 跳过 eventfd 写。
+    var sleeping_marked = false;
+    if (timeout_ms != 0) {
+        shm.markAppSleeping();
+        sleeping_marked = true;
+        if (shm.rxRingHasPending()) {
+            // 环上已有未消费数据，不进入内核睡眠，直接走下方 drain 路径。
+            sleeping_marked = false;
+            shm.clearAppSleeping();
+            _ = event_queue.drainRxRing();
+            close_queue.flushPendingCloses();
+            return 0;
+        }
+    }
 
     // P1-PERF: 使用每 worker 独立 epoll（未初始化时回退共享 backend epoll）。
     const epoll_fd = if (ws.epoll_fd >= 0) ws.epoll_fd else ipc.backend_epoll_fd;
@@ -42,8 +65,12 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
         @intCast(epoll_fd),
         @intFromPtr(&ws.events),
         ws.events.len,
-        @intCast(@max(timeout_ms, 0)),
+        @as(usize, @bitCast(@as(isize, timeout_ms))),
     );
+    if (sleeping_marked) {
+        shm.clearAppSleeping();
+        sleeping_marked = false;
+    }
     if (do_poll_profile) {
         var ts_end: std.os.linux.timespec = undefined;
         _ = std.os.linux.clock_gettime(.MONOTONIC, &ts_end);
