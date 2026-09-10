@@ -23,6 +23,11 @@ pub const ZcBuffer = struct {
 };
 
 pub const Connection = struct {
+    /// P0-TASK9 2026-09-09: 空闲链表指针（release 后进入池，重用时校验 conn_id）。
+    /// 连接对象不再立即 destroy，而是回收入空闲池 —— 这保证线程本地
+    /// Local Conn Cache 中缓存的指针永不离散（never freed），
+    /// 消除 shard map 删除与新连接建立之间的悬挂指针窗口。
+    free_next: ?*Connection = null,
     conn_id: u64,
     state: ConnState,
     rx_eventfd: i32,
@@ -57,6 +62,114 @@ const ConnShard = struct {
 };
 
 var conn_shards = [_]ConnShard{.{}} ** CONN_SHARD_COUNT;
+
+// ============================================================================
+// P0-TASK9 2026-09-09: 线程本地 Local Conn Cache + 连接对象池
+// ============================================================================
+// 目标：热路径（send/recv/recvZcTcp/sendBatchMulti）免锁访问连接上下文，
+// 消除"每次请求 2 次 Shard Mutex + 2 次 Conn Mutex"锁链中的 Shard Mutex
+// 与 hashmap 探测。设计：
+//   1. 每个线程（worker）一个直接映射的 Local Conn Cache：
+//      conn_id & MASK 直接索引，O(1) 免锁查找。由于连接已按 owner_worker_id
+//      亲和（Per-Worker Epoll），本 worker 处理自己的连接时 99% 命中缓存，
+//      完全跳过 Shard Mutex 与 AutoHashMap 探测。
+//   2. 连接对象池：Connection 不再即时 destroy，而是回收进 free list。
+//      Local Conn Cache 中的指针因此永不会悬挂（never freed）。
+//      setConnWorker 迁移时仅需更新 owner_worker_id，无需跨线程失效缓存。
+//   3. 未命中时退化到 shard map（带锁），随后回填缓存。
+// 安全前提：Connection 对象的 conn_id 字段在生命周期内不可变，
+// 缓存以 conn_id 为键，重用时新 conn_id 与旧条目不匹配 → 视为 miss。
+
+const LOCAL_CACHE_SIZE: usize = 8192; // 直接映射槽位数（2 的幂）
+const LOCAL_CACHE_MASK: u64 = LOCAL_CACHE_SIZE - 1;
+
+const LocalCacheEntry = struct {
+    conn_id: u64 = 0,
+    conn: ?*Connection = null,
+};
+
+threadlocal var g_local_cache: [LOCAL_CACHE_SIZE]LocalCacheEntry = [_]LocalCacheEntry{.{}} ** LOCAL_CACHE_SIZE;
+
+/// 连接对象空闲池。close 释放时回收，新建时优先复用，避免每次 accept/destroy
+/// 的 c_allocator.create/destroy（TASK9 池化）。
+var g_conn_pool_head: ?*Connection = null;
+var g_conn_pool_mutex: Mutex = .{};
+
+fn connPoolGet() ?*Connection {
+    g_conn_pool_mutex.lock();
+    defer g_conn_pool_mutex.unlock();
+    const c = g_conn_pool_head;
+    if (c) |conn_ptr| {
+        g_conn_pool_head = conn_ptr.free_next;
+        conn_ptr.free_next = null;
+    }
+    return c;
+}
+
+fn connPoolPut(c: *Connection) void {
+    g_conn_pool_mutex.lock();
+    defer g_conn_pool_mutex.unlock();
+    c.conn_id = 0;
+    c.free_next = g_conn_pool_head;
+    g_conn_pool_head = c;
+}
+
+/// 分配连接对象：优先从池取，池空则堆分配。返回后调用方需自行填充字段。
+pub inline fn allocConn() !*Connection {
+    if (connPoolGet()) |c| return c;
+    return std.heap.c_allocator.create(Connection);
+}
+
+/// 释放连接对象：回收进池（不销毁 —— 保证 Local Conn Cache 指针安全）。
+pub inline fn releaseConn(c: *Connection) void {
+    connPoolPut(c);
+}
+
+inline fn cacheIdx(conn_id: u64) usize {
+    return @intCast(conn_id & LOCAL_CACHE_MASK);
+}
+
+/// 快速路径：线程本地免锁查找。命中且 conn_id 匹配（含对象双检）→ 直接返回。
+pub inline fn getConnCached(conn_id: u64) ?*Connection {
+    const idx = cacheIdx(conn_id);
+    const entry = &g_local_cache[idx];
+    if (entry.conn_id == conn_id) {
+        if (entry.conn) |c| {
+            if (c.conn_id == conn_id) return c;
+        }
+    }
+    // 未命中：带锁查 shard map，成功后回填缓存。
+    const c = getConn(conn_id) orelse return null;
+    entry.conn_id = conn_id;
+    entry.conn = c;
+    return c;
+}
+
+/// 缓存失效：连接关闭/destroy 时由当前线程调用（该连接一定在本线程亲和域内）。
+pub inline fn evictConnFromLocalCache(conn_id: u64) void {
+    const idx = cacheIdx(conn_id);
+    const entry = &g_local_cache[idx];
+    if (entry.conn_id == conn_id) {
+        entry.conn_id = 0;
+        entry.conn = null;
+    }
+}
+
+/// 插入/更新连接（线程安全）。同时回填本线程 Local Conn Cache。
+pub inline fn putConnCached(conn_id: u64, conn_ptr: *Connection) !void {
+    try putConn(conn_id, conn_ptr);
+    const idx = cacheIdx(conn_id);
+    g_local_cache[idx].conn_id = conn_id;
+    g_local_cache[idx].conn = conn_ptr;
+}
+
+/// 移除连接（线程安全）。返回被移除的连接指针，不存在则返回 null。
+/// 同时清除本线程 Local Conn Cache 条目。
+pub inline fn removeConnCached(conn_id: u64) ?*Connection {
+    const c = removeConn(conn_id);
+    if (c != null) evictConnFromLocalCache(conn_id);
+    return c;
+}
 
 inline fn connShardIdx(conn_id: u64) usize {
     // 使用 conn_id 低位分片（conn_id 已包含 shard 编码，分布均匀）

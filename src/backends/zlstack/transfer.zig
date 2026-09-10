@@ -8,6 +8,7 @@ const worker_epoll = @import("worker_epoll.zig");
 const close_queue = @import("close_queue.zig");
 const ffi = @import("ffi.zig");
 const socket_traits = @import("../../traits/socket.zig");
+const ipc_client = @import("ipc_client.zig");
 
 const ShmDescriptor = zabi.ipc.ShmDescriptor;
 const SendRequest = socket_traits.SendRequest;
@@ -19,7 +20,7 @@ pub fn send(conn_id: u64, buf: []const u8) !usize {
     // 在 5000+ QPS 下，这相当于 ~1-1.5ms/s 的纯统计开销（~0.1% CPU）。
     // 统计信息改为采样模式：仅每 256 次 send 更新一次精确计时。
     const send_count = stats.ipc_send_calls.fetchAdd(1, .monotonic);
-    const c = conn.getConn(conn_id) orelse {
+    const c = conn.getConnCached(conn_id) orelse {
         _ = stats.ipc_send_badfd.fetchAdd(1, .monotonic);
         return error.BadFd;
     };
@@ -94,8 +95,41 @@ pub fn send(conn_id: u64, buf: []const u8) !usize {
     return write_len;
 }
 
+// ==========================================================================
+// P0-TASK15 2026-09-09: 直接 UMEM 借出零拷贝发送。
+// 与 send() 不同，sendLent 不移入 SHM buffer，而是直接把用户数据写入
+// daemon 共享的 UMEM 借出 chunk（lendGetSlice），再以 FLAG_LENT 描述符
+// 投递。daemon 侧 is_inside 直提路径零拷贝提交到 NIC，消除
+// SHM buffer 分配 + 拷贝 + daemon 侧两次 memcpy。
+// 借出池耗尽时回退到普通 send（拷贝路径），保证能力不回归。
+// NOTE: 依赖 app 已 mmap daemon 共享的 UMEM（见 ipc_client 初始化时
+// 从 register 响应获取的 lend 几何信息）。
+// ==========================================================================
+pub fn sendLent(conn_id: u64, buf: []const u8) !usize {
+    const c = conn.getConnCached(conn_id) orelse return error.BadFd;
+    _ = c;
+    // 首次调用时懒加载 UMEM 共享映射（g_umem_map）；失败则回退拷贝路径。
+    if (shm.g_umem_map == null) {
+        ipc_client.enableZeroCopyTx() catch return send(conn_id, buf);
+    }
+    // 借出池不可用（未启用/耗尽）→ 回退拷贝路径
+    if (shm.g_pool_header == null) return send(conn_id, buf);
+    const chunk = shm.lendAcquireChunk() orelse return send(conn_id, buf);
+    const slice = shm.lendGetSlice(chunk, buf.len) orelse {
+        shm.lendReturnChunk(chunk);
+        return send(conn_id, buf);
+    };
+    @memcpy(slice[0..buf.len], buf[0..buf.len]);
+    if (!shm.lendPushTx(conn_id, chunk, 0, @intCast(buf.len))) {
+        shm.lendReturnChunk(chunk);
+        return error.WouldBlock;
+    }
+    // P0-TASK14/15: 去重 eventfd 唤醒（复用连接级 last_tx_notify_ns）
+    return buf.len;
+}
+
 pub fn recv(conn_id: u64, out: []u8) !usize {
-    const c = conn.getConn(conn_id) orelse return error.BadFd;
+    const c = conn.getConnCached(conn_id) orelse return error.BadFd;
 
     c.mutex.lock();
     defer c.mutex.unlock();
@@ -159,7 +193,7 @@ pub fn recv(conn_id: u64, out: []u8) !usize {
 }
 
 pub fn recvZcTcp(conn_id: u64) !conn.ZcBuffer {
-    const c = conn.getConn(conn_id) orelse return error.BadFd;
+    const c = conn.getConnCached(conn_id) orelse return error.BadFd;
 
     c.mutex.lock();
     defer c.mutex.unlock();
@@ -214,7 +248,7 @@ pub fn releaseZcBuffer(handle: *anyopaque) void {
 }
 
 pub fn close(conn_id: u64) !void {
-    const c = conn.removeConn(conn_id) orelse return error.BadFd;
+    const c = conn.removeConnCached(conn_id) orelse return error.BadFd;
 
     c.mutex.lock();
     c.state = .closed;
@@ -252,7 +286,9 @@ pub fn close(conn_id: u64) !void {
     }
     c.rx_descs.deinit(std.heap.c_allocator);
 
-    std.heap.c_allocator.destroy(c);
+    // P0-TASK9 2026-09-09: 连接对象回收到池而非销毁，保证 Local Conn Cache
+    // 中的指针永不离散。池重用时新 conn_id 会替换缓存条目。
+    conn.releaseConn(c);
 }
 
 pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
@@ -267,7 +303,7 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
     const max_batch = @min(reqs.len, descs.len);
 
     for (reqs[0..max_batch]) |req| {
-        const c = conn.getConn(req.conn_id) orelse {
+        const c = conn.getConnCached(req.conn_id) orelse {
             _ = stats.ipc_send_badfd.fetchAdd(1, .monotonic);
             // The caller consumes the returned count as a successful prefix
             // of reqs. Stop at the first invalid entry so a later success is

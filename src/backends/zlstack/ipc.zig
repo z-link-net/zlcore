@@ -227,6 +227,7 @@ fn decodeIpcMsgType(raw: u8) ?zabi.ipc.IpcMsgType {
         @intFromEnum(zabi.ipc.IpcMsgType.bind_udp_port) => .bind_udp_port,
         @intFromEnum(zabi.ipc.IpcMsgType.register_worker) => .register_worker,
         @intFromEnum(zabi.ipc.IpcMsgType.handoff_takeover) => .handoff_takeover,
+        @intFromEnum(zabi.ipc.IpcMsgType.share_umem) => .share_umem,
         else => null,
     };
 }
@@ -243,6 +244,7 @@ fn expectedResponseLen(msg_type: zabi.ipc.IpcMsgType) ?usize {
         .register_worker => @sizeOf(zabi.ipc.RegisterWorkerResp),
         .async_event => @sizeOf(zabi.ipc.AsyncEvent),
         .handoff_takeover => @sizeOf(zabi.ipc.HandoffTakeoverResp),
+        .share_umem => @sizeOf(zabi.ipc.ShareUmemResp),
         .register_async => null,
     };
 }
@@ -335,6 +337,9 @@ pub fn recvIpcRecordNonBlocking(fd: i32) !?IpcRecord {
     // 批量 accept 在共享通道模式返回 0 个 fd，旧模式返回 2*count 个 fd。
     if (record.header.msg_type == .register_app) {
         if (record.fd_count != 2 and record.fd_count != 0) return error.UnexpectedFdCount;
+    } else if (record.header.msg_type == .share_umem) {
+        // P0-TASK15: 成功时 1 个 UMEM memfd，失败时 0 个。
+        if (record.fd_count > 1) return error.UnexpectedFdCount;
     } else if (record.header.msg_type == .accept_conn_batch) {
         const is_success = std.mem.readInt(i32, record.payload[0..@sizeOf(i32)], .little) == @intFromEnum(zabi.Error.SUCCESS);
         const legacy_expected: u8 = if (is_success)

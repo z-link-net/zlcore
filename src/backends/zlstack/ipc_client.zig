@@ -186,12 +186,14 @@ pub fn initRuntime() void {
 
     const ref_counts_offset = tx_ring_offset + ring_capacity * @sizeOf(shm.ShmSlot);
     const free_stack_offset = ref_counts_offset + buffer_count * @sizeOf(std.atomic.Value(u32));
-    const buffers_offset = free_stack_offset + buffer_count * @sizeOf(u32);
+    const lend_stack_offset = free_stack_offset + buffer_count * @sizeOf(u32);
+    const buffers_offset = lend_stack_offset + buffer_count * @sizeOf(u64);
 
     shm.g_rx_ring = @as([*]shm.ShmSlot, @ptrFromInt(base_addr + rx_ring_offset));
     shm.g_tx_ring = @as([*]shm.ShmSlot, @ptrFromInt(base_addr + tx_ring_offset));
     shm.g_ref_counts = @as([*]std.atomic.Value(u32), @ptrFromInt(base_addr + ref_counts_offset));
     shm.g_free_stack = @as([*]u32, @ptrFromInt(base_addr + free_stack_offset));
+    shm.g_lend_stack = @as([*]u64, @ptrFromInt(base_addr + lend_stack_offset))[0..buffer_count];
     shm.g_buffers = @as([*]u8, @ptrFromInt(base_addr + buffers_offset));
     shm.g_buffer_count = buffer_count;
     shm.g_buffer_size = shm.g_pool_header.?.buffer_size;
@@ -489,6 +491,62 @@ pub fn testFinishIpcPump() void {
     ipc.ipc_connected = false;
 }
 
+/// P0-TASK15: 请求 daemon 共享 UMEM memfd，mmap 后供直接 UMEM 借出零拷贝 TX。
+/// 幂等：已映射则直接返回。失败（UMEM 未就绪/借出池禁用/无 memfd）返回错误，
+/// sendLent 据此回退拷贝路径。必须在数据面就绪（bind 完成）后调用。
+pub fn enableZeroCopyTx() !void {
+    if (shm.g_umem_map != null) return;
+    if (!ipc.ipc_connected or ipc.uds_fd < 0) return error.NotConnected;
+
+    runtime.lockControlMutex("enableZeroCopyTx");
+    defer runtime.control_mutex.unlock();
+
+    if (shm.g_umem_map != null) return;
+    const msg_type = zabi.ipc.IpcMsgType.share_umem;
+    const req = zabi.ipc.ShareUmemReq{};
+    var pending = PendingCommand{ .expected_type = msg_type };
+    in_flight_command = &pending;
+    defer {
+        if (pending.response) |*record| record.closeFds();
+        in_flight_command = null;
+    }
+    try ipc.sendIpcRecord(ipc.uds_fd, msg_type, std.mem.asBytes(&req));
+    try waitForIpcResponse(&pending);
+    var record = pending.response orelse return error.MissingResponse;
+    pending.response = null;
+    defer record.closeFds();
+
+    if (record.payload_len != @sizeOf(zabi.ipc.ShareUmemResp)) return error.InvalidResponse;
+    const resp: *align(1) const zabi.ipc.ShareUmemResp = @ptrCast(record.payload[0..@sizeOf(zabi.ipc.ShareUmemResp)].ptr);
+    if (resp.status != @intFromEnum(zabi.Error.SUCCESS)) return error.BackendUnavailable;
+    if (record.fd_count != 1) return error.BackendUnavailable;
+    const umem_fd = record.fds[0];
+    record.fd_count = 0;
+
+    const mmap_ptr = std.posix.mmap(
+        null,
+        @intCast(resp.umem_size),
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .SHARED },
+        umem_fd,
+        0,
+    ) catch |err| {
+        _ = std.os.linux.close(umem_fd);
+        return err;
+    };
+    _ = std.os.linux.close(umem_fd);
+
+    shm.g_umem_map = @ptrCast(mmap_ptr.ptr);
+    shm.g_umem_chunk_size = resp.umem_chunk_size;
+    if (shm.g_pool_header) |header| {
+        shm.g_lend_chunk_base = header.lend_chunk_base;
+        shm.g_lend_chunk_count = header.lend_chunk_count;
+    }
+    std.log.info("enableZeroCopyTx: UMEM mapped size={} chunk_size={} lend_base={} lend_count={}", .{
+        resp.umem_size, resp.umem_chunk_size, shm.g_lend_chunk_base, shm.g_lend_chunk_count,
+    });
+}
+
 pub fn registerWorker(config: WorkerConfig) !u32 {
     runtime.lockControlMutex("registerWorker");
     defer runtime.control_mutex.unlock();
@@ -547,7 +605,7 @@ pub fn listen(port: u16) !u64 {
         .mutex = .{},
         .ipc_owned = true,
     };
-    try conn.putConn(resp.listener_id, c);
+    try conn.putConnCached(resp.listener_id, c);
     return resp.listener_id;
 }
 
@@ -631,7 +689,7 @@ pub fn acceptOn(listener_id: u64, _worker_id: u16) !u64 {
     var conn_installed = false;
     errdefer if (!conn_installed) {
         c.rx_descs.deinit(std.heap.c_allocator);
-        std.heap.c_allocator.destroy(c);
+        conn.releaseConn(c);
     };
     c.* = .{
         .conn_id = resp.conn_id,
@@ -655,7 +713,7 @@ pub fn acceptOn(listener_id: u64, _worker_id: u16) !u64 {
             return err;
         };
     }
-    try conn.putConn(resp.conn_id, c);
+    try conn.putConnCached(resp.conn_id, c);
     conn_installed = true;
     rx_fd = -1;
     tx_fd = -1;
@@ -694,8 +752,8 @@ pub fn acceptBatch(listener_id: u64, max_count: usize, out_conns: []u64) !usize 
                 }
                 if (c.tx_eventfd >= 0 and c.tx_eventfd != ipc.app_tx_eventfd) _ = std.os.linux.close(c.tx_eventfd);
                 c.mutex.unlock();
-                _ = conn.removeConn(out_conns[installed]);
-                std.heap.c_allocator.destroy(c);
+                _ = conn.removeConnCached(out_conns[installed]);
+                conn.releaseConn(c);
             }
         }
     }
@@ -720,7 +778,7 @@ pub fn acceptBatch(listener_id: u64, max_count: usize, out_conns: []u64) !usize 
         var conn_installed = false;
         errdefer if (!conn_installed) {
             c.rx_descs.deinit(std.heap.c_allocator);
-            std.heap.c_allocator.destroy(c);
+            conn.releaseConn(c);
         };
         c.* = .{
             .conn_id = conn_id,
@@ -746,7 +804,7 @@ pub fn acceptBatch(listener_id: u64, max_count: usize, out_conns: []u64) !usize 
                 };
             }
         }
-        try conn.putConn(conn_id, c);
+        try conn.putConnCached(conn_id, c);
         conn_installed = true;
         rx_fd = -1;
         tx_fd = -1;
@@ -863,7 +921,7 @@ pub fn connect(host: []const u8, port: u16) !u64 {
     var conn_installed = false;
     errdefer if (!conn_installed) {
         c.rx_descs.deinit(std.heap.c_allocator);
-        std.heap.c_allocator.destroy(c);
+        conn.releaseConn(c);
     };
     c.* = .{
         .conn_id = resp.conn_id,
@@ -876,7 +934,7 @@ pub fn connect(host: []const u8, port: u16) !u64 {
         .ipc_owned = true,
     };
     if (rx_fd >= 0) try worker_epoll.connEpollAddOwner(0, rx_fd, std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP);
-    try conn.putConn(resp.conn_id, c);
+    try conn.putConnCached(resp.conn_id, c);
     conn_installed = true;
     rx_fd = -1;
     tx_fd = -1;

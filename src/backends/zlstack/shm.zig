@@ -22,6 +22,12 @@ const ShmPoolHeader = extern struct {
     /// Task4: 睡眠 worker 计数（fetchAdd/fetchSub 语义），多 worker 共享
     /// app SHM pool 时用计数保证任何睡眠 worker 都不会遗漏 eventfd 唤醒。
     app_sleeping_count: std.atomic.Value(u32) align(64),
+    // P0-TASK15: 直接 UMEM 借出（与 zlstack-abi ShmPoolHeader 追加字段一致）。
+    lend_free_head: std.atomic.Value(u64) align(64),
+    lend_chunk_base: u64 align(64),
+    lend_chunk_count: u32,
+    umem_chunk_size: u32,
+    umem_size: u64 align(64),
 };
 
 // 编译期强制：本地副本必须与 zlstack-abi 的 ShmPoolHeader 尺寸一致，
@@ -79,8 +85,18 @@ pub var g_tx_ring: ?[*]ShmSlot = null;
 pub var g_ref_counts: ?[*]std.atomic.Value(u32) = null;
 pub var g_free_stack: ?[*]u32 = null;
 pub var g_buffers: ?[*]u8 = null;
-pub var g_buffer_count: u32 = 0;
 pub var g_buffer_size: u32 = 0;
+pub var g_buffer_count: u32 = 0;
+// P0-TASK15 2026-09-09: 直接 UMEM 借出（Direct UMEM Chunk Lending）。
+// app 通过 lendAcquireChunk 弹出空闲 UMEM chunk，直接把响应写入共享 UMEM
+// 映射，再以 FLAG_LENT TX 描述符（buf_index = chunk 序号）投递，
+// daemon 零拷贝提交到 NIC（消除 SHM→PacketBuf→UMEM 两次拷贝）。
+pub var g_umem_map: ?[*]u8 = null; // app mmap 的 UMEM 基地址（与 daemon 共享）
+pub var g_lend_chunk_base: u64 = 0;
+pub var g_lend_chunk_count: u64 = 0;
+pub var g_umem_chunk_size: u64 = 4096;
+/// 借出 chunk 空闲栈（SHM 映射内，容量 = lend_chunk_count）。
+pub var g_lend_stack: []u64 = &.{};
 
 pub const SlabClass = zabi.shm_pool.SlabClass;
 pub const WatermarkLevel = zabi.shm_pool.WatermarkLevel;
@@ -279,6 +295,79 @@ pub fn txPush(desc: ShmDescriptor) bool {
         const r = header.tx_read_index.load(.monotonic);
         if (w -% r >= header.ring_capacity) return false;
         std.atomic.spinLoopHint();
+    }
+}
+
+// ==========================================================================
+// P0-TASK15 2026-09-09: 直接 UMEM Chunk Lending（app 侧）
+//
+// lendAcquireChunk: 弹出 daemon 发布的空闲 UMEM chunk 序号；返回 null 表示
+//                   借出池耗尽（回退普通 SHM buffer 拷贝路径）。
+// lendGetSlice:     返回该 chunk 在共享 UMEM 映射内的可写切片（app 直写）。
+// lendPushTx:       以 FLAG_LENT 描述符把已直写 chunk 投递给 daemon 提交。
+// ==========================================================================
+
+pub fn lendAcquireChunk() ?u64 {
+    const header = g_pool_header orelse return null;
+    const base = header.lend_chunk_base;
+    const count = header.lend_chunk_count;
+    if (count == 0) return null; // 借出池未启用/已禁用
+    while (true) {
+        const head = header.lend_free_head.load(.acquire);
+        if (head == zabi.shm_pool.INVALID_LENT_CHUNK) return null;
+        if (head < base or head >= base + count) return null;
+        const slot = @as(usize, @intCast(head - base));
+        if (slot >= g_lend_stack.len) return null;
+        const next = g_lend_stack[slot];
+        if (header.lend_free_head.cmpxchgWeak(head, next, .acq_rel, .monotonic)) |_| {
+            continue;
+        }
+        return head;
+    }
+}
+
+/// 返回借出 chunk 在共享 UMEM 映射内的可写切片（含 headroom 起始）。
+/// 需要 daemon 通过 share_umem 把 UMEM memfd 传给 app 并 mmap（g_umem_map）。
+pub fn lendGetSlice(chunk_idx: u64, payload_len: usize) ?[]u8 {
+    const umem = g_umem_map orelse return null;
+    const header = g_pool_header orelse return null;
+    if (header.lend_chunk_count == 0) return null;
+    const base = header.lend_chunk_base;
+    const count = header.lend_chunk_count;
+    if (chunk_idx < base) return null;
+    if (chunk_idx >= base + count) return null;
+    const chunk_size: usize = @intCast(header.umem_chunk_size);
+    const headroom: usize = @as(usize, @intCast(zabi.ipc.UMEM_HEADROOM));
+    if (payload_len > chunk_size - headroom) return null;
+    const start: usize = @as(usize, @intCast(chunk_idx)) * chunk_size + headroom;
+    return umem[start .. start + payload_len];
+}
+
+/// 以 FLAG_LENT 描述符把已直写 chunk 投递给 daemon（buf_index = chunk 序号）。
+pub fn lendPushTx(conn_id: u64, chunk_idx: u64, offset: u32, len: u32) bool {
+    return txPush(.{
+        .conn_id = conn_id,
+        .buf_index = @intCast(chunk_idx),
+        .offset = offset,
+        .len = len,
+        .flags = zabi.ipc.ShmDescriptor.FLAG_LENT,
+    });
+}
+
+/// app 主动放弃借出（归还到空闲栈；正常路径由 daemon completion 后归还）。
+pub fn lendReturnChunk(chunk_idx: u64) void {
+    const header = g_pool_header orelse return;
+    const base = header.lend_chunk_base;
+    const count = header.lend_chunk_count;
+    if (chunk_idx < base or chunk_idx >= base + count) return;
+    while (true) {
+        const head = header.lend_free_head.load(.acquire);
+        const slot = @as(usize, @intCast(chunk_idx - base));
+        if (slot < g_lend_stack.len) g_lend_stack[slot] = head;
+        // cmpxchgWeak 成功返回 null → 完成；失败返回实际值 → 重试。
+        if (header.lend_free_head.cmpxchgWeak(head, chunk_idx, .acq_rel, .monotonic) == null) {
+            return;
+        }
     }
 }
 
