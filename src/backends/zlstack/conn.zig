@@ -46,6 +46,7 @@ pub const Connection = struct {
     ipc_owned: bool = false,
     direct_mode: bool = false,
     owner_worker_id: u16 = 0,
+    queue_id: u8 = 0,
 };
 
 // P0-PERF: 分片连接表，消除 conns_mutex 全局锁竞争。

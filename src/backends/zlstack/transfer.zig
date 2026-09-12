@@ -107,21 +107,21 @@ pub fn send(conn_id: u64, buf: []const u8) !usize {
 // ==========================================================================
 pub fn sendLent(conn_id: u64, buf: []const u8) !usize {
     const c = conn.getConnCached(conn_id) orelse return error.BadFd;
-    _ = c;
-    // 首次调用时懒加载 UMEM 共享映射（g_umem_map）；失败则回退拷贝路径。
-    if (shm.g_umem_map == null) {
+    // 首次调用时懒加载 UMEM 共享映射；失败则回退拷贝路径。
+    if (!shm.hasUmemMapped()) {
         ipc_client.enableZeroCopyTx() catch return send(conn_id, buf);
     }
     // 借出池不可用（未启用/耗尽）→ 回退拷贝路径
     if (shm.g_pool_header == null) return send(conn_id, buf);
-    const chunk = shm.lendAcquireChunk() orelse return send(conn_id, buf);
-    const slice = shm.lendGetSlice(chunk, buf.len) orelse {
-        shm.lendReturnChunk(chunk);
+    const queue_id = c.queue_id;
+    const chunk = shm.lendAcquireChunkForQueue(queue_id) orelse return send(conn_id, buf);
+    const slice = shm.lendGetSlice(queue_id, chunk, buf.len) orelse {
+        shm.lendReturnChunkForQueue(queue_id, chunk);
         return send(conn_id, buf);
     };
     @memcpy(slice[0..buf.len], buf[0..buf.len]);
     if (!shm.lendPushTx(conn_id, chunk, 0, @intCast(buf.len))) {
-        shm.lendReturnChunk(chunk);
+        shm.lendReturnChunkForQueue(queue_id, chunk);
         return error.WouldBlock;
     }
     // P0-TASK14/15: 去重 eventfd 唤醒（复用连接级 last_tx_notify_ns）

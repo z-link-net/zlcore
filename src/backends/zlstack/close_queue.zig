@@ -4,6 +4,7 @@ const Mutex = @import("../../utils/mutex.zig").Mutex;
 const ipc = @import("ipc.zig");
 const stats = @import("stats.zig");
 const pending_rx = @import("pending_rx.zig");
+const shm = @import("shm.zig");
 
 const CloseConnReq = zabi.ipc.CloseConnReq;
 const CloseBatchReq = zabi.ipc.CloseBatchReq;
@@ -18,6 +19,16 @@ pub fn flushPendingCloses() void {
     if (pending_closes.items.len == 0) return;
 
     var i: usize = 0;
+
+    // P0-PERF: 优先尝试通过 SHM Close Ring 无锁批量投递断连请求
+    if (shm.g_close_ring != null) {
+        const pushed = shm.poolClosePushBatch(pending_closes.items);
+        if (pushed > 0) {
+            i += pushed;
+            _ = stats.g_ipc_close_calls.fetchAdd(pushed, .monotonic);
+        }
+    }
+
     const conn_count = if (ipc.ipc_connection_count > 0) ipc.ipc_connection_count else 1;
     var conn_idx: usize = 0;
     var blocked_count: usize = 0;

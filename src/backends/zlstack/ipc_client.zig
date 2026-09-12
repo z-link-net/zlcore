@@ -179,21 +179,49 @@ pub fn initRuntime() void {
     shm.g_pool_header = @ptrCast(@alignCast(mmap_ptr.ptr));
     const base_addr = @intFromPtr(mmap_ptr.ptr);
 
-    const rx_ring_offset = resp.rx_ring_offset;
-    const tx_ring_offset = resp.tx_ring_offset;
     const ring_capacity = shm.g_pool_header.?.ring_capacity;
     const buffer_count = shm.g_pool_header.?.buffer_count;
 
-    const ref_counts_offset = tx_ring_offset + ring_capacity * @sizeOf(shm.ShmSlot);
-    const free_stack_offset = ref_counts_offset + buffer_count * @sizeOf(std.atomic.Value(u32));
-    const lend_stack_offset = free_stack_offset + buffer_count * @sizeOf(u32);
-    const buffers_offset = lend_stack_offset + buffer_count * @sizeOf(u64);
+    const max_lend_entries = zabi.shm_pool.MAX_AF_XDP_QUEUES * zabi.shm_pool.MAX_LEND_STACK_PER_QUEUE;
 
-    shm.g_rx_ring = @as([*]shm.ShmSlot, @ptrFromInt(base_addr + rx_ring_offset));
-    shm.g_tx_ring = @as([*]shm.ShmSlot, @ptrFromInt(base_addr + tx_ring_offset));
-    shm.g_ref_counts = @as([*]std.atomic.Value(u32), @ptrFromInt(base_addr + ref_counts_offset));
-    shm.g_free_stack = @as([*]u32, @ptrFromInt(base_addr + free_stack_offset));
-    shm.g_lend_stack = @as([*]u64, @ptrFromInt(base_addr + lend_stack_offset))[0..buffer_count];
+    var current_offset: usize = std.mem.alignForward(usize, @sizeOf(shm.ShmPoolHeader), 64);
+    const rx_ring_offset = current_offset;
+    current_offset += @sizeOf(shm.ShmSlot) * ring_capacity;
+    current_offset = std.mem.alignForward(usize, current_offset, 64);
+
+    const tx_ring_offset = current_offset;
+    current_offset += @sizeOf(shm.ShmSlot) * ring_capacity;
+    current_offset = std.mem.alignForward(usize, current_offset, 64);
+
+    const ref_counts_offset = current_offset;
+    current_offset += @sizeOf(std.atomic.Value(u32)) * buffer_count;
+    current_offset = std.mem.alignForward(usize, current_offset, 64);
+
+    const free_stack_offset = current_offset;
+    current_offset += @sizeOf(u32) * buffer_count;
+    current_offset = std.mem.alignForward(usize, current_offset, 64);
+
+    const lend_stack_offset = current_offset;
+    current_offset += @sizeOf(u64) * max_lend_entries;
+    current_offset = std.mem.alignForward(usize, current_offset, 64);
+
+    const accept_ring_offset = current_offset;
+    current_offset += @sizeOf(shm.ShmAcceptSlot) * shm.LIFECYCLE_RING_CAPACITY;
+    current_offset = std.mem.alignForward(usize, current_offset, 64);
+
+    const close_ring_offset = current_offset;
+    current_offset += @sizeOf(shm.ShmCloseSlot) * shm.LIFECYCLE_RING_CAPACITY;
+    current_offset = std.mem.alignForward(usize, current_offset, 64);
+
+    const buffers_offset = current_offset;
+
+    shm.g_rx_ring = @as([*]shm.ShmSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + rx_ring_offset)))));
+    shm.g_tx_ring = @as([*]shm.ShmSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + tx_ring_offset)))));
+    shm.g_ref_counts = @as([*]std.atomic.Value(u32), @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + ref_counts_offset)))));
+    shm.g_free_stack = @as([*]u32, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + free_stack_offset)))));
+    shm.g_lend_stack = @as([*]u64, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + lend_stack_offset)))))[0..max_lend_entries];
+    shm.g_accept_ring = @as([*]shm.ShmAcceptSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + accept_ring_offset)))));
+    shm.g_close_ring = @as([*]shm.ShmCloseSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + close_ring_offset)))));
     shm.g_buffers = @as([*]u8, @ptrFromInt(base_addr + buffers_offset));
     shm.g_buffer_count = buffer_count;
     shm.g_buffer_size = shm.g_pool_header.?.buffer_size;
@@ -495,56 +523,66 @@ pub fn testFinishIpcPump() void {
 /// 幂等：已映射则直接返回。失败（UMEM 未就绪/借出池禁用/无 memfd）返回错误，
 /// sendLent 据此回退拷贝路径。必须在数据面就绪（bind 完成）后调用。
 pub fn enableZeroCopyTx() !void {
-    if (shm.g_umem_map != null) return;
+    if (shm.hasUmemMapped()) return;
     if (!ipc.ipc_connected or ipc.uds_fd < 0) return error.NotConnected;
 
     runtime.lockControlMutex("enableZeroCopyTx");
     defer runtime.control_mutex.unlock();
 
-    if (shm.g_umem_map != null) return;
-    const msg_type = zabi.ipc.IpcMsgType.share_umem;
-    const req = zabi.ipc.ShareUmemReq{};
-    var pending = PendingCommand{ .expected_type = msg_type };
-    in_flight_command = &pending;
-    defer {
-        if (pending.response) |*record| record.closeFds();
-        in_flight_command = null;
-    }
-    try ipc.sendIpcRecord(ipc.uds_fd, msg_type, std.mem.asBytes(&req));
-    try waitForIpcResponse(&pending);
-    var record = pending.response orelse return error.MissingResponse;
-    pending.response = null;
-    defer record.closeFds();
+    if (shm.hasUmemMapped()) return;
+    const header = shm.g_pool_header orelse return error.BackendUnavailable;
+    const queue_count: u32 = if (header.lend_queue_count > 0)
+        @min(header.lend_queue_count, zabi.shm_pool.MAX_AF_XDP_QUEUES)
+    else
+        1;
 
-    if (record.payload_len != @sizeOf(zabi.ipc.ShareUmemResp)) return error.InvalidResponse;
-    const resp: *align(1) const zabi.ipc.ShareUmemResp = @ptrCast(record.payload[0..@sizeOf(zabi.ipc.ShareUmemResp)].ptr);
-    if (resp.status != @intFromEnum(zabi.Error.SUCCESS)) return error.BackendUnavailable;
-    if (record.fd_count != 1) return error.BackendUnavailable;
-    const umem_fd = record.fds[0];
-    record.fd_count = 0;
+    var q: u32 = 0;
+    while (q < queue_count) : (q += 1) {
+        const msg_type = zabi.ipc.IpcMsgType.share_umem;
+        const req = zabi.ipc.ShareUmemReq{ .queue_id = q };
+        var pending = PendingCommand{ .expected_type = msg_type };
+        in_flight_command = &pending;
+        defer {
+            if (pending.response) |*record| record.closeFds();
+            in_flight_command = null;
+        }
+        try ipc.sendIpcRecord(ipc.uds_fd, msg_type, std.mem.asBytes(&req));
+        try waitForIpcResponse(&pending);
+        var record = pending.response orelse return error.MissingResponse;
+        pending.response = null;
+        defer record.closeFds();
 
-    const mmap_ptr = std.posix.mmap(
-        null,
-        @intCast(resp.umem_size),
-        .{ .READ = true, .WRITE = true },
-        .{ .TYPE = .SHARED },
-        umem_fd,
-        0,
-    ) catch |err| {
+        if (record.payload_len != @sizeOf(zabi.ipc.ShareUmemResp)) return error.InvalidResponse;
+        const resp: *align(1) const zabi.ipc.ShareUmemResp = @ptrCast(record.payload[0..@sizeOf(zabi.ipc.ShareUmemResp)].ptr);
+        if (resp.status != @intFromEnum(zabi.Error.SUCCESS)) return error.BackendUnavailable;
+        if (record.fd_count != 1) return error.BackendUnavailable;
+        const umem_fd = record.fds[0];
+        record.fd_count = 0;
+
+        const mmap_ptr = std.posix.mmap(
+            null,
+            @intCast(resp.umem_size),
+            .{ .READ = true, .WRITE = true },
+            .{ .TYPE = .SHARED },
+            umem_fd,
+            0,
+        ) catch |err| {
+            _ = std.os.linux.close(umem_fd);
+            return err;
+        };
         _ = std.os.linux.close(umem_fd);
-        return err;
-    };
-    _ = std.os.linux.close(umem_fd);
 
-    shm.g_umem_map = @ptrCast(mmap_ptr.ptr);
-    shm.g_umem_chunk_size = resp.umem_chunk_size;
-    if (shm.g_pool_header) |header| {
-        shm.g_lend_chunk_base = header.lend_chunk_base;
-        shm.g_lend_chunk_count = header.lend_chunk_count;
+        shm.g_umem_maps[q] = @ptrCast(mmap_ptr.ptr);
+        if (q == 0) {
+            shm.g_umem_map = @ptrCast(mmap_ptr.ptr);
+            shm.g_umem_chunk_size = resp.umem_chunk_size;
+            shm.g_lend_chunk_base = header.lend_chunk_base;
+            shm.g_lend_chunk_count = header.lend_chunk_count;
+        }
+        std.log.info("enableZeroCopyTx: queue {} UMEM mapped size={} chunk_size={}", .{
+            q, resp.umem_size, resp.umem_chunk_size,
+        });
     }
-    std.log.info("enableZeroCopyTx: UMEM mapped size={} chunk_size={} lend_base={} lend_count={}", .{
-        resp.umem_size, resp.umem_chunk_size, shm.g_lend_chunk_base, shm.g_lend_chunk_count,
-    });
 }
 
 pub fn registerWorker(config: WorkerConfig) !u32 {
@@ -729,6 +767,47 @@ pub fn acceptOn(listener_id: u64, _worker_id: u16) !u64 {
 pub fn acceptBatch(listener_id: u64, max_count: usize, out_conns: []u64) !usize {
     if (ipc.ipc_connection_count == 0 or ipc.uds_fd == -1) return error.NotConnected;
     const want: u32 = @intCast(@min(max_count, zabi.ipc.ACCEPT_BATCH_MAX));
+
+    // P0-PERF: 优先尝试从 SHM Accept Ring 无锁弹出就绪连接（完全绕开 UDS IPC）
+    if (ipc.app_rx_eventfd >= 0 and shm.g_accept_ring != null) {
+        var slots: [zabi.ipc.ACCEPT_BATCH_MAX]shm.ShmAcceptSlot = undefined;
+        const popped = shm.poolAcceptPopBatch(slots[0..want]);
+        if (popped > 0) {
+            for (0..popped) |i| {
+                const conn_id = slots[i].conn_id;
+                out_conns[i] = conn_id;
+
+                var mixed = runtime.g_conn_owner_counter.fetchAdd(1, .monotonic) ^ 0x9E3779B97F4A7C15;
+                mixed ^= mixed >> 17;
+                mixed ^= mixed >> 31;
+                const conn_owner: u16 = @intCast(mixed % @as(u64, @intCast(@max(runtime.g_worker_count, 1))));
+
+                const c = std.heap.c_allocator.create(conn.Connection) catch unreachable;
+                c.* = .{
+                    .conn_id = conn_id,
+                    .state = .connected,
+                    .rx_eventfd = -1,
+                    .tx_eventfd = ipc.app_tx_eventfd,
+                    .partial_desc = null,
+                    .rx_descs = std.ArrayList(ShmDescriptor).initCapacity(std.heap.c_allocator, 0) catch unreachable,
+                    .mutex = .{},
+                    .ipc_owned = true,
+                    .owner_worker_id = conn_owner,
+                    .queue_id = slots[i].queue_id,
+                };
+                conn.putConnCached(conn_id, c) catch {
+                    c.rx_descs.deinit(std.heap.c_allocator);
+                    conn.releaseConn(c);
+                    continue;
+                };
+                if (pending_rx.hasPendingRx(conn_id)) {
+                    pending_rx.replayPendingRxForConn(conn_id);
+                }
+            }
+            return popped;
+        }
+    }
+
     const req = AcceptBatchReq{ .listener_id = listener_id, .max_count = want };
     var record = try issueAcceptBatch(req);
     defer record.closeFds();
@@ -790,6 +869,7 @@ pub fn acceptBatch(listener_id: u64, max_count: usize, out_conns: []u64) !usize 
             .mutex = .{},
             .ipc_owned = true,
             .owner_worker_id = conn_owner,
+            .queue_id = resp.queue_ids[i],
         };
         if (!is_shared_channel) {
             if (rx_fd < 0 or tx_fd < 0) {

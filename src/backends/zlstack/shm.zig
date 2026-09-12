@@ -3,7 +3,7 @@ const zabi = @import("zlstack_abi");
 
 const ShmDescriptor = zabi.ipc.ShmDescriptor;
 
-const ShmPoolHeader = extern struct {
+pub const ShmPoolHeader = extern struct {
     magic: u32 = 0x5A4C5350,
     version: u32 = 1,
     pool_size: u64,
@@ -28,6 +28,15 @@ const ShmPoolHeader = extern struct {
     lend_chunk_count: u32,
     umem_chunk_size: u32,
     umem_size: u64 align(64),
+    lend_queues: [zabi.shm_pool.MAX_AF_XDP_QUEUES]zabi.shm_pool.LendQueueGeometry align(64),
+    lend_queue_count: u32,
+    // P0-TASK17: 连接生命周期无锁环 (Accept & Close Rings)
+    accept_write_index: std.atomic.Value(u64) align(64),
+    accept_read_index: std.atomic.Value(u64) align(64),
+    close_write_index: std.atomic.Value(u64) align(64),
+    close_read_index: std.atomic.Value(u64) align(64),
+    lifecycle_ring_capacity: u32 align(64),
+    lifecycle_ring_mask: u32,
 };
 
 // 编译期强制：本地副本必须与 zlstack-abi 的 ShmPoolHeader 尺寸一致，
@@ -91,12 +100,30 @@ pub var g_buffer_count: u32 = 0;
 // app 通过 lendAcquireChunk 弹出空闲 UMEM chunk，直接把响应写入共享 UMEM
 // 映射，再以 FLAG_LENT TX 描述符（buf_index = chunk 序号）投递，
 // daemon 零拷贝提交到 NIC（消除 SHM→PacketBuf→UMEM 两次拷贝）。
-pub var g_umem_map: ?[*]u8 = null; // app mmap 的 UMEM 基地址（与 daemon 共享）
+pub const MAX_AF_XDP_QUEUES = zabi.shm_pool.MAX_AF_XDP_QUEUES;
+pub const MAX_LEND_STACK_PER_QUEUE = zabi.shm_pool.MAX_LEND_STACK_PER_QUEUE;
+pub const LendQueueGeometry = zabi.shm_pool.LendQueueGeometry;
+
+pub var g_umem_maps: [MAX_AF_XDP_QUEUES]?[*]u8 = [_]?[*]u8{null} ** MAX_AF_XDP_QUEUES;
+pub var g_umem_map: ?[*]u8 = null; // app mmap 的 UMEM 基地址（Queue 0 / 兼容）
 pub var g_lend_chunk_base: u64 = 0;
 pub var g_lend_chunk_count: u64 = 0;
 pub var g_umem_chunk_size: u64 = 4096;
 /// 借出 chunk 空闲栈（SHM 映射内，容量 = lend_chunk_count）。
 pub var g_lend_stack: []u64 = &.{};
+pub const LIFECYCLE_RING_CAPACITY = zabi.shm_pool.LIFECYCLE_RING_CAPACITY;
+pub const ShmAcceptSlot = zabi.shm_pool.ShmAcceptSlot;
+pub const ShmCloseSlot = zabi.shm_pool.ShmCloseSlot;
+
+pub var g_accept_ring: ?[*]ShmAcceptSlot = null;
+pub var g_close_ring: ?[*]ShmCloseSlot = null;
+
+pub fn hasUmemMapped() bool {
+    for (g_umem_maps) |m| {
+        if (m != null) return true;
+    }
+    return g_umem_map != null;
+}
 
 pub const SlabClass = zabi.shm_pool.SlabClass;
 pub const WatermarkLevel = zabi.shm_pool.WatermarkLevel;
@@ -307,6 +334,30 @@ pub fn txPush(desc: ShmDescriptor) bool {
 // lendPushTx:       以 FLAG_LENT 描述符把已直写 chunk 投递给 daemon 提交。
 // ==========================================================================
 
+pub fn lendAcquireChunkForQueue(queue_id: u32) ?u64 {
+    const header = g_pool_header orelse return null;
+    if (header.lend_queue_count > 0 and queue_id < header.lend_queue_count) {
+        const geom = &header.lend_queues[queue_id];
+        const base = geom.chunk_base;
+        const count = geom.chunk_count;
+        if (count == 0) return null;
+        const stack_offset = @as(usize, queue_id) * MAX_LEND_STACK_PER_QUEUE;
+        while (true) {
+            const head = geom.free_head.load(.acquire);
+            if (head == zabi.shm_pool.INVALID_LENT_CHUNK) return null;
+            if (head < base or head >= base + count) return null;
+            const slot = stack_offset + @as(usize, @intCast(head - base));
+            if (slot >= g_lend_stack.len) return null;
+            const next = g_lend_stack[slot];
+            if (geom.free_head.cmpxchgWeak(head, next, .acq_rel, .monotonic)) |_| {
+                continue;
+            }
+            return head;
+        }
+    }
+    return lendAcquireChunk();
+}
+
 pub fn lendAcquireChunk() ?u64 {
     const header = g_pool_header orelse return null;
     const base = header.lend_chunk_base;
@@ -327,15 +378,26 @@ pub fn lendAcquireChunk() ?u64 {
 }
 
 /// 返回借出 chunk 在共享 UMEM 映射内的可写切片（含 headroom 起始）。
-/// 需要 daemon 通过 share_umem 把 UMEM memfd 传给 app 并 mmap（g_umem_map）。
-pub fn lendGetSlice(chunk_idx: u64, payload_len: usize) ?[]u8 {
-    const umem = g_umem_map orelse return null;
+/// 需要 daemon 通过 share_umem 把 UMEM memfd 传给 app 并 mmap。
+pub fn lendGetSlice(queue_id: u32, chunk_idx: u64, payload_len: usize) ?[]u8 {
     const header = g_pool_header orelse return null;
-    if (header.lend_chunk_count == 0) return null;
-    const base = header.lend_chunk_base;
-    const count = header.lend_chunk_count;
-    if (chunk_idx < base) return null;
-    if (chunk_idx >= base + count) return null;
+    const umem = if (queue_id < MAX_AF_XDP_QUEUES and g_umem_maps[queue_id] != null)
+        g_umem_maps[queue_id].?
+    else
+        (g_umem_map orelse return null);
+
+    if (header.lend_queue_count > 0 and queue_id < header.lend_queue_count) {
+        const geom = &header.lend_queues[queue_id];
+        const base = geom.chunk_base;
+        const count = geom.chunk_count;
+        if (count == 0 or chunk_idx < base or chunk_idx >= base + count) return null;
+    } else {
+        if (header.lend_chunk_count == 0) return null;
+        const base = header.lend_chunk_base;
+        const count = header.lend_chunk_count;
+        if (chunk_idx < base or chunk_idx >= base + count) return null;
+    }
+
     const chunk_size: usize = @intCast(header.umem_chunk_size);
     const headroom: usize = @as(usize, @intCast(zabi.ipc.UMEM_HEADROOM));
     if (payload_len > chunk_size - headroom) return null;
@@ -352,6 +414,26 @@ pub fn lendPushTx(conn_id: u64, chunk_idx: u64, offset: u32, len: u32) bool {
         .len = len,
         .flags = zabi.ipc.ShmDescriptor.FLAG_LENT,
     });
+}
+
+pub fn lendReturnChunkForQueue(queue_id: u32, chunk_idx: u64) void {
+    const header = g_pool_header orelse return;
+    if (header.lend_queue_count > 0 and queue_id < header.lend_queue_count) {
+        const geom = &header.lend_queues[queue_id];
+        const base = geom.chunk_base;
+        const count = geom.chunk_count;
+        if (chunk_idx < base or chunk_idx >= base + count) return;
+        const stack_offset = @as(usize, queue_id) * MAX_LEND_STACK_PER_QUEUE;
+        while (true) {
+            const head = geom.free_head.load(.acquire);
+            const slot = stack_offset + @as(usize, @intCast(chunk_idx - base));
+            if (slot < g_lend_stack.len) g_lend_stack[slot] = head;
+            if (geom.free_head.cmpxchgWeak(head, chunk_idx, .acq_rel, .monotonic) == null) {
+                return;
+            }
+        }
+    }
+    lendReturnChunk(chunk_idx);
 }
 
 /// app 主动放弃借出（归还到空闲栈；正常路径由 daemon completion 后归还）。
@@ -472,6 +554,83 @@ pub fn poolRxPopBatch(out_descs: []ShmDescriptor) usize {
                 slot.sequence.store(pos + cap, .release);
             }
             return ready_count;
+        }
+    }
+}
+
+pub fn poolAcceptPopBatch(out_slots: []ShmAcceptSlot) usize {
+    if (out_slots.len == 0 or g_accept_ring == null or g_pool_header == null) return 0;
+    const ring = g_accept_ring.?;
+    const header = g_pool_header.?;
+    const mask = header.lifecycle_ring_mask;
+    const cap = header.lifecycle_ring_capacity;
+    if (cap == 0) return 0;
+
+    while (true) {
+        const r = header.accept_read_index.load(.monotonic);
+        const w = header.accept_write_index.load(.monotonic);
+        if (r == w) return 0;
+
+        const available = w -% r;
+        const to_pop_max = @min(out_slots.len, available);
+
+        var ready_count: u32 = 0;
+        while (ready_count < to_pop_max) : (ready_count += 1) {
+            const pos = r + ready_count;
+            const slot = &ring[pos & mask];
+            if (slot.sequence.load(.acquire) != pos + 1) break;
+        }
+
+        if (ready_count == 0) return 0;
+
+        if (header.accept_read_index.cmpxchgWeak(r, r + ready_count, .acq_rel, .acquire) == null) {
+            var i: u32 = 0;
+            while (i < ready_count) : (i += 1) {
+                const pos = r + i;
+                const slot = &ring[pos & mask];
+                out_slots[i] = slot.*;
+                slot.sequence.store(pos + cap, .release);
+            }
+            return ready_count;
+        }
+    }
+}
+
+pub fn poolClosePushBatch(conn_ids: []const u64) usize {
+    if (conn_ids.len == 0 or g_close_ring == null or g_pool_header == null) return 0;
+    const ring = g_close_ring.?;
+    const header = g_pool_header.?;
+    const mask = header.lifecycle_ring_mask;
+    const cap = header.lifecycle_ring_capacity;
+    if (cap == 0) return 0;
+
+    while (true) {
+        const w = header.close_write_index.load(.monotonic);
+        const r = header.close_read_index.load(.monotonic);
+        const used = w -% r;
+        if (used >= cap) return 0;
+
+        const available = cap - used;
+        const to_push: u32 = @intCast(@min(conn_ids.len, available));
+
+        const slot0 = &ring[w & mask];
+        if (slot0.sequence.load(.acquire) != w) {
+            std.atomic.spinLoopHint();
+            continue;
+        }
+
+        if (header.close_write_index.cmpxchgWeak(w, w + to_push, .acq_rel, .acquire) == null) {
+            var i: u32 = 0;
+            while (i < to_push) : (i += 1) {
+                const pos = w + i;
+                const slot = &ring[pos & mask];
+                while (slot.sequence.load(.acquire) != pos) {
+                    std.atomic.spinLoopHint();
+                }
+                slot.conn_id = conn_ids[i];
+                slot.sequence.store(pos + 1, .release);
+            }
+            return to_push;
         }
     }
 }
