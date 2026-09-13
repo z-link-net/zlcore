@@ -6,7 +6,6 @@ const stats = @import("stats.zig");
 const conn = @import("conn.zig");
 const worker_epoll = @import("worker_epoll.zig");
 const close_queue = @import("close_queue.zig");
-const ffi = @import("ffi.zig");
 const socket_traits = @import("../../traits/socket.zig");
 const ipc_client = @import("ipc_client.zig");
 
@@ -18,8 +17,7 @@ pub fn send(conn_id: u64, buf: []const u8) !usize {
     // 原实现每次 send() 调用 6 次 clock_gettime (vDSO ~20-30ns/次 = 120-180ns)
     // 加上 3 个 atomic CAS 循环用于 max 统计追踪，总计 ~200-300ns/send 开销。
     // 在 5000+ QPS 下，这相当于 ~1-1.5ms/s 的纯统计开销（~0.1% CPU）。
-    // 统计信息改为采样模式：仅每 256 次 send 更新一次精确计时。
-    const send_count = stats.ipc_send_calls.fetchAdd(1, .monotonic);
+    _ = stats.ipc_send_calls.fetchAdd(1, .monotonic);
     const c = conn.getConnCached(conn_id) orelse {
         _ = stats.ipc_send_badfd.fetchAdd(1, .monotonic);
         return error.BadFd;
@@ -30,15 +28,6 @@ pub fn send(conn_id: u64, buf: []const u8) !usize {
 
     if (c.state == .closed) return error.ConnectionResetByPeer;
 
-    // 采样统计：每 256 次 send 做一次完整计时
-    const do_profile = (send_count & 0xFF) == 0;
-    var sp_start: u64 = 0;
-    if (do_profile) {
-        var ts: std.os.linux.timespec = undefined;
-        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
-        sp_start = @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
-    }
-
     const buffers = shm.g_buffers orelse return error.WouldBlock;
     const buf_idx = shm.shmAllocBufferWithWatermark(false) orelse return error.WouldBlock;
 
@@ -46,23 +35,6 @@ pub fn send(conn_id: u64, buf: []const u8) !usize {
     const slice = buffers[buf_offset .. buf_offset + shm.g_buffer_size];
     const write_len = @min(slice.len, buf.len);
     @memcpy(slice[0..write_len], buf[0..write_len]);
-
-    if (do_profile) {
-        var ts: std.os.linux.timespec = undefined;
-        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
-        const sp_end: u64 = @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
-        if (sp_end >= sp_start) {
-            const sp_elapsed = sp_end - sp_start;
-            _ = stats.g_send_prepare_calls.fetchAdd(1, .monotonic);
-            _ = stats.g_send_prepare_total_ns.fetchAdd(sp_elapsed, .monotonic);
-            var sp_max = stats.g_send_prepare_max_ns.load(.monotonic);
-            while (sp_elapsed > sp_max) {
-                if (stats.g_send_prepare_max_ns.cmpxchgWeak(sp_max, sp_elapsed, .monotonic, .monotonic)) |actual| {
-                    sp_max = actual;
-                } else break;
-            }
-        }
-    }
 
     const desc = ShmDescriptor{
         .conn_id = conn_id,
@@ -259,14 +231,10 @@ pub fn close(conn_id: u64) !void {
     c.tx_eventfd = -1;
     c.mutex.unlock();
 
-    if (c.ipc_owned) {
-        // P0-性能: fire-and-forget close — 发送 close 请求但不等待响应。
-        // 将 close 请求放入队列，由 waitOn/driveOnce 异步 flush，避免阻塞 worker。
-        // 即使对端已发 FIN (was_closed=true)，也通知 daemon 驱动本地状态机转为 CLOSED。
-        close_queue.enqueuePendingClose(conn_id);
-    } else {
-        ffi.zlstack_ipc_close_conn(conn_id);
-    }
+    // P0-性能: fire-and-forget close — 发送 close 请求但不等待响应。
+    // 将 close 请求放入队列，由 waitOn/driveOnce 异步 flush，避免阻塞 worker。
+    // 即使对端已发 FIN (was_closed=true)，也通知 daemon 驱动本地状态机转为 CLOSED。
+    close_queue.enqueuePendingClose(conn_id);
 
     if (rx_fd >= 0) {
         worker_epoll.connEpollDelOwner(owner, rx_fd);
