@@ -24,11 +24,19 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
 
     _ = stats.g_poll_calls.fetchAdd(1, .monotonic);
 
-    // P0-PERF: 快速路径：先直接从共享内存 RX 环尝试提取就绪事件（纯用户态无锁内存访问，0 系统调用）
-    const fast_drained = event_queue.drainRxRing();
+    // P0-PERF: 快速路径 1：优先从共享内存 RX 环批量拉取就绪事件（最大化批处理吞吐量，0 系统调用）
+    // 传入当前 worker_id，对自己属下的连接 0 次唤醒系统调用，外部 worker 批量去重唤醒
+    const fast_drained = event_queue.drainRxRingForWorker(worker_id);
     if (fast_drained > 0) {
         close_queue.flushPendingCloses();
         return fast_drained;
+    }
+
+    // P0-PERF: 快速路径 2：若本地事件队列已有就绪事件（其他 Worker 投递），直接无锁快速返回
+    const local_ready = if (ws.event_queue.items.len > ws.event_head) ws.event_queue.items.len - ws.event_head else 0;
+    if (local_ready > 0) {
+        close_queue.flushPendingCloses();
+        return local_ready;
     }
 
     // P1-PERF 2026-09-08 (Task4): need_wakeup 闭环。
@@ -36,20 +44,21 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     // write(eventfd)，消除高吞吐下每次投递的一次内核 write。
     // 睡眠协议（标准 need_wakeup 双检）：
     //   1. timeout>0（即将阻塞）才置位，wait(0) 预检不置位，避免瞬时标记；
-    //   2. 置位后双检 RX 环，环上有已 commit 数据则跳过 epoll_wait 直接
-    //      drain（消除丢唤醒窗口）；
+    //   2. 置位后双检 RX 环与本地事件队列，有待处理数据则跳过 epoll_wait 直接处理；
     //   3. epoll_wait 返回后立即清除标志，恢复 daemon 跳过 eventfd 写。
     var sleeping_marked = false;
     if (timeout_ms != 0) {
         shm.markAppSleeping();
         sleeping_marked = true;
-        if (shm.rxRingHasPending()) {
-            // 环上已有未消费数据，不进入内核睡眠，直接走下方 drain 路径。
+
+        const cur_local = if (ws.event_queue.items.len > ws.event_head) ws.event_queue.items.len - ws.event_head else 0;
+        if (cur_local > 0 or shm.rxRingHasPending()) {
+            // 环上已有未消费数据或本地队列已有事件，不进入内核睡眠，直接走下方 drain 路径。
             sleeping_marked = false;
             shm.clearAppSleeping();
-            const drained = event_queue.drainRxRing();
+            const drained = event_queue.drainRxRingForWorker(worker_id);
             close_queue.flushPendingCloses();
-            return drained;
+            return if (drained > 0) drained else 1;
         }
     }
 
@@ -131,7 +140,7 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     // P0-PERF: drainRxRing 内部是 while(true) 循环取空整个共享 RX ring，
     // 因此只需在事件循环结束后调用一次即可，循环内逐事件调用是冗余的
     // （多事件时对同一 ring 重复 pop，加剧多 worker CAS 争用）。
-    count += event_queue.drainRxRing();
+    count += event_queue.drainRxRingForWorker(worker_id);
     ws.mutex.lock();
     const local_len = ws.event_queue.items.len;
     ws.mutex.unlock();

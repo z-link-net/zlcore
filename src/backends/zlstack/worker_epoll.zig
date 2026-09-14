@@ -25,6 +25,9 @@ pub const WorkerState = struct {
     /// 每 worker 独立 queue eventfd：enqueueLocalEvent 定向唤醒目标 worker，
     /// 替代共享 ipc.queue_eventfd 唤醒全部 worker。
     queue_eventfd: i32 = -1,
+    /// 标记当前 worker 是否阻塞在 epoll_wait (内核睡眠)。
+    /// 醒着时为 false，enqueueLocalEvent/wakeWorker 跳过 write(queue_eventfd)。
+    is_sleeping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 };
 
 pub var g_worker_states: [128]WorkerState = undefined;
@@ -35,6 +38,7 @@ pub fn initTestWorkers() void {
             .event_queue = std.ArrayList(SocketEvent).initCapacity(std.heap.c_allocator, 0) catch unreachable,
             .mutex = .{},
             .wait_mutex = .{},
+            .is_sleeping = std.atomic.Value(bool).init(false),
         };
     }
 }

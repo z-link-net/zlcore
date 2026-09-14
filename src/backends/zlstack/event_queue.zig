@@ -14,14 +14,17 @@ const EventType = zabi.EventType;
 const AsyncEvent = zabi.ipc.AsyncEvent;
 const ShmDescriptor = zabi.ipc.ShmDescriptor;
 
-pub fn enqueueLocalEvent(worker_id: u16, event: SocketEvent) !void {
+pub fn enqueueLocalEventNoWake(worker_id: u16, event: SocketEvent) !void {
     const actual_id = runtime.getActualWorkerId(worker_id);
     const ws = &worker_epoll.g_worker_states[actual_id % worker_epoll.g_worker_states.len];
     ws.mutex.lock();
     defer ws.mutex.unlock();
     try ws.event_queue.append(std.heap.c_allocator, event);
-    // P1-PERF: 定向唤醒目标 worker（每 worker 独立 queue_eventfd），
-    // 替代写共享 ipc.queue_eventfd 唤醒全部 worker（惊群）。
+}
+
+pub fn wakeWorkerDirect(worker_id: u16) void {
+    const actual_id = runtime.getActualWorkerId(worker_id);
+    const ws = &worker_epoll.g_worker_states[actual_id % worker_epoll.g_worker_states.len];
     const target_efd = if (ws.queue_eventfd >= 0) ws.queue_eventfd else ipc.queue_eventfd;
     if (target_efd >= 0) {
         const one: u64 = 1;
@@ -29,17 +32,14 @@ pub fn enqueueLocalEvent(worker_id: u16, event: SocketEvent) !void {
     }
 }
 
+pub fn enqueueLocalEvent(worker_id: u16, event: SocketEvent) !void {
+    try enqueueLocalEventNoWake(worker_id, event);
+    wakeWorkerDirect(worker_id);
+}
+
 /// P0-3 CPU-OPT 2026-09-03: 唤醒目标 worker 的 epoll_wait（写其 queue_eventfd）。
-/// worker 空闲时阻塞在 socket.waitOn 的 epoll_wait 上（内核睡眠），decouple 层
-/// 跨 worker 投递事件（incoming_event_queues）时需借此唤醒，替代原 futex WAKE。
 pub fn wakeWorker(worker_id: u16) void {
-    const actual_id = runtime.getActualWorkerId(worker_id);
-    const ws = &worker_epoll.g_worker_states[actual_id % worker_epoll.g_worker_states.len];
-    const target_efd = if (ws.queue_eventfd >= 0) ws.queue_eventfd else ipc.queue_eventfd;
-    if (target_efd >= 0) {
-        const one: u64 = 1;
-        _ = std.os.linux.write(target_efd, @ptrCast(&one), @sizeOf(u64));
-    }
+    wakeWorkerDirect(worker_id);
 }
 
 pub fn dequeueLocalEvent(worker_id: u16) ?SocketEvent {
@@ -94,6 +94,10 @@ pub fn testQueueShmEvent(worker_id: u16, event: SocketEvent) !void {
 }
 
 pub fn drainRxRing() usize {
+    return drainRxRingForWorker(null);
+}
+
+pub fn drainRxRingForWorker(caller_worker_id: ?u16) usize {
     if (@as(runtime.InitState, @enumFromInt(runtime.init_state.load(.acquire))) != .ready) return 0;
 
     const FLAG_CONNECTED = ShmDescriptor.FLAG_CONNECTED;
@@ -101,6 +105,7 @@ pub fn drainRxRing() usize {
 
     var count: usize = 0;
     var pop_buf: [64]ShmDescriptor = undefined;
+    var wake_mask: u128 = 0;
 
     while (true) {
         const popped = shm.poolRxPopBatch(&pop_buf);
@@ -111,13 +116,17 @@ pub fn drainRxRing() usize {
         for (pop_buf[0..popped]) |desc| {
             if (desc.len == 0 and (desc.flags & FLAG_CONNECTED != 0 or desc.flags & FLAG_SEND_READY != 0)) {
                 const event_type: EventType = if (desc.flags & FLAG_CONNECTED != 0) .connected else .send_ready;
-                enqueueLocalEvent(conn.eventQueueProjection(desc.conn_id), .{
+                const target_worker = conn.eventQueueProjection(desc.conn_id);
+                enqueueLocalEventNoWake(target_worker, .{
                     .typ = event_type,
                     .conn_id = desc.conn_id,
                     .listener_id = null,
                     .data = null,
                     .data_len = 0,
                 }) catch {};
+                if (caller_worker_id == null or target_worker != caller_worker_id.?) {
+                    wake_mask |= (@as(u128, 1) << @intCast(target_worker % 128));
+                }
                 continue;
             }
 
@@ -148,24 +157,37 @@ pub fn drainRxRing() usize {
                     c.rx_descs.ensureTotalCapacity(std.heap.c_allocator, c.rx_descs.items.len + 1) catch {};
                     c.rx_descs.appendAssumeCapacity(desc);
                 }
-                // P0-PERF: 持有 conn.mutex 时直接捕获 owner_worker_id，投递事件前
-                // 不再二次 getConn(eventQueueProjection) —— 消除每包第二次 shard
-                // mutex + conn.mutex 锁获取（8 worker 共享 RX ring 时的高频竞争点）。
-                // 与 eventQueueProjection 在 conn 存在时等价（都返回 conn.owner_worker_id）。
                 const owner_worker = c.owner_worker_id;
                 c.mutex.unlock();
 
-                enqueueLocalEvent(owner_worker, .{
+                enqueueLocalEventNoWake(owner_worker, .{
                     .typ = event_type,
                     .conn_id = desc.conn_id,
                     .listener_id = null,
                     .data = null,
                     .data_len = 0,
                 }) catch {};
+
+                if (caller_worker_id == null or owner_worker != caller_worker_id.?) {
+                    wake_mask |= (@as(u128, 1) << @intCast(owner_worker % 128));
+                }
             } else {
                 pending_rx.appendPendingRx(desc.conn_id, desc);
             }
         }
+
+        // P1-PERF: 批次去重定向唤醒：单次 batch 结束后立即唤醒外部目标 Worker，
+        // 杜绝连续多 batch 抽环时的外部 Worker 饥饿延迟抖动
+        if (wake_mask != 0) {
+            var bit_idx: usize = 0;
+            while (bit_idx < 128) : (bit_idx += 1) {
+                if ((wake_mask & (@as(u128, 1) << @intCast(bit_idx))) != 0) {
+                    wakeWorkerDirect(@intCast(bit_idx));
+                }
+            }
+            wake_mask = 0;
+        }
     }
+
     return count;
 }
