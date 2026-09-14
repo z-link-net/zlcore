@@ -24,6 +24,13 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
 
     _ = stats.g_poll_calls.fetchAdd(1, .monotonic);
 
+    // P0-PERF: 快速路径：先直接从共享内存 RX 环尝试提取就绪事件（纯用户态无锁内存访问，0 系统调用）
+    const fast_drained = event_queue.drainRxRing();
+    if (fast_drained > 0) {
+        close_queue.flushPendingCloses();
+        return fast_drained;
+    }
+
     // P1-PERF 2026-09-08 (Task4): need_wakeup 闭环。
     // daemon 投递 desc 前检查此标志：app 忙于轮询（未置位）时跳过
     // write(eventfd)，消除高吞吐下每次投递的一次内核 write。
@@ -40,9 +47,9 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
             // 环上已有未消费数据，不进入内核睡眠，直接走下方 drain 路径。
             sleeping_marked = false;
             shm.clearAppSleeping();
-            _ = event_queue.drainRxRing();
+            const drained = event_queue.drainRxRing();
             close_queue.flushPendingCloses();
-            return 0;
+            return drained;
         }
     }
 
@@ -133,50 +140,6 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
 
     if (local_len > 0) {
         _ = stats.globalStageStats().completion_send_ready_calls.fetchAdd(@intCast(local_len), .monotonic);
-    }
-
-    {
-        const tick = stats.ipc_rx_pop_count.load(.monotonic);
-        var now_ts: std.os.linux.timespec = undefined;
-        _ = std.os.linux.clock_gettime(.MONOTONIC, &now_ts);
-        const now_ms: i64 = @as(i64, @intCast(now_ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(now_ts.nsec)), 1_000_000);
-        const should_log = (tick > 0 and tick % 128 == 0) or
-            (now_ms - v6_last_log_ms > 5000);
-        if (should_log) {
-            v6_last_log_ms = now_ms;
-            const d = stats.ipcDiagStats();
-            const ss = stats.getSocketStageSnapshot();
-            const ctrl_avg_ns: u64 = if (ss.ctrl_mutex_lock_calls > 0) ss.ctrl_mutex_lock_total_ns / ss.ctrl_mutex_lock_calls else 0;
-            const sp_avg_ns: u64 = if (ss.send_prepare_calls > 0) ss.send_prepare_total_ns / ss.send_prepare_calls else 0;
-            const eq_avg_ns: u64 = if (ss.enqueue_tx_calls > 0) ss.enqueue_tx_total_ns / ss.enqueue_tx_calls else 0;
-            const rf_avg_ns: u64 = if (ss.runtime_flush_calls > 0) ss.runtime_flush_total_ns / ss.runtime_flush_calls else 0;
-            const ipc_close_avg_ns: u64 = if (ss.ipc_close_calls > 0) ss.ipc_close_total_ns / ss.ipc_close_calls else 0;
-            const poll_avg_events: u64 = if (ss.poll_calls > 0) ss.poll_event_count / ss.poll_calls else 0;
-            std.log.warn("IPC_DIAG worker={} | send_calls={} badfd={} tx_push_ok={} tx_push_fail={} tx_eventfd={} rx_pop={}", .{
-                worker_id, d.calls, d.badfd, d.tx_push_ok, d.tx_push_fail, d.tx_eventfd, d.rx_pop,
-            });
-            std.log.warn("V6_STAGE worker={} | ctrl_mutex: n={} avg={d}us max={d}us | send_prepare: n={} avg={d}us max={d}us | enqueue_tx: n={} avg={d}us max={d}us | runtime_flush: n={} avg={d}us max={d}us | ipc_close: n={} avg={d}us max={d}us", .{
-                worker_id,
-                ss.ctrl_mutex_lock_calls,
-                @as(f64, @floatFromInt(ctrl_avg_ns)) / 1000.0,
-                @as(f64, @floatFromInt(ss.ctrl_mutex_lock_max_ns)) / 1000.0,
-                ss.send_prepare_calls,
-                @as(f64, @floatFromInt(sp_avg_ns)) / 1000.0,
-                @as(f64, @floatFromInt(ss.send_prepare_max_ns)) / 1000.0,
-                ss.enqueue_tx_calls,
-                @as(f64, @floatFromInt(eq_avg_ns)) / 1000.0,
-                @as(f64, @floatFromInt(ss.enqueue_tx_max_ns)) / 1000.0,
-                ss.runtime_flush_calls,
-                @as(f64, @floatFromInt(rf_avg_ns)) / 1000.0,
-                @as(f64, @floatFromInt(ss.runtime_flush_max_ns)) / 1000.0,
-                ss.ipc_close_calls,
-                @as(f64, @floatFromInt(ipc_close_avg_ns)) / 1000.0,
-                @as(f64, @floatFromInt(ss.ipc_close_max_ns)) / 1000.0,
-            });
-            std.log.warn("V6_POLL worker={} | poll_calls={} events={} avg_ev={d} empty={} wake_efd={} wake_uds={} wake_rx={}", .{
-                worker_id, ss.poll_calls, ss.poll_event_count, poll_avg_events, ss.poll_empty_count, ss.poll_wake_eventfd, ss.poll_wake_uds, ss.poll_wake_rx,
-            });
-        }
     }
 
     return count + local_len;
