@@ -89,7 +89,6 @@ pub fn initRuntime() void {
             .event_queue = std.ArrayList(SocketEvent).initCapacity(std.heap.c_allocator, 4096) catch unreachable,
             .mutex = .{},
             .wait_mutex = .{},
-            .is_sleeping = std.atomic.Value(bool).init(false),
         };
     }
 
