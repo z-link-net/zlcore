@@ -8,6 +8,17 @@ pub var init_state = std.atomic.Value(u8).init(@intFromEnum(InitState.uninit));
 pub var control_mutex = Mutex{};
 pub var registered_worker_count = std.atomic.Value(usize).init(0);
 pub var g_conn_owner_counter = std.atomic.Value(u64).init(0);
+pub var g_last_accept_ms = std.atomic.Value(i64).init(0);
+
+pub inline fn monotonicNowMs() i64 {
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
+}
+
+pub inline fn recordAcceptActivity() void {
+    g_last_accept_ms.store(monotonicNowMs(), .release);
+}
 
 pub inline fn lockControlMutex(comptime caller: []const u8) void {
     var ts_before: std.os.linux.timespec = undefined;

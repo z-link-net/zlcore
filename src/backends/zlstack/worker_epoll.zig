@@ -28,6 +28,9 @@ pub const WorkerState = struct {
     /// 标记当前 worker 是否阻塞在 epoll_wait (内核睡眠)。
     /// 醒着时为 false，enqueueLocalEvent/wakeWorker 跳过 write(queue_eventfd)。
     is_sleeping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// 优化项 14：busy-poll 系统调用自适应消除跟踪
+    busy_empty_streak: u32 = 0,
+    busy_skip_quota: u32 = 0,
 };
 
 pub var g_worker_states: [128]WorkerState = undefined;

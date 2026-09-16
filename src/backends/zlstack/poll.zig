@@ -31,6 +31,8 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     // 传入当前 worker_id，对自己属下的连接 0 次唤醒系统调用，外部 worker 批量去重唤醒
     const fast_drained = event_queue.drainRxRingForWorker(worker_id);
     if (fast_drained > 0) {
+        ws.busy_empty_streak = 0;
+        ws.busy_skip_quota = 0;
         close_queue.flushPendingCloses();
         return fast_drained;
     }
@@ -38,10 +40,37 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     // P0-PERF: 快速路径 2：若本地事件队列已有就绪事件（其他 Worker 投递），直接无锁快速返回
     const local_ready = if (ws.event_queue.items.len > ws.event_head) ws.event_queue.items.len - ws.event_head else 0;
     if (local_ready > 0) {
+        ws.busy_empty_streak = 0;
+        ws.busy_skip_quota = 0;
         close_queue.flushPendingCloses();
         return local_ready;
     }
 
+    // 优化项 14：busy-poll 系统调用自适应消除
+    // 只有在距离上一次建连活动超过 2000ms（进入稳态长连接传输）时，才启动系统调用跳过配额。
+    // 在建连活跃期（最近 2 秒有新连接），100% 执行真实 epoll_wait(0)，保证 8,000 并发长连接瞬时 0 延迟建立。
+    var is_steady_state = false;
+    if (timeout_ms == 0) {
+        const last_act = runtime.g_last_accept_ms.load(.acquire);
+        if (last_act > 0) {
+            const now_ms = runtime.monotonicNowMs();
+            is_steady_state = (now_ms - last_act) > 2000;
+        }
+    }
+
+    const should_syscall = blk: {
+        if (timeout_ms != 0) break :blk true;
+        if (!is_steady_state) {
+            ws.busy_empty_streak = 0;
+            ws.busy_skip_quota = 0;
+            break :blk true;
+        }
+        if (ws.busy_skip_quota > 0) {
+            ws.busy_skip_quota -= 1;
+            break :blk false;
+        }
+        break :blk true;
+    };
 
     // P1-PERF 2026-09-08 (Task4): need_wakeup 闭环。
     // daemon 投递 desc 前检查此标志：app 忙于轮询（未置位）时跳过
@@ -52,6 +81,8 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     //   3. epoll_wait 返回后立即清除标志，恢复 daemon 跳过 eventfd 写。
     var sleeping_marked = false;
     if (timeout_ms != 0) {
+        ws.busy_empty_streak = 0;
+        ws.busy_skip_quota = 0;
         shm.markAppSleeping();
         sleeping_marked = true;
 
@@ -69,51 +100,68 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     // P1-PERF: 使用每 worker 独立 epoll（未初始化时回退共享 backend epoll）。
     const epoll_fd = if (ws.epoll_fd >= 0) ws.epoll_fd else ipc.backend_epoll_fd;
     if (epoll_fd < 0) return error.EpollWaitFailed;
-    // P0-PERF 2026-09-01: clock_gettime 采样化。perf 实测每次 waitOn 前后
-    // 两次 clock_gettime 占 ~5.6% CPU（vDSO 虽有 ~20-30ns，但高频 busy-poll
-    // 下放大明显）。仅在每 256 次 poll 中采样一次计时，其余迭代跳过 syscall。
-    const poll_call_snapshot = stats.g_poll_calls.load(.monotonic);
-    const do_poll_profile = (poll_call_snapshot & 0xFF) == 0;
-    var poll_start: u64 = 0;
-    if (do_poll_profile) {
-        var ts_start: std.os.linux.timespec = undefined;
-        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts_start);
-        poll_start = @as(u64, @intCast(ts_start.sec)) * 1_000_000_000 + @as(u64, @intCast(ts_start.nsec));
-    }
-    const rc = std.os.linux.syscall4(
-        std.os.linux.SYS.epoll_wait,
-        @intCast(epoll_fd),
-        @intFromPtr(&ws.events),
-        ws.events.len,
-        @as(usize, @bitCast(@as(isize, timeout_ms))),
-    );
-    if (sleeping_marked) {
-        shm.clearAppSleeping();
-        sleeping_marked = false;
-    }
-    if (do_poll_profile) {
-        var ts_end: std.os.linux.timespec = undefined;
-        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts_end);
-        const poll_end: u64 = @as(u64, @intCast(ts_end.sec)) * 1_000_000_000 + @as(u64, @intCast(ts_end.nsec));
-        if (poll_end >= poll_start) {
-            const elapsed_ns = poll_end - poll_start;
-            _ = stats.g_poll_sys_calls.fetchAdd(1, .monotonic);
-            _ = stats.g_poll_sys_time_total_ns.fetchAdd(elapsed_ns, .monotonic);
-            var cur_max = stats.g_poll_sys_time_max_ns.load(.monotonic);
-            while (elapsed_ns > cur_max) {
-                if (stats.g_poll_sys_time_max_ns.cmpxchgWeak(cur_max, elapsed_ns, .monotonic, .monotonic)) |actual| {
-                    cur_max = actual;
-                } else {
-                    break;
+
+    var ev_count: usize = 0;
+    if (should_syscall) {
+        // P0-PERF 2026-09-01: clock_gettime 采样化。perf 实测每次 waitOn 前后
+        // 两次 clock_gettime 占 ~5.6% CPU（vDSO 虽有 ~20-30ns，但高频 busy-poll
+        // 下放大明显）。仅在每 256 次 poll 中采样一次计时，其余迭代跳过 syscall。
+        const poll_call_snapshot = stats.g_poll_calls.load(.monotonic);
+        const do_poll_profile = (poll_call_snapshot & 0xFF) == 0;
+        var poll_start: u64 = 0;
+        if (do_poll_profile) {
+            var ts_start: std.os.linux.timespec = undefined;
+            _ = std.os.linux.clock_gettime(.MONOTONIC, &ts_start);
+            poll_start = @as(u64, @intCast(ts_start.sec)) * 1_000_000_000 + @as(u64, @intCast(ts_start.nsec));
+        }
+        const rc = std.os.linux.syscall4(
+            std.os.linux.SYS.epoll_wait,
+            @intCast(epoll_fd),
+            @intFromPtr(&ws.events),
+            ws.events.len,
+            @as(usize, @bitCast(@as(isize, timeout_ms))),
+        );
+        if (sleeping_marked) {
+            shm.clearAppSleeping();
+            sleeping_marked = false;
+        }
+        if (do_poll_profile) {
+            var ts_end: std.os.linux.timespec = undefined;
+            _ = std.os.linux.clock_gettime(.MONOTONIC, &ts_end);
+            const poll_end: u64 = @as(u64, @intCast(ts_end.sec)) * 1_000_000_000 + @as(u64, @intCast(ts_end.nsec));
+            if (poll_end >= poll_start) {
+                const elapsed_ns = poll_end - poll_start;
+                _ = stats.g_poll_sys_calls.fetchAdd(1, .monotonic);
+                _ = stats.g_poll_sys_time_total_ns.fetchAdd(elapsed_ns, .monotonic);
+                var cur_max = stats.g_poll_sys_time_max_ns.load(.monotonic);
+                while (elapsed_ns > cur_max) {
+                    if (stats.g_poll_sys_time_max_ns.cmpxchgWeak(cur_max, elapsed_ns, .monotonic, .monotonic)) |actual| {
+                        cur_max = actual;
+                    } else {
+                        break;
+                    }
                 }
             }
         }
-    }
-    if (std.os.linux.errno(rc) != .SUCCESS) return error.EpollWaitFailed;
-    const ev_count: usize = @intCast(rc);
-    _ = stats.g_poll_event_count.fetchAdd(@intCast(ev_count), .monotonic);
-    if (ev_count == 0) {
-        _ = stats.g_poll_empty_count.fetchAdd(1, .monotonic);
+        if (std.os.linux.errno(rc) != .SUCCESS) return error.EpollWaitFailed;
+        ev_count = @intCast(rc);
+        _ = stats.g_poll_event_count.fetchAdd(@intCast(ev_count), .monotonic);
+        if (ev_count == 0) {
+            _ = stats.g_poll_empty_count.fetchAdd(1, .monotonic);
+            if (timeout_ms == 0) {
+                ws.busy_empty_streak +%= 1;
+                if (ws.busy_empty_streak >= 4) {
+                    ws.busy_skip_quota = 7;
+                } else if (ws.busy_empty_streak >= 2) {
+                    ws.busy_skip_quota = 3;
+                } else {
+                    ws.busy_skip_quota = 1;
+                }
+            }
+        } else {
+            ws.busy_empty_streak = 0;
+            ws.busy_skip_quota = 0;
+        }
     }
     var count: usize = 0;
     for (ws.events[0..ev_count]) |event| {

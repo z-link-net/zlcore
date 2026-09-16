@@ -767,6 +767,7 @@ pub fn acceptOn(listener_id: u64, _worker_id: u16) !u64 {
     if (pending_rx.hasPendingRx(resp.conn_id)) {
         pending_rx.replayPendingRxForConn(resp.conn_id);
     }
+    runtime.recordAcceptActivity();
     return resp.conn_id;
 }
 
@@ -809,6 +810,7 @@ pub fn acceptBatch(listener_id: u64, max_count: usize, out_conns: []u64) !usize 
                     pending_rx.replayPendingRxForConn(conn_id);
                 }
             }
+            if (popped > 0) runtime.recordAcceptActivity();
             return popped;
         }
     }
@@ -894,6 +896,7 @@ pub fn acceptBatch(listener_id: u64, max_count: usize, out_conns: []u64) !usize 
             pending_rx.replayPendingRxForConn(conn_id);
         }
     }
+    if (count > 0) runtime.recordAcceptActivity();
     return count;
 }
 
