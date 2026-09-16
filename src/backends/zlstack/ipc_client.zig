@@ -529,7 +529,13 @@ pub fn enableZeroCopyTx() !void {
     runtime.lockControlMutex("enableZeroCopyTx");
     defer runtime.control_mutex.unlock();
 
+    return enableZeroCopyTxLocked();
+}
+
+pub fn enableZeroCopyTxLocked() !void {
     if (shm.hasUmemMapped()) return;
+    if (!ipc.ipc_connected or ipc.uds_fd < 0) return error.NotConnected;
+
     const header = shm.g_pool_header orelse return error.BackendUnavailable;
     const queue_count: u32 = if (header.lend_queue_count > 0)
         @min(header.lend_queue_count, zabi.shm_pool.MAX_AF_XDP_QUEUES)
@@ -665,6 +671,9 @@ pub fn listenOnAllShards(port: u16) !void {
     }
 
     std.log.info("listenOnAllShards SUCCESS: port={} listener_id={}", .{ port, resp.listener_id });
+    enableZeroCopyTxLocked() catch |err| {
+        std.log.warn("listenOnAllShards: enableZeroCopyTx auto-init warning: {any}", .{err});
+    };
 }
 
 pub fn handoffTakeover(old_pid: i32, port: u16) !u32 {

@@ -94,6 +94,8 @@ pub var ipc_send_calls: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var ipc_send_badfd: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var ipc_tx_push_ok: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var ipc_tx_push_fail: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var ipc_tx_lent_ok: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var ipc_tx_copy_fallback: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var ipc_tx_eventfd_write: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var ipc_tx_eventfd_skipped: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var ipc_rx_pop_count: std.atomic.Value(u64) = .{ .raw = 0 };
