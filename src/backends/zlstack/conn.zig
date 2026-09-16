@@ -230,7 +230,7 @@ pub inline fn removeConn(conn_id: u64) ?*Connection {
 }
 
 pub fn getStateById(conn_id: u64) ConnState {
-    if (getConn(conn_id)) |conn| {
+    if (getConnCached(conn_id)) |conn| {
         // Note: 这里没有持有 conn.mutex，state 读取可能有竞态，
         // 但 getStateById 仅用于快速判断连接是否存在，不要求精确状态。
         return conn.state;
@@ -239,14 +239,14 @@ pub fn getStateById(conn_id: u64) ConnState {
 }
 
 pub fn isIpcOwned(handle: u64) bool {
-    if (getConn(handle)) |conn| {
+    if (getConnCached(handle)) |conn| {
         return conn.ipc_owned;
     }
     return false;
 }
 
 pub fn eventQueueProjection(handle: u64) u16 {
-    if (getConn(handle)) |conn| {
+    if (getConnCached(handle)) |conn| {
         conn.mutex.lock();
         defer conn.mutex.unlock();
         return conn.owner_worker_id;
@@ -262,7 +262,7 @@ pub fn eventQueueProjection(handle: u64) u16 {
 }
 
 pub fn setConnWorker(conn_id: u64, worker_id: u16) void {
-    if (getConn(conn_id)) |conn| {
+    if (getConnCached(conn_id)) |conn| {
         conn.mutex.lock();
         defer conn.mutex.unlock();
         if (conn.owner_worker_id != worker_id) {

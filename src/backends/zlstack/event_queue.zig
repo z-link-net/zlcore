@@ -130,7 +130,8 @@ pub fn drainRxRingForWorker(caller_worker_id: ?u16) usize {
                 continue;
             }
 
-            const conn_opt = conn.getConn(desc.conn_id);
+            // P0-PERF: 线程本地无锁缓存查找（0 全局分片锁，0 哈希竞争）
+            const conn_opt = conn.getConnCached(desc.conn_id);
 
             if (conn_opt) |c| {
                 c.mutex.lock();

@@ -42,6 +42,7 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
         return local_ready;
     }
 
+
     // P1-PERF 2026-09-08 (Task4): need_wakeup 闭环。
     // daemon 投递 desc 前检查此标志：app 忙于轮询（未置位）时跳过
     // write(eventfd)，消除高吞吐下每次投递的一次内核 write。
