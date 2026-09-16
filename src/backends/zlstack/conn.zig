@@ -115,14 +115,39 @@ fn connPoolPut(c: *Connection) void {
     g_conn_pool_head = c;
 }
 
-/// 分配连接对象：优先从池取，池空则堆分配。返回后调用方需自行填充字段。
+/// 分配连接对象：优先从池取（保留 rx_descs 容量零 malloc），池空则堆分配。
 pub inline fn allocConn() !*Connection {
-    if (connPoolGet()) |c| return c;
-    return std.heap.c_allocator.create(Connection);
+    if (connPoolGet()) |c| {
+        c.rx_descs.clearRetainingCapacity();
+        c.rx_head = 0;
+        c.partial_desc = null;
+        c.last_tx_notify_ns.store(0, .monotonic);
+        c.mutex = .{};
+        return c;
+    }
+    const c = try std.heap.c_allocator.create(Connection);
+    c.* = .{
+        .conn_id = 0,
+        .state = .init,
+        .rx_eventfd = -1,
+        .tx_eventfd = -1,
+        .partial_desc = null,
+        .rx_descs = std.ArrayList(ShmDescriptor).initCapacity(std.heap.c_allocator, 16) catch std.ArrayList(ShmDescriptor).empty,
+        .rx_head = 0,
+        .mutex = .{},
+        .ipc_owned = false,
+        .direct_mode = false,
+        .owner_worker_id = 0,
+        .queue_id = 0,
+    };
+    return c;
 }
 
-/// 释放连接对象：回收进池（不销毁 —— 保证 Local Conn Cache 指针安全）。
+/// 释放连接对象：回收进池（保留容量不销毁 —— 保证 Local Conn Cache 指针安全与零分配复用）。
 pub inline fn releaseConn(c: *Connection) void {
+    c.rx_descs.clearRetainingCapacity();
+    c.rx_head = 0;
+    c.partial_desc = null;
     connPoolPut(c);
 }
 

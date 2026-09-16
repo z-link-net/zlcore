@@ -15,6 +15,7 @@ const PendingRxQueue = struct {
 };
 var pending_rx = std.AutoHashMap(u64, PendingRxQueue).init(std.heap.c_allocator);
 var last_pending_rx_cleanup_ms: i64 = 0;
+pub var g_pending_rx_count = std.atomic.Value(usize).init(0);
 
 pub fn appendPendingRx(conn_id: u64, desc: ShmDescriptor) void {
     pending_rx_mutex.lock();
@@ -39,6 +40,7 @@ pub fn appendPendingRx(conn_id: u64, desc: ShmDescriptor) void {
             },
             .created_at_ms = now_ms,
         };
+        _ = g_pending_rx_count.fetchAdd(1, .release);
     }
     gop.value_ptr.descs.append(std.heap.c_allocator, desc) catch {
         std.log.warn("ZLCORE appendPendingRx: append failed conn_id={}", .{conn_id});
@@ -58,6 +60,7 @@ pub fn replayPendingRxForConn(conn_id: u64) void {
         pending_rx_mutex.unlock();
         return;
     };
+    _ = g_pending_rx_count.fetchSub(1, .release);
     pending_rx_mutex.unlock();
 
     var val = entry.value;
@@ -123,6 +126,8 @@ pub fn replayPendingRxForConn(conn_id: u64) void {
 }
 
 pub fn cleanupPendingRx() void {
+    if (g_pending_rx_count.load(.acquire) == 0) return;
+
     var now_ts: std.os.linux.timespec = undefined;
     _ = std.os.linux.clock_gettime(.MONOTONIC, &now_ts);
     const now_ms: i64 = @as(i64, @intCast(now_ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(now_ts.nsec)), 1_000_000);
@@ -149,6 +154,7 @@ pub fn cleanupPendingRx() void {
                 if (desc.len > 0) shm.shmReleaseBuffer(desc.buf_index);
             }
             val.descs.deinit(std.heap.c_allocator);
+            _ = g_pending_rx_count.fetchSub(1, .release);
         }
     }
     pending_rx_mutex.unlock();

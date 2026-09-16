@@ -12,11 +12,17 @@ const CloseBatchReq = zabi.ipc.CloseBatchReq;
 var pending_closes_mutex = Mutex{};
 var pending_closes = std.ArrayList(u64).empty;
 
+pub var g_pending_close_count = std.atomic.Value(usize).init(0);
+
 pub fn flushPendingCloses() void {
-    pending_rx.cleanupPendingRx();
+    if (g_pending_close_count.load(.acquire) == 0) return;
+
     pending_closes_mutex.lock();
     defer pending_closes_mutex.unlock();
-    if (pending_closes.items.len == 0) return;
+    if (pending_closes.items.len == 0) {
+        g_pending_close_count.store(0, .release);
+        return;
+    }
 
     var i: usize = 0;
 
@@ -76,6 +82,7 @@ pub fn flushPendingCloses() void {
             std.mem.copyForwards(u64, pending_closes.items[0..remaining], pending_closes.items[i..pending_closes.items.len]);
         }
         pending_closes.items.len = remaining;
+        g_pending_close_count.store(remaining, .release);
     }
 }
 
@@ -83,4 +90,5 @@ pub fn enqueuePendingClose(conn_id: u64) void {
     pending_closes_mutex.lock();
     pending_closes.append(std.heap.c_allocator, conn_id) catch {};
     pending_closes_mutex.unlock();
+    _ = g_pending_close_count.fetchAdd(1, .release);
 }

@@ -281,7 +281,8 @@ pub fn close(conn_id: u64) !void {
         }
         shm.shmReleaseBuffer(desc.buf_index);
     }
-    c.rx_descs.deinit(std.heap.c_allocator);
+    c.rx_descs.clearRetainingCapacity();
+    c.rx_head = 0;
 
     // P0-TASK9 2026-09-09: 连接对象回收到池而非销毁，保证 Local Conn Cache
     // 中的指针永不离散。池重用时新 conn_id 会替换缓存条目。

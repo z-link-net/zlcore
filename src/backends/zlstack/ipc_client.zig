@@ -791,21 +791,17 @@ pub fn acceptBatch(listener_id: u64, max_count: usize, out_conns: []u64) !usize 
                 mixed ^= mixed >> 31;
                 const conn_owner: u16 = @intCast(mixed % @as(u64, @intCast(@max(runtime.g_worker_count, 1))));
 
-                const c = std.heap.c_allocator.create(conn.Connection) catch unreachable;
-                c.* = .{
-                    .conn_id = conn_id,
-                    .state = .connected,
-                    .rx_eventfd = -1,
-                    .tx_eventfd = ipc.app_tx_eventfd,
-                    .partial_desc = null,
-                    .rx_descs = std.ArrayList(ShmDescriptor).initCapacity(std.heap.c_allocator, 0) catch unreachable,
-                    .mutex = .{},
-                    .ipc_owned = true,
-                    .owner_worker_id = conn_owner,
-                    .queue_id = slots[i].queue_id,
-                };
+                const c = conn.allocConn() catch unreachable;
+                c.conn_id = conn_id;
+                c.state = .connected;
+                c.rx_eventfd = -1;
+                c.tx_eventfd = ipc.app_tx_eventfd;
+                c.partial_desc = null;
+                c.mutex = .{};
+                c.ipc_owned = true;
+                c.owner_worker_id = conn_owner;
+                c.queue_id = slots[i].queue_id;
                 conn.putConnCached(conn_id, c) catch {
-                    c.rx_descs.deinit(std.heap.c_allocator);
                     conn.releaseConn(c);
                     continue;
                 };
@@ -862,24 +858,20 @@ pub fn acceptBatch(listener_id: u64, max_count: usize, out_conns: []u64) !usize 
         mixed ^= mixed >> 31;
         const conn_owner: u16 = @intCast(mixed % @as(u64, @intCast(@max(runtime.g_worker_count, 1))));
 
-        const c = std.heap.c_allocator.create(conn.Connection) catch unreachable;
+        const c = conn.allocConn() catch unreachable;
         var conn_installed = false;
         errdefer if (!conn_installed) {
-            c.rx_descs.deinit(std.heap.c_allocator);
             conn.releaseConn(c);
         };
-        c.* = .{
-            .conn_id = conn_id,
-            .state = .connected,
-            .rx_eventfd = rx_fd,
-            .tx_eventfd = tx_fd,
-            .partial_desc = null,
-            .rx_descs = std.ArrayList(ShmDescriptor).initCapacity(std.heap.c_allocator, 0) catch unreachable,
-            .mutex = .{},
-            .ipc_owned = true,
-            .owner_worker_id = conn_owner,
-            .queue_id = resp.queue_ids[i],
-        };
+        c.conn_id = conn_id;
+        c.state = .connected;
+        c.rx_eventfd = rx_fd;
+        c.tx_eventfd = tx_fd;
+        c.partial_desc = null;
+        c.mutex = .{};
+        c.ipc_owned = true;
+        c.owner_worker_id = conn_owner;
+        c.queue_id = resp.queue_ids[i];
         if (!is_shared_channel) {
             if (rx_fd < 0 or tx_fd < 0) {
                 std.log.warn("ZLCORE acceptBatch: missing eventfds for conn_id={} rx_fd={} tx_fd={}", .{ conn_id, rx_fd, tx_fd });
