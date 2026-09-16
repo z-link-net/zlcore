@@ -95,6 +95,7 @@ pub var ipc_send_badfd: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var ipc_tx_push_ok: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var ipc_tx_push_fail: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var ipc_tx_eventfd_write: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var ipc_tx_eventfd_skipped: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var ipc_rx_pop_count: std.atomic.Value(u64) = .{ .raw = 0 };
 
 const XdpDebugInfo = extern struct {
@@ -108,13 +109,14 @@ const XdpDebugInfo = extern struct {
 
 var g_xdp_debug_info: XdpDebugInfo = .{ .rx_seen_packets = 0, .rx_dropped_sys = 0, .poll_calls = 0, .poll_sys_calls = 0, .poll_sys_time_total_ns = 0, .poll_sys_time_max_ns = 0 };
 
-pub fn ipcDiagStats() struct { calls: u64, badfd: u64, tx_push_ok: u64, tx_push_fail: u64, tx_eventfd: u64, rx_pop: u64 } {
+pub fn ipcDiagStats() struct { calls: u64, badfd: u64, tx_push_ok: u64, tx_push_fail: u64, tx_eventfd: u64, tx_eventfd_skipped: u64, rx_pop: u64 } {
     return .{
         .calls = ipc_send_calls.load(.monotonic),
         .badfd = ipc_send_badfd.load(.monotonic),
         .tx_push_ok = ipc_tx_push_ok.load(.monotonic),
         .tx_push_fail = ipc_tx_push_fail.load(.monotonic),
         .tx_eventfd = ipc_tx_eventfd_write.load(.monotonic),
+        .tx_eventfd_skipped = ipc_tx_eventfd_skipped.load(.monotonic),
         .rx_pop = ipc_rx_pop_count.load(.monotonic),
     };
 }

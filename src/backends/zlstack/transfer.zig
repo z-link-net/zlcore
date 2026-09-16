@@ -12,6 +12,24 @@ const ipc_client = @import("ipc_client.zig");
 const ShmDescriptor = zabi.ipc.ShmDescriptor;
 const SendRequest = socket_traits.SendRequest;
 
+threadlocal var tl_pending_tx_notifies: usize = 0;
+threadlocal var tl_unique_fds: [16]i32 = [_]i32{-1} ** 16;
+threadlocal var tl_fd_count: usize = 0;
+
+pub const TX_NOTIFY_BATCH_THRESHOLD: usize = 64;
+
+pub fn flushPendingTxNotify() void {
+    if (tl_pending_tx_notifies > 0 and tl_fd_count > 0) {
+        const val: u64 = 1;
+        for (tl_unique_fds[0..tl_fd_count]) |ufd| {
+            _ = std.os.linux.write(ufd, @ptrCast(&val), 8);
+            _ = stats.ipc_tx_eventfd_write.fetchAdd(1, .monotonic);
+        }
+        tl_pending_tx_notifies = 0;
+        tl_fd_count = 0;
+    }
+}
+
 pub fn send(conn_id: u64, buf: []const u8) !usize {
     // P0-PERF: 移除热路径中的 6 次 clock_gettime 系统调用和 3 个 CAS 循环。
     // 原实现每次 send() 调用 6 次 clock_gettime (vDSO ~20-30ns/次 = 120-180ns)
@@ -44,7 +62,8 @@ pub fn send(conn_id: u64, buf: []const u8) !usize {
         .flags = 0,
     };
 
-    if (!shm.txPush(desc)) {
+    const push_res = shm.txPushWithStatus(desc);
+    if (!push_res.ok) {
         shm.shmReleaseBuffer(buf_idx);
         _ = stats.ipc_tx_push_fail.fetchAdd(1, .monotonic);
         return error.WouldBlock;
@@ -52,15 +71,25 @@ pub fn send(conn_id: u64, buf: []const u8) !usize {
     _ = stats.ipc_tx_push_ok.fetchAdd(1, .monotonic);
 
     if (c.tx_eventfd >= 0) {
-        var ts: std.os.linux.timespec = undefined;
-        _ = std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &ts);
-        const now: u64 = @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
-        const last = c.last_tx_notify_ns.load(.monotonic);
-        if (now -% last >= 50_000) {
-            c.last_tx_notify_ns.store(now, .monotonic);
-            const val: u64 = 1;
-            _ = std.os.linux.write(c.tx_eventfd, @ptrCast(&val), 8);
-            _ = stats.ipc_tx_eventfd_write.fetchAdd(1, .monotonic);
+        const ufd = c.tx_eventfd;
+        var exists = false;
+        for (tl_unique_fds[0..tl_fd_count]) |existing| {
+            if (existing == ufd) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists and tl_fd_count < tl_unique_fds.len) {
+            tl_unique_fds[tl_fd_count] = ufd;
+            tl_fd_count += 1;
+        }
+        tl_pending_tx_notifies += 1;
+
+        const should_notify = push_res.was_empty or (tl_pending_tx_notifies >= TX_NOTIFY_BATCH_THRESHOLD);
+        if (should_notify) {
+            flushPendingTxNotify();
+        } else {
+            _ = stats.ipc_tx_eventfd_skipped.fetchAdd(1, .monotonic);
         }
     }
 
@@ -327,8 +356,9 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
 
     if (count == 0) return 0;
 
-    // 真正批量推送：通过 txPushBatch 一次性预留槽位并原子写入
-    const pushed = shm.txPushBatch(descs[0..count]);
+    // 真正批量推送：通过 txPushBatchWithStatus 一次性预留槽位并原子写入
+    const push_res = shm.txPushBatchWithStatus(descs[0..count]);
+    const pushed = push_res.pushed;
     if (pushed > 0) {
         _ = stats.ipc_tx_push_ok.fetchAdd(pushed, .monotonic);
     }
@@ -343,10 +373,30 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
         if (pushed == 0) return error.WouldBlock;
     }
 
-    const val: u64 = 1;
     for (unique_fds[0..fd_count]) |ufd| {
-        _ = std.os.linux.write(ufd, @ptrCast(&val), 8);
-        _ = stats.ipc_tx_eventfd_write.fetchAdd(1, .monotonic);
+        var exists = false;
+        for (tl_unique_fds[0..tl_fd_count]) |existing| {
+            if (existing == ufd) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists and tl_fd_count < tl_unique_fds.len) {
+            tl_unique_fds[tl_fd_count] = ufd;
+            tl_fd_count += 1;
+        }
+    }
+    tl_pending_tx_notifies += pushed;
+
+    // 自适应通知合并减频：
+    // 1. 环从“空变为非空”必须立即通知 daemon 启动消费（零排队延迟）；
+    // 2. 累加未通知包数达到阈值（64）时刷新，保证大流量下连续流水线吞吐；
+    // 3. 否则跳过 eventfd write，大幅削减内核上下文切换。
+    const should_notify = push_res.was_empty or (tl_pending_tx_notifies >= TX_NOTIFY_BATCH_THRESHOLD);
+    if (should_notify) {
+        flushPendingTxNotify();
+    } else {
+        _ = stats.ipc_tx_eventfd_skipped.fetchAdd(fd_count, .monotonic);
     }
 
     return pushed;

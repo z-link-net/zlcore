@@ -300,8 +300,8 @@ pub fn shmReleaseBuffer(buf_idx: u32) void {
     }
 }
 
-pub fn txPush(desc: ShmDescriptor) bool {
-    if (g_tx_ring == null or g_pool_header == null) return false;
+pub fn txPushWithStatus(desc: ShmDescriptor) struct { ok: bool, was_empty: bool } {
+    if (g_tx_ring == null or g_pool_header == null) return .{ .ok = false, .was_empty = false };
 
     const ring = g_tx_ring.?;
     const header = g_pool_header.?;
@@ -309,20 +309,26 @@ pub fn txPush(desc: ShmDescriptor) bool {
 
     while (true) {
         const w = header.tx_write_index.load(.monotonic);
+        const r = header.tx_read_index.load(.monotonic);
+        const used = w -% r;
+        if (used >= header.ring_capacity) return .{ .ok = false, .was_empty = false };
+
         const slot = &ring[w & mask];
         const seq = slot.sequence.load(.acquire);
         if (seq == w) {
             if (header.tx_write_index.cmpxchgWeak(w, w + 1, .acq_rel, .acquire) == null) {
                 slot.desc = desc;
                 slot.sequence.store(w + 1, .release);
-                return true;
+                return .{ .ok = true, .was_empty = (used == 0) };
             }
             continue;
         }
-        const r = header.tx_read_index.load(.monotonic);
-        if (w -% r >= header.ring_capacity) return false;
         std.atomic.spinLoopHint();
     }
+}
+
+pub fn txPush(desc: ShmDescriptor) bool {
+    return txPushWithStatus(desc).ok;
 }
 
 // ==========================================================================
@@ -453,8 +459,13 @@ pub fn lendReturnChunk(chunk_idx: u64) void {
     }
 }
 
-pub fn txPushBatch(descs: []const ShmDescriptor) usize {
-    if (descs.len == 0 or g_tx_ring == null or g_pool_header == null) return 0;
+pub const TxPushBatchResult = struct {
+    pushed: usize,
+    was_empty: bool,
+};
+
+pub fn txPushBatchWithStatus(descs: []const ShmDescriptor) TxPushBatchResult {
+    if (descs.len == 0 or g_tx_ring == null or g_pool_header == null) return .{ .pushed = 0, .was_empty = false };
 
     const ring = g_tx_ring.?;
     const header = g_pool_header.?;
@@ -465,7 +476,7 @@ pub fn txPushBatch(descs: []const ShmDescriptor) usize {
         const w = header.tx_write_index.load(.monotonic);
         const r = header.tx_read_index.load(.monotonic);
         const used = w -% r;
-        if (used >= cap) return 0;
+        if (used >= cap) return .{ .pushed = 0, .was_empty = false };
 
         const available = cap - used;
         const to_push: u32 = @intCast(@min(descs.len, available));
@@ -487,9 +498,16 @@ pub fn txPushBatch(descs: []const ShmDescriptor) usize {
                 slot.desc = descs[i];
                 slot.sequence.store(pos + 1, .release);
             }
-            return to_push;
+            return .{
+                .pushed = to_push,
+                .was_empty = (used == 0),
+            };
         }
     }
+}
+
+pub fn txPushBatch(descs: []const ShmDescriptor) usize {
+    return txPushBatchWithStatus(descs).pushed;
 }
 
 pub fn poolRxPop(out_desc: *ShmDescriptor) bool {
