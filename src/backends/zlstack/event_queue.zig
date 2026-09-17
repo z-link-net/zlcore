@@ -108,7 +108,7 @@ pub fn drainRxRingForWorker(caller_worker_id: ?u16) usize {
     var wake_mask: u128 = 0;
 
     while (true) {
-        const popped = shm.poolRxPopBatch(&pop_buf);
+        const popped = shm.poolRxPopBatchForWorker(caller_worker_id, &pop_buf);
         if (popped == 0) break;
         _ = stats.ipc_rx_pop_count.fetchAdd(popped, .monotonic);
         count += popped;

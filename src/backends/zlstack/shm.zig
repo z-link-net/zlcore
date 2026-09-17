@@ -37,6 +37,10 @@ pub const ShmPoolHeader = extern struct {
     close_read_index: std.atomic.Value(u64) align(64),
     lifecycle_ring_capacity: u32 align(64),
     lifecycle_ring_mask: u32,
+    // P0-TASK18: Per-Shard RX SPSC Sub-Rings (Daemon Shard i -> App)
+    rx_sub_rings: [zabi.shm_pool.MAX_SHM_SHARDS]zabi.shm_pool.ShmSubRing align(64),
+    sub_ring_capacity: u32 align(64),
+    sub_ring_mask: u32,
 };
 
 // 编译期强制：本地副本必须与 zlstack-abi 的 ShmPoolHeader 尺寸一致，
@@ -510,70 +514,56 @@ pub fn txPushBatch(descs: []const ShmDescriptor) usize {
     return txPushBatchWithStatus(descs).pushed;
 }
 
-pub fn poolRxPop(out_desc: *ShmDescriptor) bool {
-    if (g_rx_ring == null or g_pool_header == null) return false;
-
-    const ring = g_rx_ring.?;
-    const header = g_pool_header.?;
-    const mask = header.ring_mask;
-
-    while (true) {
-        const r = header.rx_read_index.load(.monotonic);
-        const slot = &ring[r & mask];
-        const seq = slot.sequence.load(.acquire);
-
-        if (seq == r + 1) {
-            if (header.rx_read_index.cmpxchgWeak(r, r + 1, .acq_rel, .acquire) == null) {
-                out_desc.* = slot.desc;
-                slot.sequence.store(r + header.ring_capacity, .release);
-                return true;
-            }
-            continue;
-        }
-
-        const w = header.rx_write_index.load(.monotonic);
-        if (r == w) return false;
-
-        std.atomic.spinLoopHint();
-    }
+pub fn poolRxPopBatch(out_descs: []ShmDescriptor) usize {
+    return poolRxPopBatchForWorker(null, out_descs);
 }
 
-pub fn poolRxPopBatch(out_descs: []ShmDescriptor) usize {
+pub fn poolRxPopBatchForWorker(caller_worker_id: ?u16, out_descs: []ShmDescriptor) usize {
     if (out_descs.len == 0 or g_rx_ring == null or g_pool_header == null) return 0;
 
     const ring = g_rx_ring.?;
     const header = g_pool_header.?;
-    const mask = header.ring_mask;
-    const cap = header.ring_capacity;
+    const sub_cap = header.sub_ring_capacity;
+    const sub_mask = header.sub_ring_mask;
+    const start_shard = if (caller_worker_id) |wid| (wid % zabi.shm_pool.MAX_SHM_SHARDS) else 0;
 
-    while (true) {
-        const r = header.rx_read_index.load(.monotonic);
-        const w = header.rx_write_index.load(.monotonic);
-        if (r == w) return 0;
+    var total_popped: usize = 0;
+    var step: usize = 0;
+    while (step < zabi.shm_pool.MAX_SHM_SHARDS and total_popped < out_descs.len) : (step += 1) {
+        const s = (start_shard + step) % zabi.shm_pool.MAX_SHM_SHARDS;
+        const sub_ring = &header.rx_sub_rings[s];
 
-        const available = w -% r;
-        const to_pop_max = @min(out_descs.len, available);
-
-        var ready_count: u32 = 0;
-        while (ready_count < to_pop_max) : (ready_count += 1) {
-            const pos = r + ready_count;
-            const slot = &ring[pos & mask];
-            if (slot.sequence.load(.acquire) != pos + 1) break;
+        // 非阻塞 tryLock: 保证同一时刻只有一个 worker 收割该 sub-ring
+        if (sub_ring.drain_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            continue; // 正在被其他 worker 收割，立即切换下一个环
         }
+        defer sub_ring.drain_lock.store(false, .release);
 
-        if (ready_count == 0) return 0;
+        const r = sub_ring.read_index.load(.monotonic);
+        const w = sub_ring.write_index.load(.acquire);
+        if (r == w) continue; // 队列空
 
-        if (header.rx_read_index.cmpxchgWeak(r, r + ready_count, .acq_rel, .acquire) == null) {
-            var i: u32 = 0;
-            while (i < ready_count) : (i += 1) {
-                const pos = r + i;
-                const slot = &ring[pos & mask];
-                out_descs[i] = slot.desc;
-                slot.sequence.store(pos + cap, .release);
-            }
-            return ready_count;
+        const available = @as(usize, @intCast(w -% r));
+        const to_pop = @min(out_descs.len - total_popped, available);
+
+        var i: usize = 0;
+        while (i < to_pop) : (i += 1) {
+            const slot_idx = s * sub_cap + ((r + i) & sub_mask);
+            out_descs[total_popped + i] = ring[slot_idx].desc;
         }
+        sub_ring.read_index.store(r + to_pop, .release);
+        total_popped += to_pop;
     }
+    return total_popped;
+}
+
+pub fn poolRxPop(out_desc: *ShmDescriptor) bool {
+    var buf: [1]ShmDescriptor = undefined;
+    if (poolRxPopBatch(&buf) > 0) {
+        out_desc.* = buf[0];
+        return true;
+    }
+    return false;
 }
 
 pub fn poolAcceptPopBatch(out_slots: []ShmAcceptSlot) usize {
