@@ -83,6 +83,7 @@ pub const udpClose = udp.udpClose;
 pub const udpSendTo = udp.udpSendTo;
 pub const udpRecv = udp.udpRecv;
 pub const recvZc = udp.recvZc;
+pub const recvUdpZc = udp.recvUdpZc;
 
 // Routing / ownership (conn)
 pub const setConnWorker = conn.setConnWorker;

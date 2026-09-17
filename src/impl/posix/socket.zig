@@ -649,6 +649,18 @@ pub fn recvZc(handle: UdpHandle) !ZcBuffer {
     };
 }
 
+pub fn recvUdpZc(handle: UdpHandle) !socket_traits.UdpDatagramView {
+    const res = try udpRecv(handle, &tl_udp_zc_buf);
+    return socket_traits.UdpDatagramView{
+        .data = tl_udp_zc_buf[0..res.n],
+        .remote_ip = res.remote_ip,
+        .remote_port = res.remote_port,
+        .local_port = 0,
+        .lease_handle = null,
+        .gso_size = 0,
+    };
+}
+
 pub fn releaseZcBuffer(zc_handle: *anyopaque) void {
     _ = zc_handle;
 }

@@ -213,6 +213,10 @@ pub fn initRuntime() void {
     current_offset += @sizeOf(shm.ShmCloseSlot) * shm.LIFECYCLE_RING_CAPACITY;
     current_offset = std.mem.alignForward(usize, current_offset, 64);
 
+    const udp_rx_ring_offset = current_offset;
+    current_offset += @sizeOf(zabi.shm_pool.ShmUdpDesc) * (zabi.shm_pool.DEFAULT_UDP_SUB_RING_CAPACITY * zabi.shm_pool.MAX_SHM_SHARDS);
+    current_offset = std.mem.alignForward(usize, current_offset, 64);
+
     const buffers_offset = current_offset;
 
     shm.g_rx_ring = @as([*]shm.ShmSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + rx_ring_offset)))));
@@ -222,6 +226,7 @@ pub fn initRuntime() void {
     shm.g_lend_stack = @as([*]u64, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + lend_stack_offset)))))[0..max_lend_entries];
     shm.g_accept_ring = @as([*]shm.ShmAcceptSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + accept_ring_offset)))));
     shm.g_close_ring = @as([*]shm.ShmCloseSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + close_ring_offset)))));
+    shm.g_udp_rx_ring = @as([*]zabi.shm_pool.ShmUdpDesc, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + udp_rx_ring_offset)))));
     shm.g_buffers = @as([*]u8, @ptrFromInt(base_addr + buffers_offset));
     shm.g_buffer_count = buffer_count;
     shm.g_buffer_size = shm.g_pool_header.?.buffer_size;

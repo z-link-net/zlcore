@@ -41,6 +41,10 @@ pub const ShmPoolHeader = extern struct {
     rx_sub_rings: [zabi.shm_pool.MAX_SHM_SHARDS]zabi.shm_pool.ShmSubRing align(64),
     sub_ring_capacity: u32 align(64),
     sub_ring_mask: u32,
+    // P1: Per-Shard UDP RX SPSC Sub-Rings (Daemon Shard i -> App UDP)
+    udp_rx_sub_rings: [zabi.shm_pool.MAX_SHM_SHARDS]zabi.shm_pool.ShmUdpSubRing align(64),
+    udp_sub_ring_capacity: u32 align(64),
+    udp_sub_ring_mask: u32,
 };
 
 // 编译期强制：本地副本必须与 zlstack-abi 的 ShmPoolHeader 尺寸一致，
@@ -121,6 +125,7 @@ pub const ShmCloseSlot = zabi.shm_pool.ShmCloseSlot;
 
 pub var g_accept_ring: ?[*]ShmAcceptSlot = null;
 pub var g_close_ring: ?[*]ShmCloseSlot = null;
+pub var g_udp_rx_ring: ?[*]zabi.shm_pool.ShmUdpDesc = null;
 
 pub fn hasUmemMapped() bool {
     for (g_umem_maps) |m| {
@@ -560,6 +565,52 @@ pub fn poolRxPopBatchForWorker(caller_worker_id: ?u16, out_descs: []ShmDescripto
 pub fn poolRxPop(out_desc: *ShmDescriptor) bool {
     var buf: [1]ShmDescriptor = undefined;
     if (poolRxPopBatch(&buf) > 0) {
+        out_desc.* = buf[0];
+        return true;
+    }
+    return false;
+}
+
+pub fn poolUdpRxPopBatch(caller_worker_id: ?u16, out_descs: []zabi.shm_pool.ShmUdpDesc) usize {
+    if (out_descs.len == 0 or g_udp_rx_ring == null or g_pool_header == null) return 0;
+    const ring = g_udp_rx_ring.?;
+    const header = g_pool_header.?;
+    const sub_cap = header.udp_sub_ring_capacity;
+    const sub_mask = header.udp_sub_ring_mask;
+    const start_shard = if (caller_worker_id) |wid| (wid % zabi.shm_pool.MAX_SHM_SHARDS) else 0;
+
+    var total_popped: usize = 0;
+    var step: usize = 0;
+    while (step < zabi.shm_pool.MAX_SHM_SHARDS and total_popped < out_descs.len) : (step += 1) {
+        const s = (start_shard + step) % zabi.shm_pool.MAX_SHM_SHARDS;
+        const sub_ring = &header.udp_rx_sub_rings[s];
+
+        if (sub_ring.drain_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            continue;
+        }
+        defer sub_ring.drain_lock.store(false, .release);
+
+        const r = sub_ring.read_index.load(.monotonic);
+        const w = sub_ring.write_index.load(.acquire);
+        if (r == w) continue;
+
+        const available = @as(usize, @intCast(w -% r));
+        const to_pop = @min(out_descs.len - total_popped, available);
+
+        var i: usize = 0;
+        while (i < to_pop) : (i += 1) {
+            const slot_idx = s * sub_cap + ((r + i) & sub_mask);
+            out_descs[total_popped + i] = ring[slot_idx];
+        }
+        sub_ring.read_index.store(r + to_pop, .release);
+        total_popped += to_pop;
+    }
+    return total_popped;
+}
+
+pub fn poolUdpRxPop(out_desc: *zabi.shm_pool.ShmUdpDesc) bool {
+    var buf: [1]zabi.shm_pool.ShmUdpDesc = undefined;
+    if (poolUdpRxPopBatch(null, &buf) > 0) {
         out_desc.* = buf[0];
         return true;
     }

@@ -60,3 +60,10 @@ pub inline fn releaseZcBuffer(zc_handle: *anyopaque) void {
     backend_socket.releaseZcBuffer(zc_handle);
 }
 
+pub const UdpDatagramView = socket_traits.UdpDatagramView;
+
+/// P1: 结构化零拷贝数据报接收（直接拿到包含对端 IP、端口与租约的视图）
+pub inline fn recvDatagramZc(handle: Handle) !UdpDatagramView {
+    return try backend_socket.recvUdpZc(handle);
+}
+

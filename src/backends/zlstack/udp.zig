@@ -76,12 +76,13 @@ pub fn udpOpen(local_port: u16) !UdpHandle {
 
 pub fn udpClose(handle: UdpHandle) !void {
     udp_mutex.lock();
-    const sock = udp_sockets.fetchRemove(handle) orelse {
+    const kv = udp_sockets.fetchRemove(handle) orelse {
         udp_mutex.unlock();
         return;
     };
     udp_mutex.unlock();
 
+    const sock = kv.value;
     sock.mutex.lock();
     defer sock.mutex.unlock();
 
@@ -116,7 +117,7 @@ pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8)
         .buf_index = buf_ptr_idx,
         .offset = 0,
         .len = @intCast(write_len),
-        .flags = 0,
+        .flags = ShmDescriptor.FLAG_UDP,
     };
 
     if (!shm.txPush(desc)) {
@@ -132,6 +133,16 @@ pub fn udpRecv(handle: UdpHandle, out: []u8) !UdpRecv {
 
     sock.mutex.lock();
     defer sock.mutex.unlock();
+
+    var udp_desc: zabi.shm_pool.ShmUdpDesc = undefined;
+    if (shm.poolUdpRxPop(&udp_desc)) {
+        const read_len = @min(out.len, udp_desc.data_len);
+        const base_idx = udp_desc.slot_id * shm.g_buffer_size + udp_desc.data_offset;
+        const slice = if (shm.g_buffers) |buffers| buffers[base_idx .. base_idx + udp_desc.data_len] else return error.WouldBlock;
+        @memcpy(out[0..read_len], slice[0..read_len]);
+        shm.shmReleaseBuffer(udp_desc.slot_id);
+        return .{ .n = read_len, .conn_id = handle };
+    }
 
     var desc: ShmDescriptor = undefined;
     if (shm.poolRxPop(&desc)) {
@@ -151,12 +162,58 @@ pub fn recvZc(handle: UdpHandle) !conn.ZcBuffer {
     sock.mutex.lock();
     defer sock.mutex.unlock();
 
+    var udp_desc: zabi.shm_pool.ShmUdpDesc = undefined;
+    if (shm.poolUdpRxPop(&udp_desc)) {
+        const base_idx = udp_desc.slot_id * shm.g_buffer_size + udp_desc.data_offset;
+        const slice = if (shm.g_buffers) |buffers| buffers[base_idx .. base_idx + udp_desc.data_len] else return error.WouldBlock;
+        return conn.ZcBuffer{
+            .data = slice,
+            .handle = @ptrFromInt(@as(usize, udp_desc.slot_id) + 2),
+        };
+    }
+
     var desc: ShmDescriptor = undefined;
     if (shm.poolRxPop(&desc)) {
         const slice = if (shm.g_buffers) |buffers| buffers[desc.buf_index * shm.g_buffer_size .. desc.buf_index * shm.g_buffer_size + desc.len] else return error.WouldBlock;
         return conn.ZcBuffer{
             .data = slice,
             .handle = @ptrFromInt(@as(usize, desc.buf_index) + 2),
+        };
+    }
+
+    return error.WouldBlock;
+}
+
+pub fn recvUdpZc(handle: UdpHandle) !@import("../../traits/socket.zig").UdpDatagramView {
+    const sock = udp_sockets.get(handle) orelse return error.BadFd;
+
+    sock.mutex.lock();
+    defer sock.mutex.unlock();
+
+    var udp_desc: zabi.shm_pool.ShmUdpDesc = undefined;
+    if (shm.poolUdpRxPop(&udp_desc)) {
+        const base_idx = udp_desc.slot_id * shm.g_buffer_size + udp_desc.data_offset;
+        const slice = if (shm.g_buffers) |buffers| buffers[base_idx .. base_idx + udp_desc.data_len] else return error.WouldBlock;
+        return .{
+            .data = slice,
+            .remote_ip = udp_desc.src_ip,
+            .remote_port = udp_desc.src_port,
+            .local_port = udp_desc.dst_port,
+            .lease_handle = @ptrFromInt(@as(usize, udp_desc.slot_id) + 2),
+            .gso_size = udp_desc.gso_size,
+        };
+    }
+
+    var desc: ShmDescriptor = undefined;
+    if (shm.poolRxPop(&desc)) {
+        const slice = if (shm.g_buffers) |buffers| buffers[desc.buf_index * shm.g_buffer_size .. desc.buf_index * shm.g_buffer_size + desc.len] else return error.WouldBlock;
+        return .{
+            .data = slice,
+            .remote_ip = 0,
+            .remote_port = 0,
+            .local_port = sock.local_port,
+            .lease_handle = @ptrFromInt(@as(usize, desc.buf_index) + 2),
+            .gso_size = 0,
         };
     }
 

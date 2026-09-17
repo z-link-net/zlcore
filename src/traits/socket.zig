@@ -93,6 +93,27 @@ pub const BufferView = struct {
 /// 兼容现有代码的别名
 pub const ZcBuffer = BufferView;
 
+/// P1: 结构化 UDP 数据报零拷贝视图（携带源/目的元数据与租约）
+pub const UdpDatagramView = struct {
+    data: []const u8,
+    remote_ip: u32,
+    remote_port: u16,
+    local_port: u16,
+    lease_handle: ?*anyopaque = null,
+    gso_size: u16 = 0,
+
+    pub inline fn isZeroCopy(self: UdpDatagramView) bool {
+        return self.lease_handle != null;
+    }
+
+    pub inline fn release(self: *UdpDatagramView) void {
+        if (self.lease_handle) |h| {
+            @import("../lib.zig").impl.socket.releaseZcBuffer(h);
+            self.lease_handle = null;
+        }
+    }
+};
+
 /// 编译时检查类型 T 是否符合 Socket API 接口契约
 pub fn isSocketApi(comptime T: type) bool {
     return @hasDecl(T, "initRuntime") and
@@ -116,6 +137,7 @@ pub fn isSocketApi(comptime T: type) bool {
         @hasDecl(T, "udpSendTo") and
         @hasDecl(T, "udpRecv") and
         @hasDecl(T, "recvZc") and
+        @hasDecl(T, "recvUdpZc") and
         @hasDecl(T, "releaseZcBuffer");
 }
 
