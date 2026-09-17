@@ -46,6 +46,14 @@ pub const EventLoop = struct {
             @hasDecl(T, "post") and
             @hasDecl(T, "deinit");
     }
+
+    /// 编译时检查类型 T 是否符合单态化高性能事件循环接口契约
+    pub fn isEventLoopApi(comptime T: type) bool {
+        return @hasDecl(T, "wait") and
+            @hasDecl(T, "reap") and
+            @hasDecl(T, "driveOnce") and
+            @hasDecl(T, "driveAndPublish");
+    }
 };
 
 /// 事件数据结构，包含事件类型、连接句柄和附加数据

@@ -31,21 +31,92 @@ pub const SendRequest = struct {
     buf: []const u8, // 待发送数据缓冲区
 };
 
-/// 编译时检查类型 T 是否符合 Socket API 接口
+pub const Handle = u64;
+
+pub const HandleKind = enum(u8) {
+    invalid = 0,
+    posix_fd = 1,
+    zlstack_conn = 2,
+};
+
+pub const HandleCodec = struct {
+    pub const KIND_SHIFT: u6 = 56;
+    pub const KIND_MASK: u64 = 0xFF00_0000_0000_0000;
+    pub const PAYLOAD_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF;
+
+    /// 将 POSIX 文件描述符编码为统一 Handle (Tag = posix_fd)
+    pub inline fn encodePosixFd(fd: i32) Handle {
+        return (@as(u64, @intFromEnum(HandleKind.posix_fd)) << KIND_SHIFT) |
+            (@as(u64, @bitCast(@as(i64, fd))) & PAYLOAD_MASK);
+    }
+
+    /// 从 Handle 中解码 POSIX 文件描述符，支持向后兼容未打 tag 的裸 fd
+    pub inline fn decodePosixFd(h: Handle) ?i32 {
+        const kind = h >> KIND_SHIFT;
+        if (kind == @intFromEnum(HandleKind.posix_fd)) {
+            return @truncate(@as(i64, @bitCast(h & PAYLOAD_MASK)));
+        }
+        // 向后兼容：若传入裸 fd (<= std.math.maxInt(i32) 且 > 0)
+        if (h <= std.math.maxInt(i32) and h > 0) {
+            return @intCast(h);
+        }
+        return null;
+    }
+
+    /// 判断是否为有效句柄
+    pub inline fn isValid(h: Handle) bool {
+        return h != 0;
+    }
+};
+
+/// 零拷贝与标准拷贝缓冲统一抽象
+var dummy_handle_storage: u8 = 0;
+
+pub const BufferView = struct {
+    data: []const u8,
+    /// 兼容现有代码的 handle 字段（非空 *anyopaque 指针）
+    handle: *anyopaque = &dummy_handle_storage,
+    lease_handle: ?*anyopaque = null,
+
+    pub inline fn isZeroCopy(self: BufferView) bool {
+        return self.lease_handle != null;
+    }
+
+    pub inline fn release(self: *BufferView) void {
+        if (self.lease_handle) |h| {
+            @import("../lib.zig").impl.socket.releaseZcBuffer(h);
+            self.lease_handle = null;
+        }
+    }
+};
+
+/// 兼容现有代码的别名
+pub const ZcBuffer = BufferView;
+
+/// 编译时检查类型 T 是否符合 Socket API 接口契约
 pub fn isSocketApi(comptime T: type) bool {
-    return @hasDecl(T, "registerWorker") and
+    return @hasDecl(T, "initRuntime") and
+        @hasDecl(T, "registerWorker") and
         @hasDecl(T, "unregisterWorker") and
+        @hasDecl(T, "getWorkersCount") and
+        @hasDecl(T, "getQueueCount") and
         @hasDecl(T, "listen") and
         @hasDecl(T, "accept") and
         @hasDecl(T, "connect") and
         @hasDecl(T, "send") and
         @hasDecl(T, "recv") and
         @hasDecl(T, "close") and
+        @hasDecl(T, "sendBatchMulti") and
         @hasDecl(T, "waitOn") and
         @hasDecl(T, "driveOnce") and
         @hasDecl(T, "driveAndPublish") and
         @hasDecl(T, "reapOn") and
-        @hasDecl(T, "sendBatchMulti");
+        @hasDecl(T, "udpOpen") and
+        @hasDecl(T, "udpClose") and
+        @hasDecl(T, "udpSendTo") and
+        @hasDecl(T, "udpRecv") and
+        @hasDecl(T, "recvZc") and
+        @hasDecl(T, "releaseZcBuffer");
 }
 
 // ============================================================================
@@ -151,3 +222,39 @@ test "SocketEvent invariant: null data implies zero data_len" {
     try testing.expectEqual(@as(?[]const u8, null), e.data);
     try testing.expectEqual(@as(usize, 0), e.data_len);
 }
+
+// ============================================================================
+// HandleCodec 编解码测试
+// ============================================================================
+
+test "HandleCodec round-trip posix fd" {
+    const fds = [_]i32{ 0, 1, 2, 42, 65535, 1_000_000 };
+    for (fds) |fd| {
+        const h = HandleCodec.encodePosixFd(fd);
+        try testing.expect(HandleCodec.isValid(h));
+        const decoded = HandleCodec.decodePosixFd(h);
+        try testing.expectEqual(@as(?i32, fd), decoded);
+    }
+}
+
+test "HandleCodec backward compatible with raw posix fd" {
+    const raw_fd: Handle = 128;
+    const decoded = HandleCodec.decodePosixFd(raw_fd);
+    try testing.expectEqual(@as(?i32, 128), decoded);
+}
+
+test "HandleCodec rejects invalid handle" {
+    const h: Handle = 0;
+    try testing.expect(!HandleCodec.isValid(h));
+    try testing.expectEqual(@as(?i32, null), HandleCodec.decodePosixFd(h));
+}
+
+test "BufferView zero-copy detection" {
+    var dummy: u8 = 0;
+    var bv_zc = BufferView{ .data = "hello", .lease_handle = &dummy };
+    try testing.expect(bv_zc.isZeroCopy());
+
+    var bv_std = BufferView{ .data = "world", .lease_handle = null };
+    try testing.expect(!bv_std.isZeroCopy());
+}
+

@@ -7,6 +7,27 @@ const Mutex = @import("../../utils/mutex.zig").Mutex;
 const SocketEvent = socket_traits.SocketEvent;
 const WorkerConfig = socket_traits.WorkerConfig;
 const SendRequest = socket_traits.SendRequest;
+const HandleCodec = socket_traits.HandleCodec;
+
+pub const BufferView = socket_traits.BufferView;
+pub const ZcBuffer = BufferView;
+pub const UdpHandle = u64;
+pub const UdpRecv = struct {
+    n: usize,
+    conn_id: UdpHandle,
+    remote_ip: u32 = 0,
+    remote_port: u16 = 0,
+};
+pub const ConnState = enum {
+    init,
+    bound,
+    listening,
+    connecting,
+    connected,
+    closing,
+    closed,
+    fallback,
+};
 
 // Thread-local epoll state
 threadlocal var tl_epoll_fd: i32 = -1;
@@ -150,6 +171,38 @@ fn getRegistry() *Registry {
     }
 }
 
+/// 运行时生命周期初始化（幂等）
+pub fn initRuntime() void {
+    _ = getRegistry();
+}
+
+/// 获取已注册 Worker 数量（用于拓扑对齐）
+pub fn getWorkersCount(allocator: std.mem.Allocator) usize {
+    _ = allocator;
+    const count = registered_worker_count.load(.acquire);
+    return if (count > 0) count else 1;
+}
+
+/// 获取队列数量（POSIX 单后端固定为 1）
+pub fn getQueueCount(allocator: std.mem.Allocator) usize {
+    _ = allocator;
+    return 1;
+}
+
+/// 查询连接状态（通过 fcntl 检测描述符是否仍有效）
+pub fn getStateById(conn_id: u64) ConnState {
+    const fd = HandleCodec.decodePosixFd(conn_id) orelse return .closed;
+    const rc = std.os.linux.fcntl(fd, std.os.linux.F.GETFD, 0);
+    if (std.os.linux.errno(rc) != .SUCCESS) return .closed;
+    return .connected;
+}
+
+/// 设置连接归属 Worker（POSIX 内核栈无需应用层绑定，为空操作）
+pub fn setConnWorker(conn_id: u64, worker_id: u16) void {
+    _ = conn_id;
+    _ = worker_id;
+}
+
 // 注册 Worker：创建 epoll 实例，并将所有已有 listener 注册到该实例
 pub fn registerWorker(config: WorkerConfig) !u32 {
     const epfd = try sys_epoll_create1(std.os.linux.EPOLL.CLOEXEC);
@@ -255,7 +308,7 @@ pub fn listen(port: u16) !u64 {
         };
     }
 
-    return @intCast(fd);
+    return HandleCodec.encodePosixFd(fd);
 }
 
 // 为每个已注册 Worker 创建独立的 SO_REUSEPORT 监听 socket，
@@ -303,7 +356,7 @@ pub fn listenOnAllShards(port: u16) !void {
 
 // 接受新连接，并将连接注册到当前线程的 epoll 实例
 pub fn accept(listener_id: u64) !u64 {
-    const l_fd: std.posix.socket_t = @intCast(listener_id);
+    const l_fd: std.posix.socket_t = HandleCodec.decodePosixFd(listener_id) orelse return error.BadFd;
     var addr: std.posix.sockaddr = undefined;
     var addr_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr);
     const conn_fd = try sys_accept(l_fd, &addr, &addr_len, std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC);
@@ -317,7 +370,25 @@ pub fn accept(listener_id: u64) !u64 {
         try sys_epoll_ctl(tl_epoll_fd, std.os.linux.EPOLL.CTL_ADD, conn_fd, &ev);
     }
 
-    return @intCast(conn_fd);
+    return HandleCodec.encodePosixFd(conn_fd);
+}
+
+pub fn acceptOn(listener_id: u64, worker_id: u16) !u64 {
+    _ = worker_id;
+    return accept(listener_id);
+}
+
+pub fn acceptBatch(listener_id: u64, max_conns: usize, out_conns: []u64) !usize {
+    var count: usize = 0;
+    while (count < max_conns and count < out_conns.len) {
+        const conn_id = accept(listener_id) catch |err| switch (err) {
+            error.WouldBlock => break,
+            else => return err,
+        };
+        out_conns[count] = conn_id;
+        count += 1;
+    }
+    return count;
 }
 
 // 解析主机地址为 sockaddr_in 结构
@@ -379,22 +450,25 @@ pub fn connect(host: []const u8, port: u16) !u64 {
         try sys_epoll_ctl(tl_epoll_fd, std.os.linux.EPOLL.CTL_ADD, fd, &ev);
     }
 
-    return @intCast(fd);
+    return HandleCodec.encodePosixFd(fd);
 }
 
 pub fn send(conn_id: u64, buf: []const u8) !usize {
-    const fd: std.posix.socket_t = @intCast(conn_id);
+    const fd: std.posix.socket_t = HandleCodec.decodePosixFd(conn_id) orelse return error.BadFd;
     return sys_send(fd, buf, 0);
 }
 
 // 从指定连接接收数据
 pub fn recv(conn_id: u64, out: []u8) !usize {
-    const fd: std.posix.socket_t = @intCast(conn_id);
+    const fd: std.posix.socket_t = HandleCodec.decodePosixFd(conn_id) orelse return error.BadFd;
     return sys_recv(fd, out, 0);
 }
 
 pub fn close(conn_id: u64) !void {
-    const fd: std.posix.socket_t = @intCast(conn_id);
+    const fd: std.posix.socket_t = HandleCodec.decodePosixFd(conn_id) orelse return error.BadFd;
+    if (tl_epoll_fd != -1) {
+        _ = std.os.linux.epoll_ctl(tl_epoll_fd, std.os.linux.EPOLL.CTL_DEL, fd, null);
+    }
     sys_close(fd);
 }
 
@@ -446,7 +520,7 @@ pub fn reapOn(worker_id: u16) ?SocketEvent {
     if (is_listener) {
         return SocketEvent{
             .typ = .accept_ready,
-            .listener_id = @intCast(fd),
+            .listener_id = HandleCodec.encodePosixFd(fd),
             // 监听器事件不携带数据载荷
             .data = null,
             .data_len = 0,
@@ -461,9 +535,6 @@ pub fn reapOn(worker_id: u16) ?SocketEvent {
             break :blk .closed;
         }
         if (ev.events & std.os.linux.EPOLL.IN != 0) {
-            // TODO: 当前 posix 后端没有按 fd 类型区分 TCP/UDP
-            // 若 fd 是 UDP socket 应返回 .udp_recv_ready
-            // 暂以 .recv_ready 兼容（与原行为一致）
             break :blk .recv_ready;
         }
         if (ev.events & std.os.linux.EPOLL.OUT != 0) {
@@ -474,7 +545,7 @@ pub fn reapOn(worker_id: u16) ?SocketEvent {
 
     return SocketEvent{
         .typ = typ,
-        .conn_id = @intCast(fd),
+        .conn_id = HandleCodec.encodePosixFd(fd),
         // posix 后端：数据通过 sys_recv() 同步取出，本函数不承载载荷
         .data = null,
         .data_len = 0,
@@ -485,7 +556,11 @@ pub fn reapOn(worker_id: u16) ?SocketEvent {
 pub fn sendBatchMulti(reqs: []const SendRequest) !usize {
     var sent: usize = 0;
     for (reqs) |req| {
-        _ = sys_send(@intCast(req.conn_id), req.buf, 0) catch |err| {
+        const fd: std.posix.socket_t = HandleCodec.decodePosixFd(req.conn_id) orelse {
+            if (sent > 0) return sent;
+            return error.BadFd;
+        };
+        _ = sys_send(fd, req.buf, 0) catch |err| {
             if (sent > 0) return sent;
             return err;
         };
@@ -494,6 +569,133 @@ pub fn sendBatchMulti(reqs: []const SendRequest) !usize {
     return sent;
 }
 
+// UDP 协议支持
+pub fn udpOpen(local_port: u16) !UdpHandle {
+    const fd = try sys_socket(std.posix.AF.INET, std.posix.SOCK.DGRAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC, 0);
+    errdefer sys_close(fd);
+
+    try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, &std.mem.toBytes(@as(c_int, 1)));
+    try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEPORT, &std.mem.toBytes(@as(c_int, 1)));
+
+    var addr = std.posix.sockaddr.in{
+        .family = std.posix.AF.INET,
+        .port = std.mem.nativeToBig(u16, local_port),
+        .addr = 0,
+        .zero = [_]u8{0} ** 8,
+    };
+    try sys_bind(fd, @ptrCast(&addr), @sizeOf(std.posix.sockaddr.in));
+
+    if (tl_epoll_fd != -1) {
+        var ev = std.os.linux.epoll_event{
+            .events = std.os.linux.EPOLL.IN | std.os.linux.EPOLL.PRI,
+            .data = .{ .fd = @intCast(fd) },
+        };
+        sys_epoll_ctl(tl_epoll_fd, std.os.linux.EPOLL.CTL_ADD, fd, &ev) catch {};
+    }
+
+    return HandleCodec.encodePosixFd(fd);
+}
+
+pub fn udpClose(handle: UdpHandle) !void {
+    const fd = HandleCodec.decodePosixFd(handle) orelse return error.BadFd;
+    if (tl_epoll_fd != -1) {
+        _ = std.os.linux.epoll_ctl(tl_epoll_fd, std.os.linux.EPOLL.CTL_DEL, fd, null);
+    }
+    sys_close(fd);
+}
+
+pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8) !usize {
+    const fd = HandleCodec.decodePosixFd(handle) orelse return error.BadFd;
+    var addr = std.posix.sockaddr.in{
+        .family = std.posix.AF.INET,
+        .port = std.mem.nativeToBig(u16, dst_port),
+        .addr = dst_ip,
+        .zero = [_]u8{0} ** 8,
+    };
+    const rc = std.os.linux.sendto(fd, buf.ptr, buf.len, std.os.linux.MSG.NOSIGNAL, @ptrCast(&addr), @sizeOf(std.posix.sockaddr.in));
+    const err = std.os.linux.errno(rc);
+    if (err != .SUCCESS) return switch (err) {
+        .AGAIN => error.WouldBlock,
+        else => error.SystemResources,
+    };
+    return rc;
+}
+
+pub fn udpRecv(handle: UdpHandle, out: []u8) !UdpRecv {
+    const fd = HandleCodec.decodePosixFd(handle) orelse return error.BadFd;
+    var from_addr: std.posix.sockaddr.in = undefined;
+    var addr_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
+    const rc = std.os.linux.recvfrom(fd, out.ptr, out.len, 0, @ptrCast(&from_addr), &addr_len);
+    const err = std.os.linux.errno(rc);
+    if (err != .SUCCESS) return switch (err) {
+        .AGAIN => error.WouldBlock,
+        else => error.SystemResources,
+    };
+    return UdpRecv{
+        .n = rc,
+        .conn_id = handle,
+        .remote_ip = from_addr.addr,
+        .remote_port = std.mem.bigToNative(u16, from_addr.port),
+    };
+}
+
+threadlocal var tl_udp_zc_buf: [65536]u8 = undefined;
+
+pub fn recvZc(handle: UdpHandle) !ZcBuffer {
+    const res = try udpRecv(handle, &tl_udp_zc_buf);
+    return ZcBuffer{
+        .data = tl_udp_zc_buf[0..res.n],
+        .lease_handle = null,
+    };
+}
+
+pub fn releaseZcBuffer(zc_handle: *anyopaque) void {
+    _ = zc_handle;
+}
+
+pub const StageStats = struct {
+    rx_pkts: u64 = 0,
+    tx_pkts: u64 = 0,
+    rx_bytes: u64 = 0,
+    tx_bytes: u64 = 0,
+    rx_drops: u64 = 0,
+    tx_drops: u64 = 0,
+    app_pipeline_steps: std.atomic.Value(u64) = .init(0),
+    app_recv_calls: std.atomic.Value(u64) = .init(0),
+    app_recv_ns: std.atomic.Value(u64) = .init(0),
+    app_parse_calls: std.atomic.Value(u64) = .init(0),
+    app_parse_ok: std.atomic.Value(u64) = .init(0),
+    app_parse_ns: std.atomic.Value(u64) = .init(0),
+    app_handler_calls: std.atomic.Value(u64) = .init(0),
+    app_handler_begin: std.atomic.Value(u64) = .init(0),
+    app_handler_end: std.atomic.Value(u64) = .init(0),
+    app_handler_ns: std.atomic.Value(u64) = .init(0),
+    app_send_attempts: std.atomic.Value(u64) = .init(0),
+    app_send_wouldblock: std.atomic.Value(u64) = .init(0),
+    app_send_calls: std.atomic.Value(u64) = .init(0),
+    app_send_ns: std.atomic.Value(u64) = .init(0),
+    completion_send_ready_calls: std.atomic.Value(u64) = .init(0),
+};
+
+var posix_stage_stats = StageStats{};
+
+pub fn globalStageStats() *StageStats {
+    return &posix_stage_stats;
+}
+
 pub fn getXdpDebugInfo() ?anyopaque {
     return null;
 }
+
+
+comptime {
+    if (!socket_traits.isSocketApi(@This())) {
+        @compileError("impl/posix/socket.zig violates isSocketApi contract");
+    }
+}
+
+test {
+    _ = @import("socket_test.zig");
+}
+
+

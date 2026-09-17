@@ -88,3 +88,11 @@ pub const recvZc = udp.recvZc;
 pub const setConnWorker = conn.setConnWorker;
 pub const eventQueueProjection = conn.eventQueueProjection;
 pub const wakeWorker = event_queue.wakeWorker;
+
+comptime {
+    const socket_traits = @import("../../traits/socket.zig");
+    if (!socket_traits.isSocketApi(@This())) {
+        @compileError("backends/zlstack/socket.zig violates isSocketApi contract");
+    }
+}
+

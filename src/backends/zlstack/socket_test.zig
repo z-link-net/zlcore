@@ -88,14 +88,23 @@ test "IPC event matrix routes async accepts around one response exactly once" {
     try socket.testPumpIpc();
     _ = try socket.testTakeResponse(zabi.ipc.BindPortResp);
 
-    const first_event = socket.reapOn(1) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(zabi.EventType.accept_ready, first_event.typ);
-    try std.testing.expectEqual(@as(?u64, first_listener), first_event.listener_id);
+    // accept_ready 为全局广播信号，所有 Worker 均能按序收割到全部 listener 的事件
+    const ev1_w1 = socket.reapOn(1) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(zabi.EventType.accept_ready, ev1_w1.typ);
+    try std.testing.expectEqual(@as(?u64, first_listener), ev1_w1.listener_id);
+
+    const ev2_w1 = socket.reapOn(1) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(zabi.EventType.accept_ready, ev2_w1.typ);
+    try std.testing.expectEqual(@as(?u64, second_listener), ev2_w1.listener_id);
     try std.testing.expect(socket.reapOn(1) == null);
 
-    const second_event = socket.reapOn(4) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(zabi.EventType.accept_ready, second_event.typ);
-    try std.testing.expectEqual(@as(?u64, second_listener), second_event.listener_id);
+    const ev1_w4 = socket.reapOn(4) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(zabi.EventType.accept_ready, ev1_w4.typ);
+    try std.testing.expectEqual(@as(?u64, first_listener), ev1_w4.listener_id);
+
+    const ev2_w4 = socket.reapOn(4) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(zabi.EventType.accept_ready, ev2_w4.typ);
+    try std.testing.expectEqual(@as(?u64, second_listener), ev2_w4.listener_id);
     try std.testing.expect(socket.reapOn(4) == null);
 }
 
