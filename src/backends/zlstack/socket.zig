@@ -13,6 +13,7 @@ pub const ipc_client = @import("ipc_client.zig");
 pub const transfer = @import("transfer.zig");
 pub const poll = @import("poll.zig");
 pub const udp = @import("udp.zig");
+pub const shm = @import("shm.zig");
 
 // Re-export ABI types and stats used externally
 pub const Error = zabi.Error;
