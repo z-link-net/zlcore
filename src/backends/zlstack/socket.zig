@@ -58,6 +58,7 @@ pub const testFinishIpcPump = ipc_client.testFinishIpcPump;
 
 // Data path (transfer)
 pub const send = transfer.send;
+pub const flushPendingTxNotify = transfer.flushPendingTxNotify;
 /// P0-TASK15: 直接 UMEM 借出零拷贝发送（借出池不可用时回退 send）
 pub const sendLent = transfer.sendLent;
 /// P0-TASK15: 显式启用直接 UMEM 借出（请求 daemon 共享 UMEM memfd 并 mmap）。
