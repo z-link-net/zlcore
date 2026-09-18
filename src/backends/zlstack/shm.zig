@@ -84,8 +84,13 @@ pub fn appIsSleeping() bool {
 /// 应用侧双检：睡眠前置位后再次确认 RX 环无包才真正入睡。
 /// 返回 true 表示环上仍有待消费数据（不应入睡）。
 pub fn rxRingHasPending() bool {
-    if (g_rx_ring == null or g_pool_header == null) return false;
+    if (g_pool_header == null) return false;
     const header = g_pool_header.?;
+    for (&header.rx_sub_rings) |*sr| {
+        const w = sr.write_index.load(.acquire);
+        const r = sr.read_index.load(.acquire);
+        if (w != r) return true;
+    }
     const w = header.rx_write_index.load(.acquire);
     const r = header.rx_read_index.load(.acquire);
     return w != r;

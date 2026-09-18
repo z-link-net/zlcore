@@ -15,8 +15,8 @@ pub const Tls = struct {
 
         newClient: *const fn (*anyopaque) anyerror!TlsClient,   // 创建新的 TLS 客户端实例
 
-        getSession: *const fn (*anyopaque, []const u8) ?TlsSession,  // 根据会话 ID 获取缓存的 TLS 会话
-        saveSession: *const fn (*anyopaque, TlsSession) void,        // 保存 TLS 会话到缓存
+        getSession: *const fn (*anyopaque, []const u8) ?*TlsSession,  // 根据会话 ID 获取缓存的 TLS 会话
+        saveSession: *const fn (*anyopaque, *TlsSession) void,        // 保存 TLS 会话到缓存
         clearSessions: *const fn (*anyopaque) void,             // 清除所有缓存的 TLS 会话
     };
 
@@ -41,12 +41,12 @@ pub const Tls = struct {
     }
 
     /// 根据会话 ID 获取缓存的 TLS 会话
-    pub fn getSession(self: *Tls, session_id: []const u8) ?TlsSession {
+    pub fn getSession(self: *Tls, session_id: []const u8) ?*TlsSession {
         return self.vtable.getSession(self.ptr, session_id);
     }
 
     /// 保存 TLS 会话到会话缓存
-    pub fn saveSession(self: *Tls, session: TlsSession) void {
+    pub fn saveSession(self: *Tls, session: *TlsSession) void {
         self.vtable.saveSession(self.ptr, session);
     }
 };

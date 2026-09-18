@@ -228,6 +228,7 @@ fn decodeIpcMsgType(raw: u8) ?zabi.ipc.IpcMsgType {
         @intFromEnum(zabi.ipc.IpcMsgType.register_worker) => .register_worker,
         @intFromEnum(zabi.ipc.IpcMsgType.handoff_takeover) => .handoff_takeover,
         @intFromEnum(zabi.ipc.IpcMsgType.share_umem) => .share_umem,
+        @intFromEnum(zabi.ipc.IpcMsgType.set_tls_crypto) => .set_tls_crypto,
         else => null,
     };
 }
@@ -245,6 +246,7 @@ fn expectedResponseLen(msg_type: zabi.ipc.IpcMsgType) ?usize {
         .async_event => @sizeOf(zabi.ipc.AsyncEvent),
         .handoff_takeover => @sizeOf(zabi.ipc.HandoffTakeoverResp),
         .share_umem => @sizeOf(zabi.ipc.ShareUmemResp),
+        .set_tls_crypto => @sizeOf(zabi.ipc.SetTlsCryptoResp),
         .register_async => null,
     };
 }

@@ -63,6 +63,9 @@ pub const impl = struct {
     pub const default_metrics = @import("impl/default/default_metrics.zig");
     // 默认加密：基于 Zig 标准库
     pub const default_crypto = @import("impl/default/default_crypto.zig");
+    // 默认 TLS 引擎：基于 Custom Memory BIO 的软件零拷贝 TLS（阶段三）
+    pub const default_tls = @import("impl/tls/sw_engine.zig");
+    pub const custom_bio = @import("impl/tls/custom_bio.zig");
     // 内核事件循环：基于 epoll
     pub const kernel_event_loop = @import("impl/kernel/kernel_event_loop.zig");
     // 内核缓冲区池：基于分配器
@@ -127,3 +130,8 @@ pub const protocols = struct {
     // UDP 协议（QUIC 依赖）
     pub const udp = @import("protocols/udp.zig");
 };
+
+test {
+    _ = @import("impl/tls/tls_test.zig");
+}
+
