@@ -143,8 +143,14 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
                 }
             }
         }
-        if (std.os.linux.errno(rc) != .SUCCESS) return error.EpollWaitFailed;
-        ev_count = @intCast(rc);
+        const err = std.os.linux.errno(rc);
+        if (err == .INTR) {
+            ev_count = 0;
+        } else if (err != .SUCCESS) {
+            return error.EpollWaitFailed;
+        } else {
+            ev_count = @intCast(rc);
+        }
         _ = stats.g_poll_event_count.fetchAdd(@intCast(ev_count), .monotonic);
         if (ev_count == 0) {
             _ = stats.g_poll_empty_count.fetchAdd(1, .monotonic);

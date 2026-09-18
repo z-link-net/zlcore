@@ -323,7 +323,9 @@ fn waitForIpcResponse(pending: *PendingCommand) !void {
         // AF_XDP shards. Keep the control socket alive long enough for the
         // synchronous response instead of timing out and closing the UDS.
         const rc = std.os.linux.syscall4(std.os.linux.SYS.epoll_wait, @intCast(ipc.backend_epoll_fd), @intFromPtr(&events), events.len, 30000);
-        if (std.os.linux.errno(rc) != .SUCCESS) return error.IpcWaitFailed;
+        const err = std.os.linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.IpcWaitFailed;
         if (rc == 0) return error.IpcTimeout;
         _ = try pumpIpc();
     }
@@ -341,7 +343,9 @@ fn waitForIpcResponseOnConn(c: *ipc.IpcConnection, pending: *PendingCommand) !vo
     }
     while (pending.response == null) {
         const rc = std.os.linux.syscall4(std.os.linux.SYS.epoll_wait, @intCast(epoll_fd), @intFromPtr(&events), events.len, 30000);
-        if (std.os.linux.errno(rc) != .SUCCESS) return error.IpcWaitFailed;
+        const err = std.os.linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.IpcWaitFailed;
         if (rc == 0) return error.IpcTimeout;
         _ = try pumpIpcOnConn(c, pending);
     }
