@@ -231,6 +231,12 @@ pub fn initRuntime() void {
     shm.g_buffer_count = buffer_count;
     shm.g_buffer_size = shm.g_pool_header.?.buffer_size;
 
+    if (resp.control_shm_offset > 0) {
+        shm.g_control_shm = @as(*zabi.AppControlShm, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + resp.control_shm_offset)))));
+    } else {
+        shm.g_control_shm = null;
+    }
+
     runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
     std.log.info("SDK client initialized successfully with pool_size={} MB, buffers={d}", .{ resp.pool_size / (1024 * 1024), buffer_count });
 }
@@ -787,7 +793,44 @@ pub fn acceptBatch(listener_id: u64, max_count: usize, out_conns: []u64) !usize 
     if (ipc.ipc_connection_count == 0 or ipc.uds_fd == -1) return error.NotConnected;
     const want: u32 = @intCast(@min(max_count, zabi.ipc.ACCEPT_BATCH_MAX));
 
-    // P0-PERF: 优先尝试从 SHM Accept Ring 无锁弹出就绪连接（完全绕开 UDS IPC）
+    // 方案 01: 优先尝试从 AppControlShm 无锁弹出就绪连接（完全绕开 UDS IPC）
+    if (shm.g_control_shm) |ctrl| {
+        var entries: [zabi.ipc.ACCEPT_BATCH_MAX]zabi.AppAcceptEntry = undefined;
+        const popped = ctrl.popAcceptBatch(entries[0..want]);
+        if (popped > 0) {
+            for (0..popped) |i| {
+                const conn_id = entries[i].conn_id;
+                out_conns[i] = conn_id;
+
+                var mixed = runtime.g_conn_owner_counter.fetchAdd(1, .monotonic) ^ 0x9E3779B97F4A7C15;
+                mixed ^= mixed >> 17;
+                mixed ^= mixed >> 31;
+                const conn_owner: u16 = @intCast(mixed % @as(u64, @intCast(@max(runtime.g_worker_count, 1))));
+
+                const c = conn.allocConn() catch unreachable;
+                c.conn_id = conn_id;
+                c.state = .connected;
+                c.rx_eventfd = -1;
+                c.tx_eventfd = ipc.app_tx_eventfd;
+                c.partial_desc = null;
+                c.mutex = .{};
+                c.ipc_owned = true;
+                c.owner_worker_id = conn_owner;
+                c.queue_id = @intCast(entries[i].queue_id);
+                conn.putConnCached(conn_id, c) catch {
+                    conn.releaseConn(c);
+                    continue;
+                };
+                if (pending_rx.hasPendingRx(conn_id)) {
+                    pending_rx.replayPendingRxForConn(conn_id);
+                }
+            }
+            if (popped > 0) runtime.recordAcceptActivity();
+            return popped;
+        }
+    }
+
+    // P0-PERF: 其次尝试从旧版 SHM Accept Ring 无锁弹出就绪连接
     if (ipc.app_rx_eventfd >= 0 and shm.g_accept_ring != null) {
         var slots: [zabi.ipc.ACCEPT_BATCH_MAX]shm.ShmAcceptSlot = undefined;
         const popped = shm.poolAcceptPopBatch(slots[0..want]);

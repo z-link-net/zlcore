@@ -128,6 +128,9 @@ pub const LIFECYCLE_RING_CAPACITY = zabi.shm_pool.LIFECYCLE_RING_CAPACITY;
 pub const ShmAcceptSlot = zabi.shm_pool.ShmAcceptSlot;
 pub const ShmCloseSlot = zabi.shm_pool.ShmCloseSlot;
 
+pub const control_ring = @import("control_ring.zig");
+pub var g_control_shm: ?*zabi.AppControlShm = null;
+
 pub var g_accept_ring: ?[*]ShmAcceptSlot = null;
 pub var g_close_ring: ?[*]ShmCloseSlot = null;
 pub var g_udp_rx_ring: ?[*]zabi.shm_pool.ShmUdpDesc = null;

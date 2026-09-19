@@ -26,8 +26,27 @@ pub fn flushPendingCloses() void {
 
     var i: usize = 0;
 
-    // P0-PERF: 优先尝试通过 SHM Close Ring 无锁批量投递断连请求
-    if (shm.g_close_ring != null) {
+    // P0-PERF: 优先尝试通过 AppControlShm close_entries 无锁批量投递断连请求
+    if (shm.g_control_shm) |ctrl_shm| {
+        var close_entries: [128]zabi.AppCloseEntry = undefined;
+        while (i < pending_closes.items.len) {
+            const remaining = pending_closes.items.len - i;
+            const batch_size = @min(remaining, close_entries.len);
+            for (0..batch_size) |k| {
+                close_entries[k] = .{
+                    .conn_id = pending_closes.items[i + k],
+                    .shard_id = 0,
+                    .flags = 0,
+                    .pad = [_]u8{0} ** 20,
+                };
+            }
+            const pushed = ctrl_shm.pushCloseBatch(close_entries[0..batch_size]);
+            if (pushed == 0) break;
+            i += pushed;
+            _ = stats.g_ipc_close_calls.fetchAdd(pushed, .monotonic);
+            if (pushed < batch_size) break;
+        }
+    } else if (shm.g_close_ring != null) {
         const pushed = shm.poolClosePushBatch(pending_closes.items);
         if (pushed > 0) {
             i += pushed;
