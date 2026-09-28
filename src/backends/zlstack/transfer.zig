@@ -85,12 +85,7 @@ pub fn send(conn_id: u64, buf: []const u8) !usize {
         }
         tl_pending_tx_notifies += 1;
 
-        const should_notify = push_res.was_empty or (tl_pending_tx_notifies >= TX_NOTIFY_BATCH_THRESHOLD);
-        if (should_notify) {
-            flushPendingTxNotify();
-        } else {
-            _ = stats.ipc_tx_eventfd_skipped.fetchAdd(1, .monotonic);
-        }
+        flushPendingTxNotify();
     }
 
     return write_len;
@@ -389,16 +384,7 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
     }
     tl_pending_tx_notifies += pushed;
 
-    // 自适应通知合并减频：
-    // 1. 环从“空变为非空”必须立即通知 daemon 启动消费（零排队延迟）；
-    // 2. 累加未通知包数达到阈值（64）时刷新，保证大流量下连续流水线吞吐；
-    // 3. 否则跳过 eventfd write，大幅削减内核上下文切换。
-    const should_notify = push_res.was_empty or (tl_pending_tx_notifies >= TX_NOTIFY_BATCH_THRESHOLD);
-    if (should_notify) {
-        flushPendingTxNotify();
-    } else {
-        _ = stats.ipc_tx_eventfd_skipped.fetchAdd(fd_count, .monotonic);
-    }
+    flushPendingTxNotify();
 
     return pushed;
 }
