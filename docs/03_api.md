@@ -298,7 +298,6 @@ pub fn recvZc(handle: UdpHandle) !ZcBuffer;
 | `cache_align` | `CacheAligned(T)` | 缓存行对齐包装 |
 | `ring_buffer` | `SpscRing(T, capacity)` | 无锁 SPSC 环形队列 |
 | `conn_pool` | `TcpConnPool(T)` | TCP 连接池 |
-| `session_pool` | `QuicSessionPool(T)` | QUIC 会话池 |
 | `file_cache` | `FileCache` | mmap 文件缓存 |
 | `logger_thread` | `LoggerManager` | 专用日志线程 |
 | `mutex` | `Mutex` | 自旋锁 |

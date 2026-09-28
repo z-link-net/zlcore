@@ -164,7 +164,6 @@ Communicates with zlstack daemon via UDS + shared memory:
 | cache_align.zig | Cache line alignment wrapper |
 | ring_buffer.zig | Lock-free SPSC ring buffer |
 | conn_pool.zig | Generic TCP connection pool |
-| session_pool.zig | Generic QUIC session pool |
 | file_cache.zig | mmap-based file cache |
 | logger_thread.zig | Dedicated log thread with SPSC queues |
 | mutex.zig | Spin mutex |

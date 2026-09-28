@@ -35,9 +35,9 @@ pub fn CacheAligned(comptime T: type) type;
 pub fn SpscRing(comptime T: type, comptime capacity: u32) type;
 ```
 
-## 5. conn_pool / session_pool
+## 5. conn_pool
 
-泛型 TCP 连接池和 QUIC 会话池。TcpConnPool(T), QuicSessionPool(T)。
+泛型 TCP 连接池。TcpConnPool(T)。
 
 ## 6. file_cache
 

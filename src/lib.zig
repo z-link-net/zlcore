@@ -111,8 +111,6 @@ pub const utils = struct {
     pub const ring_buffer = @import("utils/ring_buffer.zig");
     // TCP 连接池
     pub const conn_pool = @import("utils/conn_pool.zig");
-    // QUIC 会话池
-    pub const session_pool = @import("utils/session_pool.zig");
     // 文件 mmap 缓存
     pub const file_cache = @import("utils/file_cache.zig");
     // 专用日志线程（无锁 SPSC 队列）

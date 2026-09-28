@@ -78,7 +78,6 @@ zlcore
 │   ├── cache_align.zig     # 缓存行对齐
 │   ├── ring_buffer.zig     # SPSC 环形队列
 │   ├── conn_pool.zig       # TCP 连接池
-│   ├── session_pool.zig    # QUIC 会话池
 │   ├── file_cache.zig      # 文件缓存
 │   ├── logger_thread.zig   # 日志线程
 │   ├── mutex.zig           # 自旋锁

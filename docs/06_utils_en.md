@@ -20,9 +20,9 @@ CACHE_LINE_SIZE = 64. CacheAligned(T) wrapper to prevent false sharing.
 
 Lock-free SPSC ring buffer. Capacity must be power of 2. Methods: push, pop, isEmpty, isFull, len.
 
-## 5. conn_pool / session_pool
+## 5. conn_pool
 
-Generic TcpConnPool(T) and QuicSessionPool(T). Free-stack allocation.
+Generic TcpConnPool(T). Free-stack allocation.
 
 ## 6. file_cache
 

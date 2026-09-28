@@ -177,7 +177,6 @@ pub const SendRequest = struct {
 | `cache_align.zig` | 缓存行对齐包装器 |
 | `ring_buffer.zig` | 无锁 SPSC 环形队列 |
 | `conn_pool.zig` | 泛型 TCP 连接池 |
-| `session_pool.zig` | 泛型 QUIC 会话池 |
 | `file_cache.zig` | mmap 文件缓存 |
 | `logger_thread.zig` | 专用日志线程 + SPSC 队列 |
 | `mutex.zig` | 自旋锁 |
