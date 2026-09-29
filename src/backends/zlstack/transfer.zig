@@ -284,6 +284,21 @@ pub fn close(conn_id: u64) !void {
     conn.releaseConn(c);
 }
 
+pub var g_zero_copy_tx: bool = false;
+
+pub fn setZeroCopyTx(enabled: bool) void {
+    g_zero_copy_tx = enabled;
+}
+
+pub fn isZeroCopyTxEnabled() bool {
+    if (std.c.getenv("ZLWEBSERVER_ZERO_COPY_TX")) |ptr| {
+        const v = std.mem.span(ptr);
+        if (std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "false")) return false;
+        if (std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true")) return true;
+    }
+    return g_zero_copy_tx;
+}
+
 pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
     if (reqs.len == 0) return 0;
     const buffers = shm.g_buffers orelse return error.WouldBlock;
@@ -294,6 +309,11 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
     var count: usize = 0;
 
     const max_batch = @min(reqs.len, descs.len);
+
+    const zc_tx = isZeroCopyTxEnabled() and (shm.hasUmemMapped() or blk: {
+        ipc_client.enableZeroCopyTx() catch {};
+        break :blk shm.hasUmemMapped();
+    });
 
     for (reqs[0..max_batch]) |req| {
         const c = conn.getConnCached(req.conn_id) orelse {
@@ -311,23 +331,42 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
             break;
         }
 
-        const buf_idx = shm.shmAllocBufferWithWatermark(false) orelse {
-            c.mutex.unlock();
-            if (count > 0) break;
-            return error.WouldBlock;
-        };
+        var buf_idx: u32 = 0;
+        var is_lent = false;
+        var write_slice: []u8 = undefined;
 
-        const buf_offset = @as(usize, buf_idx) * @as(usize, shm.g_buffer_size);
-        const slice = buffers[buf_offset .. buf_offset + shm.g_buffer_size];
-        const write_len = @min(slice.len, req.buf.len);
-        @memcpy(slice[0..write_len], req.buf[0..write_len]);
+        if (zc_tx) {
+            if (shm.lendAcquireChunkForQueue(c.queue_id)) |chunk| {
+                if (shm.lendGetSlice(c.queue_id, chunk, req.buf.len)) |slice| {
+                    buf_idx = @intCast(chunk);
+                    is_lent = true;
+                    write_slice = slice;
+                } else {
+                    shm.lendReturnChunkForQueue(c.queue_id, chunk);
+                }
+            }
+        }
+
+        if (!is_lent) {
+            const shm_idx = shm.shmAllocBufferWithWatermark(false) orelse {
+                c.mutex.unlock();
+                if (count > 0) break;
+                return error.WouldBlock;
+            };
+            buf_idx = shm_idx;
+            const buf_offset = @as(usize, shm_idx) * @as(usize, shm.g_buffer_size);
+            write_slice = buffers[buf_offset .. buf_offset + shm.g_buffer_size];
+        }
+
+        const write_len = @min(write_slice.len, req.buf.len);
+        @memcpy(write_slice[0..write_len], req.buf[0..write_len]);
 
         descs[count] = ShmDescriptor{
             .conn_id = req.conn_id,
             .buf_index = buf_idx,
             .offset = 0,
             .len = @intCast(write_len),
-            .flags = 0,
+            .flags = if (is_lent) zabi.ipc.ShmDescriptor.FLAG_LENT else 0,
         };
 
         const tx_efd = c.tx_eventfd;
@@ -359,10 +398,14 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
         _ = stats.ipc_tx_push_ok.fetchAdd(pushed, .monotonic);
     }
 
-    // 如果队列已满导致部分未能推送，释放未推入的 SHM 缓冲
+    // 如果队列已满导致部分未能推送，释放未推入的 SHM 缓冲或归还借出 chunk
     if (pushed < count) {
         for (descs[pushed..count]) |desc| {
-            if (desc.buf_index != 0) {
+            if (desc.flags & zabi.ipc.ShmDescriptor.FLAG_LENT != 0) {
+                const c_opt = conn.getConnCached(desc.conn_id);
+                const q_id = if (c_opt) |cc| cc.queue_id else 0;
+                shm.lendReturnChunkForQueue(q_id, desc.buf_index);
+            } else if (desc.buf_index != 0) {
                 shm.shmReleaseBuffer(desc.buf_index);
             }
         }

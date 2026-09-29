@@ -61,6 +61,8 @@ pub const send = transfer.send;
 pub const flushPendingTxNotify = transfer.flushPendingTxNotify;
 /// P0-TASK15: 直接 UMEM 借出零拷贝发送（借出池不可用时回退 send）
 pub const sendLent = transfer.sendLent;
+pub const setZeroCopyTx = transfer.setZeroCopyTx;
+pub const isZeroCopyTxEnabled = transfer.isZeroCopyTxEnabled;
 /// P0-TASK15: 显式启用直接 UMEM 借出（请求 daemon 共享 UMEM memfd 并 mmap）。
 /// sendLent 首次调用时会自动触发；此函数用于应用主动预启用（如 bind 之后）。
 pub const enableZeroCopyTx = ipc_client.enableZeroCopyTx;
