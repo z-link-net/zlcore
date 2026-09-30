@@ -88,12 +88,16 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
 
         const cur_local = if (ws.event_queue.items.len > ws.event_head) ws.event_queue.items.len - ws.event_head else 0;
         if (cur_local > 0 or shm.rxRingHasPending()) {
-            // 环上已有未消费数据或本地队列已有事件，不进入内核睡眠，直接走下方 drain 路径。
-            sleeping_marked = false;
-            shm.clearAppSleeping();
             const drained = event_queue.drainRxRingForWorker(worker_id);
             close_queue.flushPendingCloses();
-            return if (drained > 0) drained else 1;
+            const after_local = if (ws.event_queue.items.len > ws.event_head) ws.event_queue.items.len - ws.event_head else 0;
+            if (drained > 0 or after_local > 0) {
+                // 真正拿到了属于当前 Worker 的数据或事件，取消睡眠标记并返回就绪数量
+                sleeping_marked = false;
+                shm.clearAppSleeping();
+                return if (drained > 0) drained else after_local;
+            }
+            // 环上可能为其它 Worker 属下的未分配帧或空闲差值，当前 Worker 未取到任何事件，继续进入 epoll_wait 睡眠
         }
     }
 
