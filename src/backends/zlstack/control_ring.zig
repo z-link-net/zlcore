@@ -9,104 +9,22 @@ const AppCloseEntry = zabi.AppCloseEntry;
 
 /// Accept 环批量推入 (Worker Shard 独占单生产者)
 pub fn pushAcceptBatch(ctrl: *AppControlShm, entries: []const AppAcceptEntry) usize {
-    if (entries.len == 0) return 0;
-    const cap = AppControlShm.RING_CAPACITY;
-    const mask = AppControlShm.RING_MASK;
-
-    const w = ctrl.accept_write_index.load(.monotonic);
-    const r = ctrl.accept_read_index.load(.acquire);
-    const used = w -% r;
-    if (used >= cap) {
-        _ = ctrl.accept_drop_count.fetchAdd(entries.len, .monotonic);
-        return 0;
-    }
-
-    const available = cap - used;
-    const to_push: usize = @min(entries.len, available);
-
-    var i: usize = 0;
-    while (i < to_push) : (i += 1) {
-        ctrl.accept_entries[(w + i) & mask] = entries[i];
-    }
-
-    ctrl.accept_write_index.store(w + to_push, .release);
-
-    if (to_push < entries.len) {
-        _ = ctrl.accept_drop_count.fetchAdd(entries.len - to_push, .monotonic);
-    }
-    return to_push;
+    return ctrl.pushAcceptBatch(entries);
 }
 
 /// Accept 环批量弹出 (App 侧独占单消费者)
 pub fn popAcceptBatch(ctrl: *AppControlShm, out: []AppAcceptEntry) usize {
-    if (out.len == 0) return 0;
-    const mask = AppControlShm.RING_MASK;
-
-    const r = ctrl.accept_read_index.load(.monotonic);
-    const w = ctrl.accept_write_index.load(.acquire);
-    if (r == w) return 0;
-
-    const available = w -% r;
-    const to_pop: usize = @min(out.len, available);
-
-    var i: usize = 0;
-    while (i < to_pop) : (i += 1) {
-        out[i] = ctrl.accept_entries[(r + i) & mask];
-    }
-
-    ctrl.accept_read_index.store(r + to_pop, .release);
-    return to_pop;
+    return ctrl.popAcceptBatch(out);
 }
 
 /// Close 环批量推入 (App 侧独占单生产者)
 pub fn pushCloseBatch(ctrl: *AppControlShm, entries: []const AppCloseEntry) usize {
-    if (entries.len == 0) return 0;
-    const cap = AppControlShm.RING_CAPACITY;
-    const mask = AppControlShm.RING_MASK;
-
-    const w = ctrl.close_write_index.load(.monotonic);
-    const r = ctrl.close_read_index.load(.acquire);
-    const used = w -% r;
-    if (used >= cap) {
-        _ = ctrl.close_drop_count.fetchAdd(entries.len, .monotonic);
-        return 0;
-    }
-
-    const available = cap - used;
-    const to_push: usize = @min(entries.len, available);
-
-    var i: usize = 0;
-    while (i < to_push) : (i += 1) {
-        ctrl.close_entries[(w + i) & mask] = entries[i];
-    }
-
-    ctrl.close_write_index.store(w + to_push, .release);
-
-    if (to_push < entries.len) {
-        _ = ctrl.close_drop_count.fetchAdd(entries.len - to_push, .monotonic);
-    }
-    return to_push;
+    return ctrl.pushCloseBatch(entries);
 }
 
 /// Close 环批量弹出 (Worker Shard 独占单消费者)
 pub fn popCloseBatch(ctrl: *AppControlShm, out: []AppCloseEntry) usize {
-    if (out.len == 0) return 0;
-    const mask = AppControlShm.RING_MASK;
-
-    const r = ctrl.close_read_index.load(.monotonic);
-    const w = ctrl.close_write_index.load(.acquire);
-    if (r == w) return 0;
-
-    const available = w -% r;
-    const to_pop: usize = @min(out.len, available);
-
-    var i: usize = 0;
-    while (i < to_pop) : (i += 1) {
-        out[i] = ctrl.close_entries[(r + i) & mask];
-    }
-
-    ctrl.close_read_index.store(r + to_pop, .release);
-    return to_pop;
+    return ctrl.popCloseBatch(out);
 }
 
 // ----------------------------------------------------------------------------
