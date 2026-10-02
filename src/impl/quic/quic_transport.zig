@@ -20,20 +20,6 @@ const tp = zlquic.transport_provider;
 pub const QuicTransportProvider = struct {
     allocator: std.mem.Allocator,
 
-    // UDP 句柄包装（将 zlcore 的 UdpHandle 封装为 zlquic 期望的不透明句柄）
-    pub const UdpHandleWrapper = struct {
-        handle: udp_api.Handle,
-        local_port: u16,
-    };
-
-    // 接收到的数据报包装
-    pub const DatagramWrapper = struct {
-        data: []const u8,
-        src_ip: u32,
-        src_port: u16,
-        buf: []u8,
-    };
-
     pub fn create(allocator: std.mem.Allocator) !*QuicTransportProvider {
         const self = try allocator.create(QuicTransportProvider);
         self.* = .{ .allocator = allocator };
@@ -57,49 +43,53 @@ pub const QuicTransportProvider = struct {
         .sendTo = sendTo,
         .recv = recv,
         .release = release,
+        .recvDatagram = recvDatagram,
     };
 
     fn open(ptr: *anyopaque, local_port: u16) anyerror!tp.UdpHandle {
-        const self: *QuicTransportProvider = @ptrCast(@alignCast(ptr));
-        const handle = try udp_api.open(local_port);
-        const wrapper = try self.allocator.create(UdpHandleWrapper);
-        wrapper.* = .{
-            .handle = handle,
-            .local_port = local_port,
-        };
-        return @ptrCast(wrapper);
+        _ = ptr;
+        return try udp_api.open(local_port);
     }
 
     fn close(ptr: *anyopaque, handle: tp.UdpHandle) void {
-        const self: *QuicTransportProvider = @ptrCast(@alignCast(ptr));
-        const wrapper: *UdpHandleWrapper = @ptrCast(@alignCast(handle));
-        udp_api.close(wrapper.handle) catch |err| {
+        _ = ptr;
+        udp_api.close(handle) catch |err| {
             std.debug.print("QuicTransportProvider close: {any}\n", .{err});
         };
-        self.allocator.destroy(wrapper);
     }
 
     fn sendTo(ptr: *anyopaque, handle: tp.UdpHandle, dst_ip: u32, dst_port: u16, data: []const u8) anyerror!usize {
         _ = ptr;
-        const wrapper: *UdpHandleWrapper = @ptrCast(@alignCast(handle));
-        return udp_api.sendTo(wrapper.handle, dst_ip, dst_port, data);
+        return udp_api.sendTo(handle, dst_ip, dst_port, data);
     }
 
     fn recv(ptr: *anyopaque, handle: tp.UdpHandle, out: []u8) anyerror!tp.UdpDatagram {
         _ = ptr;
-        const wrapper: *UdpHandleWrapper = @ptrCast(@alignCast(handle));
-        const result = try udp_api.recv(wrapper.handle, out);
+        const result = try udp_api.recv(handle, out);
         return .{
             .data = out[0..result.n],
-            .src_ip = 0, // zlcore 的 UdpRecv 不直接返回 IP，需要通过 conn_id 映射
-            .src_port = 0,
-            ._opaque = null,
+            .remote_ip = 0,
+            .remote_port = 0,
+        };
+    }
+
+    fn recvDatagram(ptr: *anyopaque, handle: tp.UdpHandle) anyerror!tp.UdpDatagram {
+        _ = ptr;
+        const dgram = try udp_api.recvDatagramZc(handle);
+        return .{
+            .data = dgram.data,
+            .remote_ip = dgram.remote_ip,
+            .remote_port = dgram.remote_port,
+            .local_port = dgram.local_port,
+            .lease_handle = dgram.lease_handle,
         };
     }
 
     fn release(ptr: *anyopaque, dgram: *tp.UdpDatagram) void {
         _ = ptr;
-        _ = dgram;
-        // zlcore 的 UDP recv 使用调用方提供的缓冲，无需额外释放
+        if (dgram.lease_handle) |h| {
+            udp_api.releaseZcBuffer(h);
+            dgram.lease_handle = null;
+        }
     }
 };
