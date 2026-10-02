@@ -19,6 +19,14 @@ pub fn build(b: *std.Build) void {
     const options = b.addOptions();
     options.addOption(bool, "enable_zlstack", backend == .zlstack);
 
+    // 引用 zlquic（依赖方向反转：zlcore 引用 zlquic）
+    // zlquic 只实现 QUIC 协议逻辑，加密和传输由 zlcore 注入
+    const zlquic_dep = b.dependency("zlquic", .{
+        .target = target,
+        .optimize = optimize,
+        .engine = "hybrid",
+    });
+
     const lib_mod = b.createModule(.{
         .root_source_file = b.path("src/lib.zig"),
         .target = target,
@@ -26,8 +34,9 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     lib_mod.addOptions("build_options", options);
+    lib_mod.addImport("zlquic", zlquic_dep.module("zlquic"));
 
-    // 显式导出模块，供其他项目（如 zlquic）通过 b.dependency("zlcore", ...).module("zlcore") 使用
+    // 显式导出模块，供其他项目（如 zlwebserver）通过 b.dependency("zlcore", ...).module("zlcore") 使用
     const zlcore_mod = b.addModule("zlcore", .{
         .root_source_file = b.path("src/lib.zig"),
         .target = target,
@@ -35,6 +44,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     zlcore_mod.addOptions("build_options", options);
+    zlcore_mod.addImport("zlquic", zlquic_dep.module("zlquic"));
 
     // v1 ABI 共享类型层（统一 handle 编码、事件类型、错误码、配置）
     const zabi_dep = b.dependency("zlstack_abi", .{

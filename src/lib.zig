@@ -129,7 +129,23 @@ pub const protocols = struct {
     pub const udp = @import("protocols/udp.zig");
 };
 
+// QUIC 协议能力（zlcore 引用 zlquic，注入加密和传输 provider）
+//
+// 依赖方向：zlcore ──引用──▶ zlquic
+//   - zlquic 只实现 QUIC 协议逻辑（帧/流/拥塞/连接状态机）
+//   - 加密原语由 zlcore 实现（traits.crypto），通过 CryptoProvider 接口注入 zlquic
+//   - UDP 传输由 zlcore 实现（protocols.udp），通过 TransportProvider 接口注入 zlquic
+pub const quic = struct {
+    // zlquic 模块（QUIC 协议引擎）
+    pub const zlquic = @import("zlquic");
+    // QUIC 加密适配层：实现 zlquic.CryptoProvider，基于 zlcore.traits.crypto
+    pub const crypto_provider = @import("impl/quic/quic_crypto.zig");
+    // QUIC 传输适配层：实现 zlquic.TransportProvider，基于 zlcore.protocols.udp
+    pub const transport_provider = @import("impl/quic/quic_transport.zig");
+};
+
 test {
     _ = @import("impl/tls/tls_test.zig");
+    _ = @import("impl/quic/quic_crypto.zig");
 }
 
