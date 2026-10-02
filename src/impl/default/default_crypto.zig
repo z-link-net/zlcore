@@ -69,9 +69,9 @@ pub const DefaultHashContext = struct {
 pub const DefaultHmacContext = struct {
     algo: traits.HashAlgorithm,
     u: union {
-        sha256: std.crypto.auth.hmac.HmacSha256,
-        sha384: std.crypto.auth.hmac.HmacSha384,
-        sha512: std.crypto.auth.hmac.HmacSha512,
+        sha256: std.crypto.auth.hmac.sha2.HmacSha256,
+        sha384: std.crypto.auth.hmac.sha2.HmacSha384,
+        sha512: std.crypto.auth.hmac.sha2.HmacSha512,
     },
 };
 
@@ -188,17 +188,20 @@ const struct_impls = struct {
         const hctx: *DefaultHashContext = @ptrCast(@alignCast(ctx));
         switch (hctx.algo) {
             .sha256 => {
-                const digest = hctx.u.sha256.final();
+                var digest: [32]u8 = undefined;
+                hctx.u.sha256.final(&digest);
                 @memcpy(out[0..32], &digest);
                 return 32;
             },
             .sha384 => {
-                const digest = hctx.u.sha384.final();
+                var digest: [48]u8 = undefined;
+                hctx.u.sha384.final(&digest);
                 @memcpy(out[0..48], &digest);
                 return 48;
             },
             .sha512 => {
-                const digest = hctx.u.sha512.final();
+                var digest: [64]u8 = undefined;
+                hctx.u.sha512.final(&digest);
                 @memcpy(out[0..64], &digest);
                 return 64;
             },
@@ -216,9 +219,9 @@ const struct_impls = struct {
         const ctx = try self.allocator.create(DefaultHmacContext);
         ctx.algo = algo;
         switch (algo) {
-            .sha256 => ctx.u = .{ .sha256 = std.crypto.auth.hmac.HmacSha256.init(key) },
-            .sha384 => ctx.u = .{ .sha384 = std.crypto.auth.hmac.HmacSha384.init(key) },
-            .sha512 => ctx.u = .{ .sha512 = std.crypto.auth.hmac.HmacSha512.init(key) },
+            .sha256 => ctx.u = .{ .sha256 = std.crypto.auth.hmac.sha2.HmacSha256.init(key) },
+            .sha384 => ctx.u = .{ .sha384 = std.crypto.auth.hmac.sha2.HmacSha384.init(key) },
+            .sha512 => ctx.u = .{ .sha512 = std.crypto.auth.hmac.sha2.HmacSha512.init(key) },
         }
         return @ptrCast(ctx);
     }
@@ -238,17 +241,20 @@ const struct_impls = struct {
         const hctx: *DefaultHmacContext = @ptrCast(@alignCast(ctx));
         switch (hctx.algo) {
             .sha256 => {
-                const mac = hctx.u.sha256.final();
+                var mac: [32]u8 = undefined;
+                hctx.u.sha256.final(&mac);
                 @memcpy(out[0..32], &mac);
                 return 32;
             },
             .sha384 => {
-                const mac = hctx.u.sha384.final();
+                var mac: [48]u8 = undefined;
+                hctx.u.sha384.final(&mac);
                 @memcpy(out[0..48], &mac);
                 return 48;
             },
             .sha512 => {
-                const mac = hctx.u.sha512.final();
+                var mac: [64]u8 = undefined;
+                hctx.u.sha512.final(&mac);
                 @memcpy(out[0..64], &mac);
                 return 64;
             },
@@ -270,7 +276,7 @@ const struct_impls = struct {
                 return 32;
             },
             .sha384 => {
-                const prk = std.crypto.kdf.hkdf.HkdfSha384.extract(salt, ikm);
+                const prk = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384).extract(salt, ikm);
                 @memcpy(out[0..48], &prk);
                 return 48;
             },
@@ -286,15 +292,15 @@ const struct_impls = struct {
         _ = ptr;
         switch (algo) {
             .sha256 => {
-                try std.crypto.kdf.hkdf.HkdfSha256.expand(out[0..len], info, prk[0..32].*);
+                std.crypto.kdf.hkdf.HkdfSha256.expand(out[0..len], info, prk[0..32].*);
                 return len;
             },
             .sha384 => {
-                try std.crypto.kdf.hkdf.HkdfSha384.expand(out[0..len], info, prk[0..48].*);
+                std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384).expand(out[0..len], info, prk[0..48].*);
                 return len;
             },
             .sha512 => {
-                try std.crypto.kdf.hkdf.HkdfSha512.expand(out[0..len], info, prk[0..64].*);
+                std.crypto.kdf.hkdf.HkdfSha512.expand(out[0..len], info, prk[0..64].*);
                 return len;
             },
         }
@@ -306,7 +312,7 @@ const struct_impls = struct {
             .x25519 => {
                 if (public_key.len < 32 or private_key.len < 32) return error.BufferTooSmall;
                 getRandomBytes(private_key[0..32]);
-                const pair = try std.crypto.dh.X25519.KeyPair.create(private_key[0..32].*);
+                const pair = try std.crypto.dh.X25519.KeyPair.generateDeterministic(private_key[0..32].*);
                 @memcpy(public_key[0..32], &pair.public_key);
             },
             else => return error.UnsupportedAlgorithm,
@@ -378,7 +384,7 @@ test "DefaultCrypto basic operations" {
     const aad = "some associated data";
     
     inline for (std.meta.tags(traits.AeadAlgorithm)) |algo| {
-        const key_len = switch (algo) {
+        const key_len: usize = switch (algo) {
             .aes_128_gcm => 16,
             .aes_256_gcm => 32,
             .chacha20_poly1305 => 32,
@@ -424,7 +430,7 @@ test "DefaultCrypto basic operations" {
 
         // Verify with std.crypto
         var expected_digest: [64]u8 = undefined;
-        const expected_len = switch (algo) {
+        const expected_len: usize = switch (algo) {
             .sha256 => len: {
                 std.crypto.hash.sha2.Sha256.hash("hello world", expected_digest[0..32], .{});
                 break :len 32;
@@ -459,17 +465,17 @@ test "DefaultCrypto basic operations" {
 
         // Verify with std.crypto
         var expected_mac: [64]u8 = undefined;
-        const expected_len = switch (algo) {
+        const expected_len: usize = switch (algo) {
             .sha256 => len: {
-                std.crypto.auth.hmac.HmacSha256.create(expected_mac[0..32], "hello world", hmac_key);
+                std.crypto.auth.hmac.sha2.HmacSha256.create(expected_mac[0..32], "hello world", hmac_key);
                 break :len 32;
             },
             .sha384 => len: {
-                std.crypto.auth.hmac.HmacSha384.create(expected_mac[0..48], "hello world", hmac_key);
+                std.crypto.auth.hmac.sha2.HmacSha384.create(expected_mac[0..48], "hello world", hmac_key);
                 break :len 48;
             },
             .sha512 => len: {
-                std.crypto.auth.hmac.HmacSha512.create(expected_mac[0..64], "hello world", hmac_key);
+                std.crypto.auth.hmac.sha2.HmacSha512.create(expected_mac[0..64], "hello world", hmac_key);
                 break :len 64;
             },
         };
@@ -484,7 +490,7 @@ test "DefaultCrypto basic operations" {
         const ikm = "initial keying material";
         const info = "info label";
 
-        const prk_len = switch (algo) {
+        const prk_len: usize = switch (algo) {
             .sha256 => 32,
             .sha384 => 48,
             .sha512 => 64,
