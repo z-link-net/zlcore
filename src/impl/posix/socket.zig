@@ -62,9 +62,8 @@ fn sys_listen(fd: i32, backlog: u32) !void {
     if (err != .SUCCESS) return error.SystemResources;
 }
 
-fn sys_accept(l_fd: i32, addr: *anyopaque, addr_len: *u32, flags: u32) !i32 {
-    _ = flags;
-    const rc = std.os.linux.accept(l_fd, @ptrCast(@alignCast(addr)), addr_len);
+fn sys_accept(l_fd: i32, addr: ?*anyopaque, addr_len: ?*u32, flags: u32) !i32 {
+    const rc = std.os.linux.accept4(l_fd, @ptrCast(@alignCast(addr)), addr_len, flags);
     const err = std.os.linux.errno(rc);
     if (err != .SUCCESS) return switch (err) {
         .AGAIN => error.WouldBlock,
@@ -276,12 +275,41 @@ pub fn unregisterWorker(queue_id: u32) void {
     }
 }
 
-// 创建并绑定监听 socket，注册到所有 Worker 的 epoll 实例
-pub fn listen(port: u16) !u64 {
+// 辅助函数：创建监听 socket，优先 IPv6 双栈 (IPV6_V6ONLY = 0)，失败则回退至 IPv4
+fn createListenerSocket(port: u16, reuseport: bool) !std.posix.fd_t {
+    // 优先尝试 IPv6 双栈 socket (IPV6_V6ONLY = 0)，可同时监听 IPv4 与 IPv6
+    if (sys_socket(std.posix.AF.INET6, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC, 0)) |fd| {
+        errdefer sys_close(fd);
+        _ = std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, &std.mem.toBytes(@as(c_int, 1))) catch {};
+        if (reuseport) {
+            _ = std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEPORT, &std.mem.toBytes(@as(c_int, 1))) catch {};
+        }
+        // 关闭 IPV6_V6ONLY，允许同时接收 IPv4-mapped 流量
+        _ = std.posix.setsockopt(fd, std.posix.IPPROTO.IPV6, std.posix.IPV6.V6ONLY, &std.mem.toBytes(@as(c_int, 0))) catch {};
+
+        var sin6 = std.posix.sockaddr.in6{
+            .family = std.posix.AF.INET6,
+            .port = std.mem.nativeToBig(u16, port),
+            .flowinfo = 0,
+            .addr = [_]u8{0} ** 16,
+            .scope_id = 0,
+        };
+        if (sys_bind(fd, @ptrCast(&sin6), @sizeOf(std.posix.sockaddr.in6))) |_| {
+            try sys_listen(fd, 65535);
+            return fd;
+        } else |_| {
+            sys_close(fd);
+        }
+    } else |_| {}
+
+    // IPv6 创建或绑定失败时，回退到标准 IPv4
     const fd = try sys_socket(std.posix.AF.INET, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC, 0);
     errdefer sys_close(fd);
 
     try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, &std.mem.toBytes(@as(c_int, 1)));
+    if (reuseport) {
+        try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEPORT, &std.mem.toBytes(@as(c_int, 1)));
+    }
 
     var addr = std.posix.sockaddr.in{
         .family = std.posix.AF.INET,
@@ -291,6 +319,14 @@ pub fn listen(port: u16) !u64 {
     };
     try sys_bind(fd, @ptrCast(&addr), @sizeOf(std.posix.sockaddr.in));
     try sys_listen(fd, 65535);
+
+    return fd;
+}
+
+// 创建并绑定监听 socket，注册到所有 Worker 的 epoll 实例
+pub fn listen(port: u16) !u64 {
+    const fd = try createListenerSocket(port, false);
+    errdefer sys_close(fd);
 
     const reg = getRegistry();
     reg.mutex.lock();
@@ -325,20 +361,8 @@ pub fn listenOnAllShards(port: u16) !void {
     }
 
     for (reg.worker_epfds.items) |epfd| {
-        const fd = try sys_socket(std.posix.AF.INET, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC, 0);
+        const fd = try createListenerSocket(port, true);
         errdefer sys_close(fd);
-
-        try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, &std.mem.toBytes(@as(c_int, 1)));
-        try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEPORT, &std.mem.toBytes(@as(c_int, 1)));
-
-        var addr = std.posix.sockaddr.in{
-            .family = std.posix.AF.INET,
-            .port = std.mem.nativeToBig(u16, port),
-            .addr = 0,
-            .zero = [_]u8{0} ** 8,
-        };
-        try sys_bind(fd, @ptrCast(&addr), @sizeOf(std.posix.sockaddr.in));
-        try sys_listen(fd, 65535);
 
         try reg.listeners.append(fd);
 
@@ -357,8 +381,8 @@ pub fn listenOnAllShards(port: u16) !void {
 // 接受新连接，并将连接注册到当前线程的 epoll 实例
 pub fn accept(listener_id: u64) !u64 {
     const l_fd: std.posix.socket_t = HandleCodec.decodePosixFd(listener_id) orelse return error.BadFd;
-    var addr: std.posix.sockaddr = undefined;
-    var addr_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr);
+    var addr: std.posix.sockaddr.storage = undefined;
+    var addr_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
     const conn_fd = try sys_accept(l_fd, &addr, &addr_len, std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC);
     errdefer sys_close(conn_fd);
 
@@ -391,36 +415,21 @@ pub fn acceptBatch(listener_id: u64, max_conns: usize, out_conns: []u64) !usize 
     return count;
 }
 
-// 解析主机地址为 sockaddr_in 结构
-fn resolveAddress(host: []const u8, port: u16) !std.posix.sockaddr.in {
+// 解析主机地址为 std.net.Address 结构 (支持 IPv4 与 IPv6)
+fn resolveAddress(host: []const u8, port: u16) !std.net.Address {
     if (std.mem.eql(u8, host, "localhost")) {
-        const ip = try std.Io.net.Ip4Address.parse("127.0.0.1", port);
-        return std.posix.sockaddr.in{
-            .family = std.posix.AF.INET,
-            .port = std.mem.nativeToBig(u16, ip.port),
-            .addr = std.mem.readInt(u32, &ip.bytes, .big),
-            .zero = [_]u8{0} ** 8,
-        };
+        return try std.net.Address.parseIp("127.0.0.1", port);
     }
-    if (std.Io.net.Ip4Address.parse(host, port)) |ip| {
-        return std.posix.sockaddr.in{
-            .family = std.posix.AF.INET,
-            .port = std.mem.nativeToBig(u16, ip.port),
-            .addr = std.mem.readInt(u32, &ip.bytes, .big),
-            .zero = [_]u8{0} ** 8,
-        };
-    } else |_| {
-        return error.UnknownHost;
-    }
+    return std.net.Address.parseIp(host, port) catch error.UnknownHost;
 }
 
-// 建立非阻塞连接，等待连接完成并检查错误
+// 建立非阻塞连接，等待连接完成并检查错误 (支持 IPv4/IPv6)
 pub fn connect(host: []const u8, port: u16) !u64 {
     const addr = try resolveAddress(host, port);
-    const fd = try sys_socket(std.posix.AF.INET, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC, 0);
+    const fd = try sys_socket(addr.any.family, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC, 0);
     errdefer sys_close(fd);
 
-    sys_connect(fd, @ptrCast(&addr), @sizeOf(std.posix.sockaddr.in)) catch |err| switch (err) {
+    sys_connect(fd, @ptrCast(&addr.any), addr.getOsSockLen()) catch |err| switch (err) {
         error.WouldBlock => {
             var fds = [1]std.posix.pollfd{.{
                 .fd = fd,

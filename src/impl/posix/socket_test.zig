@@ -107,3 +107,69 @@ test "POSIX TCP loopback sendBatchMulti" {
     }
     try testing.expectEqualStrings("chunk1", recv_buf[0..total_recv]);
 }
+
+test "POSIX dual-stack TCP listen accepts both IPv4 and IPv6" {
+    posix_socket.initRuntime();
+    const port: u16 = 39824;
+    const l_handle = try posix_socket.listen(port);
+    defer posix_socket.close(l_handle) catch {};
+
+    // 1. IPv4 客户端连接测试
+    const c_v4 = try posix_socket.connect("127.0.0.1", port);
+    defer posix_socket.close(c_v4) catch {};
+
+    const a_v4 = try posix_socket.accept(l_handle);
+    defer posix_socket.close(a_v4) catch {};
+
+    try testing.expectEqual(posix_socket.ConnState.connected, posix_socket.getStateById(a_v4));
+
+    const req_v4 = [_]socket_traits.SendRequest{
+        .{ .conn_id = c_v4, .buf = "ipv4-data" },
+    };
+    const sent_v4 = try posix_socket.sendBatchMulti(&req_v4);
+    try testing.expectEqual(@as(usize, 1), sent_v4);
+
+    var recv_buf: [64]u8 = undefined;
+    var total_recv: usize = 0;
+    var attempts: usize = 0;
+    while (attempts < 50 and total_recv < 9) : (attempts += 1) {
+        if (posix_socket.recv(a_v4, recv_buf[total_recv..])) |n| {
+            total_recv += n;
+        } else |err| switch (err) {
+            error.WouldBlock => std.time.sleep(1 * std.time.ns_per_ms),
+            else => return err,
+        }
+    }
+    try testing.expectEqualStrings("ipv4-data", recv_buf[0..total_recv]);
+
+    // 2. IPv6 (::1) 客户端连接测试
+    if (posix_socket.connect("::1", port)) |c_v6| {
+        defer posix_socket.close(c_v6) catch {};
+
+        const a_v6 = try posix_socket.accept(l_handle);
+        defer posix_socket.close(a_v6) catch {};
+
+        try testing.expectEqual(posix_socket.ConnState.connected, posix_socket.getStateById(a_v6));
+
+        const req_v6 = [_]socket_traits.SendRequest{
+            .{ .conn_id = c_v6, .buf = "ipv6-data" },
+        };
+        const sent_v6 = try posix_socket.sendBatchMulti(&req_v6);
+        try testing.expectEqual(@as(usize, 1), sent_v6);
+
+        total_recv = 0;
+        attempts = 0;
+        while (attempts < 50 and total_recv < 9) : (attempts += 1) {
+            if (posix_socket.recv(a_v6, recv_buf[total_recv..])) |n| {
+                total_recv += n;
+            } else |err| switch (err) {
+                error.WouldBlock => std.time.sleep(1 * std.time.ns_per_ms),
+                else => return err,
+            }
+        }
+        try testing.expectEqualStrings("ipv6-data", recv_buf[0..total_recv]);
+    } else |err| {
+        // 环境不支持 IPv6 时允许跳过 IPv6 客户端连接
+        std.log.warn("IPv6 connect skipped due to environment: {any}", .{err});
+    }
+}
