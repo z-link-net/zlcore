@@ -218,22 +218,37 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
 
 pub fn driveOnce() !usize {
     close_queue.flushPendingCloses();
-    return ffi.zlstack_drive_once();
+    if (runtime.isReady()) return 0;
+    if (ffi.__zlstack_runtime_ready()) {
+        return ffi.zlstack_drive_once();
+    }
+    return 0;
 }
 
 pub fn driveAndPublish() !usize {
     close_queue.flushPendingCloses();
-    return ffi.zlstack_drive_once();
+    if (runtime.isReady()) return 0;
+    if (ffi.__zlstack_runtime_ready()) {
+        return ffi.zlstack_drive_once();
+    }
+    return 0;
 }
 
 pub fn driveAndPublishOn(worker_id: u16) !usize {
     _ = worker_id;
     close_queue.flushPendingCloses();
-    return ffi.zlstack_drive_once();
+    if (runtime.isReady()) return 0;
+    if (ffi.__zlstack_runtime_ready()) {
+        return ffi.zlstack_drive_once();
+    }
+    return 0;
 }
 
 pub fn reapOn(worker_id: u16) ?SocketEvent {
     if (event_queue.dequeueLocalEvent(worker_id)) |event| return event;
+    // 在现代 IPC 模式下，事件全部由 SHM RX ring 和 UDS 控制面推送至本地队列；
+    // 快速短路，消除热路径上穿透旧 direct in-process 轮询的冗余 FFI 与状态探测。
+    if (runtime.isReady()) return null;
     if (!ffi.__zlstack_runtime_ready()) return null;
     const c_ev = ffi.zlstack_reap_on(worker_id);
     if (c_ev.conn_id == 0 and c_ev.listener_id == 0) return null;
@@ -254,7 +269,7 @@ pub fn reapOnBatch(worker_id: u16, out: []SocketEvent) usize {
         out[count] = event_queue.dequeueLocalEvent(worker_id) orelse break;
         count += 1;
     }
-    if (count == out.len or !ffi.__zlstack_runtime_ready()) return count;
+    if (count == out.len or runtime.isReady() or !ffi.__zlstack_runtime_ready()) return count;
     var c_scratch: [64]ffi.C_SocketEvent = undefined;
     const c_count = ffi.zlstack_reap_on_batch(worker_id, &c_scratch, @min(out.len, c_scratch.len));
     for (c_scratch[0..c_count]) |c_ev| {
