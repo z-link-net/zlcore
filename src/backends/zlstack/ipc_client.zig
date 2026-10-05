@@ -38,6 +38,11 @@ fn registerAppOnFd(fd: i32, msg_type: IpcMsgType, pid: i32, worker_count: u32) !
     const req = RegisterAppReq{
         .pid = pid,
         .worker_count = worker_count,
+        // Phase 8 / Task 12.5: 必须声明 ABI v2，否则 daemon 版本守卫强制
+        // tx_zero_copy_mode=forced_off（arbiter active=false 恒 copy），
+        // 零拷贝 TX 机制（lendTxMode 快照）永远不会被激活。
+        .min_ring_capacity = 0,
+        .requested_abi_version = 2,
     };
     return issueIpcCommand(fd, RegisterAppResp, msg_type, req, &ipc.app_rx_eventfd, &ipc.app_tx_eventfd);
 }
@@ -547,10 +552,31 @@ pub fn enableZeroCopyTx() !void {
     return enableZeroCopyTxLocked();
 }
 
+/// Phase 8 / Task 12.5: Throttled enablement for the send hot path. A failed
+/// enablement (UMEM not yet lazily allocated right after restart) used to be
+/// retried on EVERY send — each retry a full UDS round trip. With the daemon
+/// handler now failing fast (10ms probe), a 100ms failure cooldown turns the
+/// post-restart window into at most ~10 probes/second while send() keeps
+/// serving through the copy path; activation latency stays in the same order.
+var last_zc_enable_fail_ms = std.atomic.Value(i64).init(0);
+
+/// Returns true when UMEM is mapped (or a fresh enable attempt succeeded);
+/// false means "stay on the copy path for now" (cooldown or fresh failure).
+pub fn enableZeroCopyTxThrottled() bool {
+    if (shm.hasUmemMapped()) return true;
+    const now = runtime.monotonicNowMs();
+    const last = last_zc_enable_fail_ms.load(.acquire);
+    if (last != 0 and now - last < 100) return false;
+    enableZeroCopyTx() catch {
+        last_zc_enable_fail_ms.store(now, .release);
+        return false;
+    };
+    return true;
+}
+
 pub fn enableZeroCopyTxLocked() !void {
     if (shm.hasUmemMapped()) return;
     if (!ipc.ipc_connected or ipc.uds_fd < 0) return error.NotConnected;
-
     const header = shm.g_pool_header orelse return error.BackendUnavailable;
     const queue_count: u32 = if (header.lend_queue_count > 0)
         @min(header.lend_queue_count, zabi.shm_pool.MAX_AF_XDP_QUEUES)

@@ -45,6 +45,10 @@ pub const ShmPoolHeader = extern struct {
     udp_rx_sub_rings: [zabi.shm_pool.MAX_SHM_SHARDS]zabi.shm_pool.ShmUdpSubRing align(64),
     udp_sub_ring_capacity: u32 align(64),
     udp_sub_ring_mask: u32,
+    /// Phase 8 / Task 12.2: TX 零拷贝水位仲裁快照（与 zlstack-abi ShmPoolHeader
+    /// append-only 追加字段一致）。daemon Lend Arbiter 单写、app 读；
+    /// 值域 zabi.shm_pool.LendTxMode，初始 copy（旧 app 恒走拷贝路径 = 版本守卫）。
+    lend_tx_mode: std.atomic.Value(u8) align(64),
 };
 
 // 编译期强制：本地副本必须与 zlstack-abi 的 ShmPoolHeader 尺寸一致，
@@ -375,6 +379,8 @@ pub fn lendAcquireChunkForQueue(queue_id: u32) ?u64 {
             if (geom.free_head.cmpxchgWeak(head, next, .acq_rel, .monotonic)) |_| {
                 continue;
             }
+            // Phase 8 / Task 12.3: 空闲计数（daemon Lend Arbiter 水位采样源）
+            _ = geom.free_count.fetchSub(1, .monotonic);
             return head;
         }
     }
@@ -452,12 +458,31 @@ pub fn lendReturnChunkForQueue(queue_id: u32, chunk_idx: u64) void {
             const slot = stack_offset + @as(usize, @intCast(chunk_idx - base));
             if (slot < g_lend_stack.len) g_lend_stack[slot] = head;
             if (geom.free_head.cmpxchgWeak(head, chunk_idx, .acq_rel, .monotonic) == null) {
+                // Phase 8 / Task 12.3: 空闲计数回收
+                _ = geom.free_count.fetchAdd(1, .monotonic);
                 return;
             }
         }
     }
     lendReturnChunk(chunk_idx);
 }
+
+/// Phase 8 / Task 12.3: 读取 daemon Lend Arbiter 发布的 TX 模式快照。
+/// header 未映射或字段未发布（copy 初始值）时恒返回 .copy——旧 daemon 场景下
+/// app 自动退回纯 SHM 拷贝路径（fail-safe 默认）。
+pub fn lendTxMode() zabi.shm_pool.LendTxMode {
+    const header = g_pool_header orelse return .copy;
+    const raw = header.lend_tx_mode.load(.acquire);
+    // LendTxMode 为非穷举 enum(u8)：未知值安全映射，未知按 copy 处理
+    return if (raw == @intFromEnum(zabi.shm_pool.LendTxMode.zero_copy))
+        .zero_copy
+    else
+        .copy;
+}
+
+/// Phase 8 / Task 12.4 观测：零拷贝命中 / 溢出拷贝计数（sendBatchMulti 更新）。
+pub var g_lend_hit_count: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+pub var g_lend_spill_count: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
 
 /// app 主动放弃借出（归还到空闲栈；正常路径由 daemon completion 后归还）。
 pub fn lendReturnChunk(chunk_idx: u64) void {

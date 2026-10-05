@@ -5,6 +5,11 @@ const stats = @import("stats.zig");
 
 pub const InitState = enum(u8) { uninit = 0, initing = 1, ready = 2, failed = 3 };
 pub var init_state = std.atomic.Value(u8).init(@intFromEnum(InitState.uninit));
+
+pub inline fn isReady() bool {
+    return init_state.load(.acquire) == @intFromEnum(InitState.ready);
+}
+
 pub var control_mutex = Mutex{};
 pub var registered_worker_count = std.atomic.Value(usize).init(0);
 pub var g_conn_owner_counter = std.atomic.Value(u64).init(0);

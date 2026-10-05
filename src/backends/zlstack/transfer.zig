@@ -104,8 +104,10 @@ pub fn send(conn_id: u64, buf: []const u8) !usize {
 pub fn sendLent(conn_id: u64, buf: []const u8) !usize {
     const c = conn.getConnCached(conn_id) orelse return error.BadFd;
     // 首次调用时懒加载 UMEM 共享映射；失败则回退拷贝路径。
+    // Phase 8 / Task 12.5: 节流版——失败后 100ms 冷却内不再发起 UDS 探测
+    // （每次探测都是一次完整命令往返），冷却结束由下一次 send 重新尝试。
     if (!shm.hasUmemMapped()) {
-        ipc_client.enableZeroCopyTx() catch return send(conn_id, buf);
+        if (!ipc_client.enableZeroCopyTxThrottled()) return send(conn_id, buf);
     }
     // 借出池不可用（未启用/耗尽）→ 回退拷贝路径
     if (shm.g_pool_header == null) return send(conn_id, buf);
@@ -310,10 +312,15 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
 
     const max_batch = @min(reqs.len, descs.len);
 
-    const zc_tx = isZeroCopyTxEnabled() and (shm.hasUmemMapped() or blk: {
-        ipc_client.enableZeroCopyTx() catch {};
-        break :blk shm.hasUmemMapped();
-    });
+    // Phase 8 / Task 12.3: 三重门控——①用户配置开关（forced_off 语义保留）；
+    // ②daemon Lend Arbiter 水位快照（copy 模式不尝试借出，省一次失败 CAS）；
+    // ③UMEM 已映射。mode=copy（旧 daemon/耗尽/低水位）时自动走 SHM 拷贝通道。
+    const zc_tx = isZeroCopyTxEnabled() and
+        shm.lendTxMode() == .zero_copy and
+        (shm.hasUmemMapped() or blk: {
+            ipc_client.enableZeroCopyTx() catch {};
+            break :blk shm.hasUmemMapped();
+        });
 
     for (reqs[0..max_batch]) |req| {
         const c = conn.getConnCached(req.conn_id) orelse {
@@ -341,6 +348,8 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
                     buf_idx = @intCast(chunk);
                     is_lent = true;
                     write_slice = slice;
+                    // Phase 8 / Task 12.4 观测: 零拷贝命中
+                    _ = shm.g_lend_hit_count.fetchAdd(1, .monotonic);
                 } else {
                     shm.lendReturnChunkForQueue(c.queue_id, chunk);
                 }
@@ -348,6 +357,9 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
         }
 
         if (!is_lent) {
+            // Phase 8 / Task 12.4 观测: mode=zero_copy 但借出失败 → 溢出拷贝
+            // （设计 §4 fail-safe：自动降级写 SHM ring，绝不阻塞）
+            if (zc_tx) _ = shm.g_lend_spill_count.fetchAdd(1, .monotonic);
             const shm_idx = shm.shmAllocBufferWithWatermark(false) orelse {
                 c.mutex.unlock();
                 if (count > 0) break;
