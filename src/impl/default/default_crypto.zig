@@ -2,6 +2,10 @@
 const std = @import("std");
 const traits = @import("../../traits/crypto.zig");
 
+// 兼容层：Zig 0.16 标准库提供了 HkdfSha256/HkdfSha512 别名但未提供 HkdfSha384。
+// 此处统一封装，跟踪 Zig 标准库演进；若未来版本补充了 HkdfSha384 别名则可直接替换。
+const HkdfSha384 = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384);
+
 // 默认加密结构体，封装 Zig 标准库加密能力
 pub const DefaultCrypto = struct {
     allocator: std.mem.Allocator,
@@ -276,7 +280,7 @@ const struct_impls = struct {
                 return 32;
             },
             .sha384 => {
-                const prk = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384).extract(salt, ikm);
+                const prk = HkdfSha384.extract(salt, ikm);
                 @memcpy(out[0..48], &prk);
                 return 48;
             },
@@ -296,7 +300,7 @@ const struct_impls = struct {
                 return len;
             },
             .sha384 => {
-                std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384).expand(out[0..len], info, prk[0..48].*);
+                HkdfSha384.expand(out[0..len], info, prk[0..48].*);
                 return len;
             },
             .sha512 => {
@@ -312,6 +316,7 @@ const struct_impls = struct {
             .x25519 => {
                 if (public_key.len < 32 or private_key.len < 32) return error.BufferTooSmall;
                 getRandomBytes(private_key[0..32]);
+                // generateDeterministic 在 Zig 0.16 中可用；跟踪标准库是否改名为 generate 来自动更新。
                 const pair = try std.crypto.dh.X25519.KeyPair.generateDeterministic(private_key[0..32].*);
                 @memcpy(public_key[0..32], &pair.public_key);
             },
