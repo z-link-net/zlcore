@@ -41,7 +41,10 @@ fn registerAppOnFd(fd: i32, msg_type: IpcMsgType, pid: i32, worker_count: u32) !
         // Phase 8 / Task 12.5: 必须声明 ABI v2，否则 daemon 版本守卫强制
         // tx_zero_copy_mode=forced_off（arbiter active=false 恒 copy），
         // 零拷贝 TX 机制（lendTxMode 快照）永远不会被激活。
-        .min_ring_capacity = 0,
+        // Task 5.1: 请求 131072 槽位的扩展控制环，支撑 100K+ 并发连接的生命周期
+        // 事件（Accept/Close）。daemon 协商器会将 capacity 向上对齐到 2 的幂且
+        // 不超过 131072；旧版 daemon（仅支持 v1）会忽略此字段并回退到 32768。
+        .min_ring_capacity = 131072,
         .requested_abi_version = 2,
     };
     return issueIpcCommand(fd, RegisterAppResp, msg_type, req, &ipc.app_rx_eventfd, &ipc.app_tx_eventfd);
@@ -243,7 +246,14 @@ pub fn initRuntime() void {
     }
 
     runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
-    std.log.info("SDK client initialized successfully with pool_size={} MB, buffers={d}", .{ resp.pool_size / (1024 * 1024), buffer_count });
+    // Task 5.1: 记录协商后的控制环 ABI 信息，便于运维诊断容量是否匹配预期
+    if (shm.g_control_shm != null) {
+        std.log.info("SDK client initialized: pool_size={} MB, buffers={d}, control_ring abi=v{} cap={} caps=0x{x}", .{
+            resp.pool_size / (1024 * 1024), buffer_count, resp.negotiated_abi_version, resp.negotiated_ring_capacity, resp.negotiated_capabilities
+        });
+    } else {
+        std.log.info("SDK client initialized: pool_size={} MB, buffers={d}", .{ resp.pool_size / (1024 * 1024), buffer_count });
+    }
 }
 
 /// 检查 fd 是否属于任一 UDS 连接。

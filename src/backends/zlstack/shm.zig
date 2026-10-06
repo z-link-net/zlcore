@@ -49,6 +49,14 @@ pub const ShmPoolHeader = extern struct {
     /// append-only 追加字段一致）。daemon Lend Arbiter 单写、app 读；
     /// 值域 zabi.shm_pool.LendTxMode，初始 copy（旧 app 恒走拷贝路径 = 版本守卫）。
     lend_tx_mode: std.atomic.Value(u8) align(64),
+
+    /// Phase 2 / Task 2.3: Session 统计 SHM 暴露（append-only ABI，追加于头部末尾）。
+    /// daemon 每秒将 SessionTable 原子计数器快照写入此处，app 侧只读。
+    /// 版本守卫：旧版 app 不感知此字段，忽略即可。
+    session_lookup_hits: std.atomic.Value(u64) align(64),
+    session_lookup_misses: std.atomic.Value(u64) align(64),
+    session_inserts: std.atomic.Value(u64) align(64),
+    session_evictions: std.atomic.Value(u64) align(64),
 };
 
 // 编译期强制：本地副本必须与 zlstack-abi 的 ShmPoolHeader 尺寸一致，
