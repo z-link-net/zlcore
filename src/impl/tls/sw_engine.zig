@@ -247,39 +247,23 @@ pub const SoftwareServerConn = struct {
         const iv = self.keys.client_write_iv[0..12];
 
         const peeked = self.input_bio.peek();
-        // 标准 TLS 1.3 Record (0x17 0x03 0x03 len)
-        if (peeked.len >= 5 and peeked[0] == 0x17 and peeked[1] == 0x03 and peeked[2] == 0x03) {
-            const rec_len = std.mem.readInt(u16, peeked[3..5], .big);
-            if (peeked.len < 5 + rec_len) return 0; // 记录不完整
-            const record_slice = self.input_bio.consume(5 + rec_len) orelse return 0;
-            const dec = try tls_record.decryptTls13Record(
-                suite,
-                key,
-                iv,
-                self.keys.rx_seq,
-                record_slice,
-                out,
-            );
-            self.keys.rx_seq += 1;
-            return dec.plaintext.len;
+        if (peeked.len < 5) return 0;
+        if (peeked[0] != 0x17 or peeked[1] != 0x03 or peeked[2] != 0x03) {
+            return error.InvalidRecordHeader;
         }
-
-        // 向下兼容：裸密文解密（无 5 字节外层头与内层 content_type）
-        const to_read = @min(out.len, avail);
-        if (self.input_bio.consume(to_read)) |slice| {
-            var nonce = tls_record.buildNonce(iv, self.keys.rx_seq);
-            const pt = try tls_record.decryptRecord(
-                suite,
-                key,
-                &nonce,
-                0,
-                slice,
-                out,
-            );
-            self.keys.rx_seq += 1;
-            return pt.len;
-        }
-        return 0;
+        const rec_len = std.mem.readInt(u16, peeked[3..5], .big);
+        if (peeked.len < 5 + rec_len) return 0; // 记录分片不完整，等待后续数据
+        const record_slice = self.input_bio.consume(5 + rec_len) orelse return 0;
+        const dec = try tls_record.decryptTls13Record(
+            suite,
+            key,
+            iv,
+            self.keys.rx_seq,
+            record_slice,
+            out,
+        );
+        self.keys.rx_seq += 1;
+        return dec.plaintext.len;
     }
 
     fn serverWrite(ctx: *anyopaque, data: []const u8) anyerror!usize {
