@@ -39,6 +39,20 @@ pub fn encryptRecord(
     out: []u8,
     offset: usize,
 ) !usize {
+    return encryptRecordWithAad(suite, key, iv, seq, plaintext, &.{}, out, offset);
+}
+
+/// 带关联数据 (AAD) 的 AEAD 加密 (RFC 8446 §5.2)
+pub fn encryptRecordWithAad(
+    suite: CipherSuite,
+    key: []const u8,
+    iv: []const u8,
+    seq: u64,
+    plaintext: []const u8,
+    aad: []const u8,
+    out: []u8,
+    offset: usize,
+) !usize {
     const nonce = buildNonce(iv, seq);
 
     switch (suite) {
@@ -50,7 +64,7 @@ pub fn encryptRecord(
                 out[offset..][0..plaintext.len],
                 out[offset + plaintext.len ..][0..tag_len],
                 plaintext,
-                &.{},
+                aad,
                 nonce,
                 key[0..16].*,
             );
@@ -64,7 +78,7 @@ pub fn encryptRecord(
                 out[offset..][0..plaintext.len],
                 out[offset + plaintext.len ..][0..tag_len],
                 plaintext,
-                &.{},
+                aad,
                 nonce,
                 key[0..32].*,
             );
@@ -78,7 +92,7 @@ pub fn encryptRecord(
                 out[offset..][0..plaintext.len],
                 out[offset + plaintext.len ..][0..tag_len],
                 plaintext,
-                &.{},
+                aad,
                 nonce,
                 key[0..32].*,
             );
@@ -89,13 +103,11 @@ pub fn encryptRecord(
             if (offset + plaintext.len + tag_len > out.len) return error.BufferTooSmall;
             const sm4_key = key[0..16].*;
             var tag: [16]u8 = undefined;
-            try sm.Sm4Gcm.encrypt(&sm4_key, &nonce, plaintext, &.{}, out[offset..][0..plaintext.len], &tag);
+            try sm.Sm4Gcm.encrypt(&sm4_key, &nonce, plaintext, aad, out[offset..][0..plaintext.len], &tag);
             @memcpy(out[offset + plaintext.len ..][0..tag_len], &tag);
             return plaintext.len + tag_len;
         },
         .mlkem768_x25519_sha256 => {
-            // 后量子混合套件使用 AES-128-GCM 作为记录层 AEAD
-            // ML-KEM 仅用于握手密钥交换，记录层与标准 TLS 1.3 相同
             const Aes128Gcm = crypto.aead.aes_gcm.Aes128Gcm;
             const tag_len = Aes128Gcm.tag_length;
             if (offset + plaintext.len + tag_len > out.len) return error.BufferTooSmall;
@@ -103,7 +115,7 @@ pub fn encryptRecord(
                 out[offset..][0..plaintext.len],
                 out[offset + plaintext.len ..][0..tag_len],
                 plaintext,
-                &.{},
+                aad,
                 nonce,
                 key[0..16].*,
             );
@@ -122,6 +134,19 @@ pub fn decryptRecord(
     ciphertext: []const u8,
     out: []u8,
 ) ![]u8 {
+    return decryptRecordWithAad(suite, key, iv, seq, ciphertext, &.{}, out);
+}
+
+/// 带关联数据 (AAD) 的 AEAD 解密 (RFC 8446 §5.2)
+pub fn decryptRecordWithAad(
+    suite: CipherSuite,
+    key: []const u8,
+    iv: []const u8,
+    seq: u64,
+    ciphertext: []const u8,
+    aad: []const u8,
+    out: []u8,
+) ![]u8 {
     const nonce = buildNonce(iv, seq);
 
     switch (suite) {
@@ -135,7 +160,7 @@ pub fn decryptRecord(
                 out[0..ct_len],
                 ciphertext[0..ct_len],
                 ciphertext[ct_len..][0..tag_len].*,
-                &.{},
+                aad,
                 nonce,
                 key[0..16].*,
             ) catch return error.DecryptFailed;
@@ -151,7 +176,7 @@ pub fn decryptRecord(
                 out[0..ct_len],
                 ciphertext[0..ct_len],
                 ciphertext[ct_len..][0..tag_len].*,
-                &.{},
+                aad,
                 nonce,
                 key[0..32].*,
             ) catch return error.DecryptFailed;
@@ -167,7 +192,7 @@ pub fn decryptRecord(
                 out[0..ct_len],
                 ciphertext[0..ct_len],
                 ciphertext[ct_len..][0..tag_len].*,
-                &.{},
+                aad,
                 nonce,
                 key[0..32].*,
             ) catch return error.DecryptFailed;
@@ -180,11 +205,10 @@ pub fn decryptRecord(
             if (ct_len > out.len) return error.OutputBufferTooSmall;
             const sm4_key = key[0..16].*;
             const tag = ciphertext[ct_len..][0..tag_len].*;
-            _ = sm.Sm4Gcm.decrypt(&sm4_key, &nonce, ciphertext[0..ct_len], &tag, &.{}, out[0..ct_len]) catch return error.DecryptFailed;
+            _ = sm.Sm4Gcm.decrypt(&sm4_key, &nonce, ciphertext[0..ct_len], &tag, aad, out[0..ct_len]) catch return error.DecryptFailed;
             return out[0..ct_len];
         },
         .mlkem768_x25519_sha256 => {
-            // 后量子混合套件使用 AES-128-GCM 作为记录层 AEAD
             const Aes128Gcm = crypto.aead.aes_gcm.Aes128Gcm;
             const tag_len = Aes128Gcm.tag_length;
             if (ciphertext.len < tag_len) return error.RecordTooShort;
@@ -194,13 +218,90 @@ pub fn decryptRecord(
                 out[0..ct_len],
                 ciphertext[0..ct_len],
                 ciphertext[ct_len..][0..tag_len].*,
-                &.{},
+                aad,
                 nonce,
                 key[0..16].*,
             ) catch return error.DecryptFailed;
             return out[0..ct_len];
         },
     }
+}
+
+pub const DecryptedRecord = struct {
+    plaintext: []u8,
+    content_type: u8,
+};
+
+/// 封装并加密标准 TLS 1.3 Record (RFC 8446 §5.1 / §5.2)
+/// 密文载荷为 plaintext || content_type，5 字节记录头作为 AEAD AAD
+pub fn encryptTls13Record(
+    suite: CipherSuite,
+    key: []const u8,
+    iv: []const u8,
+    seq: u64,
+    content_type: u8,
+    plaintext: []const u8,
+    out: []u8,
+) !usize {
+    const tag_len: usize = 16;
+    const ct_len = plaintext.len + 1 + tag_len;
+    if (out.len < 5 + ct_len) return error.BufferTooSmall;
+
+    out[0] = 0x17; // opaque_type: application_data
+    out[1] = 0x03; // legacy_record_version: 0x0303
+    out[2] = 0x03;
+    std.mem.writeInt(u16, out[3..5], @intCast(ct_len), .big);
+    const header = out[0..5];
+
+    var inner_buf: [4096 + 1]u8 = undefined;
+    if (plaintext.len + 1 > inner_buf.len) return error.RecordPayloadTooLarge;
+    @memcpy(inner_buf[0..plaintext.len], plaintext);
+    inner_buf[plaintext.len] = content_type;
+    const inner_pt = inner_buf[0 .. plaintext.len + 1];
+
+    const written = try encryptRecordWithAad(suite, key, iv, seq, inner_pt, header, out, 5);
+    return 5 + written;
+}
+
+/// 解析并解密标准 TLS 1.3 Record (RFC 8446 §5.1 / §5.2)
+/// 自动校验 5 字节记录头与 AAD 认证，提取内部明文与真实 content_type
+pub fn decryptTls13Record(
+    suite: CipherSuite,
+    key: []const u8,
+    iv: []const u8,
+    seq: u64,
+    record_data: []const u8,
+    out: []u8,
+) !DecryptedRecord {
+    if (record_data.len < 5 + 16 + 1) return error.RecordTooShort;
+    if (record_data[0] != 0x17 or record_data[1] != 0x03 or record_data[2] != 0x03) {
+        return error.InvalidRecordHeader;
+    }
+    const rec_len = std.mem.readInt(u16, record_data[3..5], .big);
+    if (record_data.len < 5 + rec_len) return error.RecordIncomplete;
+    const header = record_data[0..5];
+    const ciphertext = record_data[5 .. 5 + rec_len];
+
+    var inner_dec: [4096 + 1]u8 = undefined;
+    const pt_slice = try decryptRecordWithAad(suite, key, iv, seq, ciphertext, header, &inner_dec);
+    if (pt_slice.len == 0) return error.RecordEmpty;
+
+    // RFC 8446 §5.4: 去除末尾 padding 0 字节，最后一个非零字节为真实 content_type
+    var idx = pt_slice.len;
+    while (idx > 0) {
+        idx -= 1;
+        if (pt_slice[idx] != 0) {
+            const inner_ct = pt_slice[idx];
+            const real_pt = pt_slice[0..idx];
+            if (out.len < real_pt.len) return error.OutputBufferTooSmall;
+            @memcpy(out[0..real_pt.len], real_pt);
+            return .{
+                .plaintext = out[0..real_pt.len],
+                .content_type = inner_ct,
+            };
+        }
+    }
+    return error.InvalidRecordPadding;
 }
 
 test "AES-128-GCM encrypt/decrypt roundtrip" {
@@ -243,4 +344,24 @@ test "MLKEM768-X25519-SHA256 (AES-128-GCM record) encrypt/decrypt roundtrip" {
     const result = try decryptRecord(.mlkem768_x25519_sha256, &key, &iv, 0, ct_buf[0..ct_len], &pt_buf);
 
     try std.testing.expectEqualStrings(plaintext, result);
+}
+
+test "TLS 1.3 standard Record Layer frame and decrypt roundtrip" {
+    const key = [_]u8{0x42} ** 16;
+    const iv = [_]u8{0x24} ** 12;
+    const plaintext = "GET /index.html HTTP/1.1\r\nHost: example.com\r\n\r\n";
+
+    var record_buf: [256]u8 = undefined;
+    const record_len = try encryptTls13Record(.aes_128_gcm_sha256, &key, &iv, 1, 0x17, plaintext, &record_buf);
+
+    // 验证 RFC 8446 5 字节头部
+    try std.testing.expectEqual(@as(u8, 0x17), record_buf[0]);
+    try std.testing.expectEqual(@as(u8, 0x03), record_buf[1]);
+    try std.testing.expectEqual(@as(u8, 0x03), record_buf[2]);
+    try std.testing.expectEqual(@as(usize, record_len - 5), @as(usize, std.mem.readInt(u16, record_buf[3..5], .big)));
+
+    var out_pt: [256]u8 = undefined;
+    const res = try decryptTls13Record(.aes_128_gcm_sha256, &key, &iv, 1, record_buf[0..record_len], &out_pt);
+    try std.testing.expectEqual(@as(u8, 0x17), res.content_type);
+    try std.testing.expectEqualStrings(plaintext, res.plaintext);
 }

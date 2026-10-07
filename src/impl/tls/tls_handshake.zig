@@ -166,6 +166,13 @@ fn extractKeyShare(keys: *HandshakeKeys, extensions: []const u8) void {
         if (ext_type == 0x0033) { // key_share
             const ext_data = extensions[pos .. pos + ext_len];
             var ks_pos: usize = 0;
+            // RFC 8446 §4.2.8: ClientHello key_share extension starts with client_shares length (2 bytes)
+            if (ext_data.len >= 2) {
+                const shares_len = std.mem.readInt(u16, ext_data[0..2], .big);
+                if (shares_len + 2 == ext_data.len) {
+                    ks_pos = 2;
+                }
+            }
             while (ks_pos + 4 <= ext_data.len) {
                 const group = std.mem.readInt(u16, ext_data[ks_pos..][0..2], .big);
                 const key_len = std.mem.readInt(u16, ext_data[ks_pos + 2 ..][0..2], .big);
@@ -422,3 +429,105 @@ pub fn buildServerHelloResponse(keys: *const HandshakeKeys, out: []u8) !usize {
 
     return pos;
 }
+
+test "tls 1.3 process client hello and build server hello response" {
+    const testing = std.testing;
+
+    // 构造测试 ClientHello 消息
+    // Header: type=1 (ClientHello), len=3 bytes
+    var ch_buf: [256]u8 = undefined;
+    var ch_len: usize = 0;
+
+    // Handshake header
+    ch_buf[0] = 0x01; // ClientHello
+    // 长度占位符 ch_buf[1..4]
+    ch_len = 4;
+
+    // legacy_version = 0x0303
+    ch_buf[ch_len] = 0x03;
+    ch_buf[ch_len + 1] = 0x03;
+    ch_len += 2;
+
+    // Random (32 bytes)
+    @memset(ch_buf[ch_len .. ch_len + 32], 0x42);
+    ch_len += 32;
+
+    // legacy_session_id (32 bytes)
+    ch_buf[ch_len] = 32;
+    ch_len += 1;
+    @memset(ch_buf[ch_len .. ch_len + 32], 0x01);
+    ch_len += 32;
+
+    // cipher_suites: 2 suites (AES-128-GCM, AES-256-GCM) = 4 bytes
+    std.mem.writeInt(u16, ch_buf[ch_len..][0..2], 4, .big);
+    ch_len += 2;
+    std.mem.writeInt(u16, ch_buf[ch_len..][0..2], 0x1301, .big); // TLS_AES_128_GCM_SHA256
+    ch_len += 2;
+    std.mem.writeInt(u16, ch_buf[ch_len..][0..2], 0x1302, .big); // TLS_AES_256_GCM_SHA384
+    ch_len += 2;
+
+    // legacy_compression_methods (1 byte: null compression)
+    ch_buf[ch_len] = 1;
+    ch_len += 1;
+    ch_buf[ch_len] = 0;
+    ch_len += 1;
+
+    // extensions length placeholder
+    const ext_len_offset = ch_len;
+    ch_len += 2;
+    const ext_start = ch_len;
+
+    // Extension: supported_versions (0x002b) -> TLS 1.3 (0x0304)
+    std.mem.writeInt(u16, ch_buf[ch_len..][0..2], 0x002b, .big);
+    ch_len += 2;
+    std.mem.writeInt(u16, ch_buf[ch_len..][0..2], 3, .big); // len
+    ch_len += 2;
+    ch_buf[ch_len] = 2; // version list length
+    ch_len += 1;
+    std.mem.writeInt(u16, ch_buf[ch_len..][0..2], 0x0304, .big);
+    ch_len += 2;
+
+    // Extension: key_share (0x0033) -> X25519 (0x001d), 32 bytes
+    std.mem.writeInt(u16, ch_buf[ch_len..][0..2], 0x0033, .big);
+    ch_len += 2;
+    std.mem.writeInt(u16, ch_buf[ch_len..][0..2], 2 + 2 + 2 + 32, .big); // ext len: 38
+    ch_len += 2;
+    std.mem.writeInt(u16, ch_buf[ch_len..][0..2], 2 + 2 + 32, .big); // client key shares len: 36
+    ch_len += 2;
+    std.mem.writeInt(u16, ch_buf[ch_len..][0..2], 0x001d, .big); // group x25519
+    ch_len += 2;
+    std.mem.writeInt(u16, ch_buf[ch_len..][0..2], 32, .big); // key exchange len
+    ch_len += 2;
+    @memset(ch_buf[ch_len .. ch_len + 32], 0x99); // client x25519 pub
+    ch_len += 32;
+
+    // 回填 extension length
+    std.mem.writeInt(u16, ch_buf[ext_len_offset..][0..2], @intCast(ch_len - ext_start), .big);
+
+    // 回填 handshake message length
+    const body_len = ch_len - 4;
+    ch_buf[1] = @intCast((body_len >> 16) & 0xFF);
+    ch_buf[2] = @intCast((body_len >> 8) & 0xFF);
+    ch_buf[3] = @intCast(body_len & 0xFF);
+
+    var keys: HandshakeKeys = .{};
+    try processClientHello(&keys, ch_buf[0..ch_len]);
+
+    try testing.expectEqual(CipherSuite.aes_128_gcm_sha256, keys.cipher_suite);
+    try testing.expectEqual(@as(u8, 0x99), keys.client_x25519_pubkey[0]);
+    try testing.expect(!allZeros(&keys.server_x25519_public));
+    try testing.expect(!allZeros(&keys.shared_secret));
+    try testing.expect(!allZeros(&keys.handshake_tx_key));
+
+    // 生成 ServerHello 响应
+    var resp_buf: [512]u8 = undefined;
+    const resp_len = try buildServerHelloResponse(&keys, &resp_buf);
+    try testing.expect(resp_len > 0);
+
+    // 验证 Record 头部
+    // 1. ServerHello: 0x16 (handshake), 0x03, 0x03
+    try testing.expectEqual(@as(u8, 0x16), resp_buf[0]);
+    try testing.expectEqual(@as(u8, 0x03), resp_buf[1]);
+    try testing.expectEqual(@as(u8, 0x03), resp_buf[2]);
+}
+

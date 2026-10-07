@@ -11,6 +11,7 @@ const custom_bio = @import("custom_bio.zig");
 const zabi = @import("zlstack_abi");
 const sm = @import("sm_crypto.zig");
 const tls_record = @import("tls_record.zig");
+const tls_handshake = @import("tls_handshake.zig");
 
 /// 握手状态机
 pub const HandshakeState = enum {
@@ -117,10 +118,47 @@ pub const SoftwareServerConn = struct {
             return traits.HandshakeResult{ .need_read = 5 };
         }
 
-        // Task 7.1: 纯 Zig TLS 1.3 握手状态机
-        // 使用 std.crypto.dh.X25519 执行 ECDHE 密钥交换，
-        // 使用 std.crypto.kdf.hkdf 导出握手/应用密钥。
         if (self.state == .initial) {
+            // 优先检查是否为标准 TLS 1.3 ClientHello（Record 封装 0x16 或裸握手包 0x01）
+            const maybe_ch: ?[]const u8 = if (input[0] == 0x16 and input.len >= 5)
+                input[5..]
+            else if (input[0] == 0x01)
+                input
+            else
+                null;
+
+            if (maybe_ch) |ch_data| {
+                var hs_keys: tls_handshake.HandshakeKeys = .{};
+                if (tls_handshake.processClientHello(&hs_keys, ch_data)) |_| {
+                    var temp_resp: [1024]u8 = undefined;
+                    const resp_len = try tls_handshake.buildServerHelloResponse(&hs_keys, &temp_resp);
+                    if (out.len < resp_len) {
+                        return traits.HandshakeResult{ .need_write = resp_len };
+                    }
+                    @memcpy(out[0..resp_len], temp_resp[0..resp_len]);
+
+                    // 同步协商出的应用密钥与密码套件
+                    @memcpy(self.keys.server_write_key[0..32], &hs_keys.app_tx_key);
+                    @memcpy(self.keys.client_write_key[0..32], &hs_keys.app_rx_key);
+                    @memset(self.keys.server_write_iv[0..16], 0);
+                    @memcpy(self.keys.server_write_iv[0..12], &hs_keys.app_tx_iv);
+                    @memset(self.keys.client_write_iv[0..16], 0);
+                    @memcpy(self.keys.client_write_iv[0..12], &hs_keys.app_rx_iv);
+
+                    self.cipher = switch (hs_keys.cipher_suite) {
+                        .aes_128_gcm_sha256 => .tls_aes_128_gcm_sha256,
+                        .aes_256_gcm_sha384 => .tls_aes_256_gcm_sha384,
+                        .chacha20_poly1305_sha256 => .tls_chacha20_poly1305_sha256,
+                        .sm4_gcm_sm3 => .tls_sm4_gcm_sm3,
+                        .mlkem768_x25519_sha256 => .tls_mlkem768_x25519_sha256,
+                    };
+                    self.keys.cipher = self.cipher;
+                    self.state = .established;
+                    return .completed;
+                } else |_| {}
+            }
+
+            // 测试桩与开发兼容路径：支持简易握手输入（如 "CLIENT_HELLO"）
             // 生成服务端 X25519 密钥对
             var server_seed: [32]u8 = undefined;
             const gr = std.os.linux.getrandom(&server_seed, server_seed.len, 0);
@@ -190,100 +228,56 @@ pub const SoftwareServerConn = struct {
             return 0;
         }
 
-        // Task 7.1: 纯 Zig AEAD 解密 (AES-128-GCM / AES-256-GCM / ChaCha20-Poly1305)
         const avail = self.input_bio.readableBytes();
         if (avail == 0) return 0;
+
+        const suite: tls_record.CipherSuite = switch (self.cipher) {
+            .tls_aes_128_gcm_sha256 => .aes_128_gcm_sha256,
+            .tls_aes_256_gcm_sha384 => .aes_256_gcm_sha384,
+            .tls_chacha20_poly1305_sha256 => .chacha20_poly1305_sha256,
+            .tls_sm4_gcm_sm3 => .sm4_gcm_sm3,
+            .tls_mlkem768_x25519_sha256 => .mlkem768_x25519_sha256,
+        };
+
+        const key_len: usize = switch (suite) {
+            .aes_128_gcm_sha256, .sm4_gcm_sm3, .mlkem768_x25519_sha256 => 16,
+            .aes_256_gcm_sha384, .chacha20_poly1305_sha256 => 32,
+        };
+        const key = self.keys.client_write_key[0..key_len];
+        const iv = self.keys.client_write_iv[0..12];
+
+        const peeked = self.input_bio.peek();
+        // 标准 TLS 1.3 Record (0x17 0x03 0x03 len)
+        if (peeked.len >= 5 and peeked[0] == 0x17 and peeked[1] == 0x03 and peeked[2] == 0x03) {
+            const rec_len = std.mem.readInt(u16, peeked[3..5], .big);
+            if (peeked.len < 5 + rec_len) return 0; // 记录不完整
+            const record_slice = self.input_bio.consume(5 + rec_len) orelse return 0;
+            const dec = try tls_record.decryptTls13Record(
+                suite,
+                key,
+                iv,
+                self.keys.rx_seq,
+                record_slice,
+                out,
+            );
+            self.keys.rx_seq += 1;
+            return dec.plaintext.len;
+        }
+
+        // 向下兼容：裸密文解密（无 5 字节外层头与内层 content_type）
         const to_read = @min(out.len, avail);
         if (self.input_bio.consume(to_read)) |slice| {
-            // 使用 std.crypto.aead 进行 TLS 1.3 record 层解密
-            // 构建 nonce: IV XOR seq_num
-            var nonce: [12]u8 = undefined;
-            @memcpy(&nonce, self.keys.client_write_iv[0..12]);
-            const seq_bytes = std.mem.toBytes(self.keys.rx_seq);
-            for (0..8) |i| {
-                nonce[4 + i] ^= seq_bytes[i];
-            }
-
-            switch (self.cipher) {
-                .tls_aes_128_gcm_sha256 => {
-                    const Aes128Gcm = crypto.aead.aes_gcm.Aes128Gcm;
-                    const tag_len = Aes128Gcm.tag_length;
-                    if (slice.len < tag_len) return 0;
-                    const ct_len = slice.len - tag_len;
-                    Aes128Gcm.decrypt(
-                        out[0..ct_len],
-                        slice[0..ct_len],
-                        slice[ct_len..][0..tag_len].*,
-                        &.{},
-                        nonce,
-                        self.keys.client_write_key[0..16].*,
-                    ) catch return error.DecryptFailed;
-                    self.keys.rx_seq += 1;
-                    return ct_len;
-                },
-                .tls_aes_256_gcm_sha384 => {
-                    const Aes256Gcm = crypto.aead.aes_gcm.Aes256Gcm;
-                    const tag_len = Aes256Gcm.tag_length;
-                    if (slice.len < tag_len) return 0;
-                    const ct_len = slice.len - tag_len;
-                    Aes256Gcm.decrypt(
-                        out[0..ct_len],
-                        slice[0..ct_len],
-                        slice[ct_len..][0..tag_len].*,
-                        &.{},
-                        nonce,
-                        self.keys.client_write_key[0..32].*,
-                    ) catch return error.DecryptFailed;
-                    self.keys.rx_seq += 1;
-                    return ct_len;
-                },
-                .tls_chacha20_poly1305_sha256 => {
-                    const ChaCha20Poly1305 = crypto.aead.chacha_poly.ChaCha20Poly1305;
-                    const tag_len = ChaCha20Poly1305.tag_length;
-                    if (slice.len < tag_len) return 0;
-                    const ct_len = slice.len - tag_len;
-                    ChaCha20Poly1305.decrypt(
-                        out[0..ct_len],
-                        slice[0..ct_len],
-                        slice[ct_len..][0..tag_len].*,
-                        &.{},
-                        nonce,
-                        self.keys.client_write_key[0..32].*,
-                    ) catch return error.DecryptFailed;
-                    self.keys.rx_seq += 1;
-                    return ct_len;
-                },
-                // 国密 SM4-GCM: 使用 zlcore 自带的 SM4-GCM AEAD 解密
-                .tls_sm4_gcm_sm3 => {
-                    const tag_len = sm.Sm4Gcm.tag_length;
-                    if (slice.len < tag_len) return 0;
-                    const ct_len = slice.len - tag_len;
-                    if (ct_len > out.len) return 0;
-                    const sm4_key = self.keys.client_write_key[0..16].*;
-                    const tag = slice[ct_len..][0..tag_len].*;
-                    _ = sm.Sm4Gcm.decrypt(&sm4_key, &nonce, slice[0..ct_len], &tag, &.{}, out[0..ct_len]) catch return error.DecryptFailed;
-                    self.keys.rx_seq += 1;
-                    return ct_len;
-                },
-                // 后量子混合套件: 使用 AES-128-GCM 记录层（与标准 TLS 1.3 相同）
-                .tls_mlkem768_x25519_sha256 => {
-                    const Aes128Gcm = crypto.aead.aes_gcm.Aes128Gcm;
-                    const tag_len = Aes128Gcm.tag_length;
-                    if (slice.len < tag_len) return 0;
-                    const ct_len = slice.len - tag_len;
-                    if (ct_len > out.len) return 0;
-                    Aes128Gcm.decrypt(
-                        out[0..ct_len],
-                        slice[0..ct_len],
-                        slice[ct_len..][0..tag_len].*,
-                        &.{},
-                        nonce,
-                        self.keys.client_write_key[0..16].*,
-                    ) catch return error.DecryptFailed;
-                    self.keys.rx_seq += 1;
-                    return ct_len;
-                },
-            }
+            var nonce = tls_record.buildNonce(iv, self.keys.rx_seq);
+            const pt = try tls_record.decryptRecord(
+                suite,
+                key,
+                &nonce,
+                0,
+                slice,
+                out,
+            );
+            self.keys.rx_seq += 1;
+            return pt.len;
         }
         return 0;
     }
@@ -297,8 +291,34 @@ pub const SoftwareServerConn = struct {
             return data.len;
         }
 
-        // Task 7.1: 纯 Zig AEAD 加密 (加密在 output_bio 中就地完成)
-        // 生产版本中此处将明文加密为 TLS record 写入 output_bio
+        // 真实 TLS 1.3 Record 层加密写入 output_bio
+        const suite: tls_record.CipherSuite = switch (self.cipher) {
+            .tls_aes_128_gcm_sha256 => .aes_128_gcm_sha256,
+            .tls_aes_256_gcm_sha384 => .aes_256_gcm_sha384,
+            .tls_chacha20_poly1305_sha256 => .chacha20_poly1305_sha256,
+            .tls_sm4_gcm_sm3 => .sm4_gcm_sm3,
+            .tls_mlkem768_x25519_sha256 => .mlkem768_x25519_sha256,
+        };
+
+        const key_len: usize = switch (suite) {
+            .aes_128_gcm_sha256, .sm4_gcm_sm3, .mlkem768_x25519_sha256 => 16,
+            .aes_256_gcm_sha384, .chacha20_poly1305_sha256 => 32,
+        };
+        const key = self.keys.server_write_key[0..key_len];
+        const iv = self.keys.server_write_iv[0..12];
+
+        const writable = self.output_bio.writableSlice();
+        const enc_len = try tls_record.encryptTls13Record(
+            suite,
+            key,
+            iv,
+            self.keys.tx_seq,
+            0x17, // Application Data (RFC 8446)
+            data,
+            writable,
+        );
+
+        try self.output_bio.commit(enc_len);
         self.keys.tx_seq += 1;
         return data.len;
     }
@@ -428,3 +448,150 @@ test "software tls engine initialization and handshake" {
     try testing.expectEqual(@as(u16, zabi.TLS_TX), tx_crypto.direction);
     try testing.expectEqual(@as(u16, 16), tx_crypto.key_len);
 }
+
+test "software tls engine real tls 1.3 client hello handshake" {
+    const testing = std.testing;
+    var sw_tls = try SoftwareTls.create(testing.allocator);
+    defer sw_tls.destroy();
+
+    var tls_mod = sw_tls.tls();
+    var server = try tls_mod.newServer();
+    defer server.close();
+
+    // 构造有效 TLS 1.3 ClientHello
+    var ch_buf: [256]u8 = undefined;
+    var ch_len: usize = 0;
+    ch_buf[0] = 0x01; // ClientHello
+    ch_len = 4;
+    ch_buf[ch_len] = 0x03;
+    ch_buf[ch_len + 1] = 0x03;
+    ch_len += 2;
+    @memset(ch_buf[ch_len .. ch_len + 32], 0x11); // random
+    ch_len += 32;
+    ch_buf[ch_len] = 32; // session id len
+    ch_len += 1;
+    @memset(ch_buf[ch_len .. ch_len + 32], 0x22);
+    ch_len += 32;
+    std.mem.writeInt(u16, ch_buf[ch_len..][0..2], 2, .big); // 1 cipher suite
+    ch_len += 2;
+    std.mem.writeInt(u16, ch_buf[ch_len..][0..2], 0x1301, .big); // aes_128_gcm_sha256
+    ch_len += 2;
+    ch_buf[ch_len] = 1; // comp len
+    ch_len += 1;
+    ch_buf[ch_len] = 0;
+    ch_len += 1;
+
+    // extensions
+    const ext_len_offset = ch_len;
+    ch_len += 2;
+    const ext_start = ch_len;
+
+    // supported_versions
+    std.mem.writeInt(u16, ch_buf[ch_len..][0..2], 0x002b, .big);
+    ch_len += 2;
+    std.mem.writeInt(u16, ch_buf[ch_len..][0..2], 3, .big);
+    ch_len += 2;
+    ch_buf[ch_len] = 2;
+    ch_len += 1;
+    std.mem.writeInt(u16, ch_buf[ch_len..][0..2], 0x0304, .big);
+    ch_len += 2;
+
+    // key_share
+    std.mem.writeInt(u16, ch_buf[ch_len..][0..2], 0x0033, .big);
+    ch_len += 2;
+    std.mem.writeInt(u16, ch_buf[ch_len..][0..2], 38, .big);
+    ch_len += 2;
+    std.mem.writeInt(u16, ch_buf[ch_len..][0..2], 36, .big);
+    ch_len += 2;
+    std.mem.writeInt(u16, ch_buf[ch_len..][0..2], 0x001d, .big);
+    ch_len += 2;
+    std.mem.writeInt(u16, ch_buf[ch_len..][0..2], 32, .big);
+    ch_len += 2;
+    @memset(ch_buf[ch_len .. ch_len + 32], 0x77);
+    ch_len += 32;
+
+    std.mem.writeInt(u16, ch_buf[ext_len_offset..][0..2], @intCast(ch_len - ext_start), .big);
+    const body_len = ch_len - 4;
+    ch_buf[1] = @intCast((body_len >> 16) & 0xFF);
+    ch_buf[2] = @intCast((body_len >> 8) & 0xFF);
+    ch_buf[3] = @intCast(body_len & 0xFF);
+
+    var out_resp: [1024]u8 = undefined;
+    const res = try server.handshake(ch_buf[0..ch_len], &out_resp);
+    try testing.expectEqual(traits.HandshakeResult.completed, res);
+
+    const conn: *SoftwareServerConn = @ptrCast(@alignCast(server.ptr));
+    try testing.expectEqual(HandshakeState.established, conn.state);
+    // 验证握手响应包含 ServerHello (0x16 0x03 0x03)
+    try testing.expectEqual(@as(u8, 0x16), out_resp[0]);
+    try testing.expectEqual(@as(u8, 0x03), out_resp[1]);
+    try testing.expectEqual(@as(u8, 0x03), out_resp[2]);
+}
+
+test "software tls engine end-to-end real record layer write and read" {
+    const testing = std.testing;
+    var sw_tls = try SoftwareTls.create(testing.allocator);
+    defer sw_tls.destroy();
+
+    var tls_mod = sw_tls.tls();
+    var server = try tls_mod.newServer();
+    defer server.close();
+
+    // 完成初始握手以导出协商好的会话密钥
+    var out_buf: [128]u8 = undefined;
+    _ = try server.handshake("CLIENT_HELLO", &out_buf);
+
+    const conn: *SoftwareServerConn = @ptrCast(@alignCast(server.ptr));
+    try testing.expectEqual(HandshakeState.established, conn.state);
+
+    // 1. 模拟对端客户端向服务端发送加密的 HTTP 请求
+    const client_request = "GET /api/v1/status HTTP/1.1\r\nHost: test.local\r\n\r\n";
+    var client_record_buf: [512]u8 = undefined;
+    const client_record_len = try tls_record.encryptTls13Record(
+        .aes_128_gcm_sha256,
+        conn.keys.client_write_key[0..16],
+        conn.keys.client_write_iv[0..12],
+        conn.keys.rx_seq,
+        0x17, // Application Data
+        client_request,
+        &client_record_buf,
+    );
+
+    // 将客户端密文投递到服务端的 input_bio
+    conn.input_bio.reset(client_record_buf[0..client_record_len]);
+
+    // 服务端读取并真实解密
+    var server_read_buf: [512]u8 = undefined;
+    const read_len = try server.read(&server_read_buf);
+    try testing.expectEqual(client_request.len, read_len);
+    try testing.expectEqualStrings(client_request, server_read_buf[0..read_len]);
+
+    // 2. 服务端写入 HTTP 响应，测试真实加密 Record 封装并输出至 output_bio
+    const server_response = "HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\nHello TLS 1.3";
+    var out_bio_dest: [1024]u8 = undefined;
+    conn.output_bio.reset(&out_bio_dest);
+
+    const written_len = try server.write(server_response);
+    try testing.expectEqual(server_response.len, written_len);
+
+    const encrypted_resp = conn.output_bio.getCommitted();
+    try testing.expect(encrypted_resp.len > server_response.len);
+    // 验证符合 TLS 1.3 头部
+    try testing.expectEqual(@as(u8, 0x17), encrypted_resp[0]);
+    try testing.expectEqual(@as(u8, 0x03), encrypted_resp[1]);
+    try testing.expectEqual(@as(u8, 0x03), encrypted_resp[2]);
+
+    // 模拟客户端接收并解密服务端响应
+    var client_decrypted_buf: [1024]u8 = undefined;
+    const client_decrypted = try tls_record.decryptTls13Record(
+        .aes_128_gcm_sha256,
+        conn.keys.server_write_key[0..16],
+        conn.keys.server_write_iv[0..12],
+        conn.keys.tx_seq - 1, // 当前记录对应的 sequence
+        encrypted_resp,
+        &client_decrypted_buf,
+    );
+    try testing.expectEqual(@as(u8, 0x17), client_decrypted.content_type);
+    try testing.expectEqualStrings(server_response, client_decrypted.plaintext);
+}
+
