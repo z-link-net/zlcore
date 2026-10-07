@@ -379,17 +379,19 @@ pub fn lendAcquireChunkForQueue(queue_id: u32) ?u64 {
         const stack_offset = @as(usize, queue_id) * MAX_LEND_STACK_PER_QUEUE;
         while (true) {
             const head = geom.free_head.load(.acquire);
-            if (head == zabi.shm_pool.INVALID_LENT_CHUNK) return null;
-            if (head < base or head >= base + count) return null;
-            const slot = stack_offset + @as(usize, @intCast(head - base));
+            const unpacked = zabi.shm_pool.unpackHead(head);
+            if (unpacked.chunk == zabi.shm_pool.INVALID_CHUNK_U32) return null;
+            if (unpacked.chunk < base or unpacked.chunk >= base + count) return null;
+            const slot = stack_offset + @as(usize, @intCast(unpacked.chunk - base));
             if (slot >= g_lend_stack.len) return null;
-            const next = g_lend_stack[slot];
-            if (geom.free_head.cmpxchgWeak(head, next, .acq_rel, .monotonic)) |_| {
+            const next_chunk = @as(u32, @truncate(g_lend_stack[slot]));
+            const new_head = zabi.shm_pool.packHead(unpacked.tag +% 1, next_chunk);
+            if (geom.free_head.cmpxchgWeak(head, new_head, .acq_rel, .monotonic)) |_| {
                 continue;
             }
             // Phase 8 / Task 12.3: 空闲计数（daemon Lend Arbiter 水位采样源）
             _ = geom.free_count.fetchSub(1, .monotonic);
-            return head;
+            return unpacked.chunk;
         }
     }
     return lendAcquireChunk();
@@ -402,15 +404,17 @@ pub fn lendAcquireChunk() ?u64 {
     if (count == 0) return null; // 借出池未启用/已禁用
     while (true) {
         const head = header.lend_free_head.load(.acquire);
-        if (head == zabi.shm_pool.INVALID_LENT_CHUNK) return null;
-        if (head < base or head >= base + count) return null;
-        const slot = @as(usize, @intCast(head - base));
+        const unpacked = zabi.shm_pool.unpackHead(head);
+        if (unpacked.chunk == zabi.shm_pool.INVALID_CHUNK_U32) return null;
+        if (unpacked.chunk < base or unpacked.chunk >= base + count) return null;
+        const slot = @as(usize, @intCast(unpacked.chunk - base));
         if (slot >= g_lend_stack.len) return null;
-        const next = g_lend_stack[slot];
-        if (header.lend_free_head.cmpxchgWeak(head, next, .acq_rel, .monotonic)) |_| {
+        const next_chunk = @as(u32, @truncate(g_lend_stack[slot]));
+        const new_head = zabi.shm_pool.packHead(unpacked.tag +% 1, next_chunk);
+        if (header.lend_free_head.cmpxchgWeak(head, new_head, .acq_rel, .monotonic)) |_| {
             continue;
         }
-        return head;
+        return unpacked.chunk;
     }
 }
 
