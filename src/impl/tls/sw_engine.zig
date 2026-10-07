@@ -130,7 +130,7 @@ pub const SoftwareServerConn = struct {
             if (maybe_ch) |ch_data| {
                 var hs_keys: tls_handshake.HandshakeKeys = .{};
                 if (tls_handshake.processClientHello(&hs_keys, ch_data)) |_| {
-                    var temp_resp: [1024]u8 = undefined;
+                    var temp_resp: [4096]u8 = undefined;
                     const resp_len = try tls_handshake.buildServerHelloResponse(&hs_keys, &temp_resp);
                     if (out.len < resp_len) {
                         return traits.HandshakeResult{ .need_write = resp_len };

@@ -58,3 +58,268 @@ test "software tls engine to abi hardware offload handshake bridge" {
     const read_bytes = try server.read(&read_buf);
     try testing.expectEqual(@as(usize, 0), read_bytes);
 }
+
+test "tls 1.3 full rfc8446 server handshake and encrypted data flow" {
+    const tls_handshake = @import("tls_handshake.zig");
+    const tls_record = @import("tls_record.zig");
+    const crypto = std.crypto;
+    const Sha256 = crypto.hash.sha2.Sha256;
+    const HkdfSha256 = crypto.kdf.hkdf.HkdfSha256;
+    const HmacSha256 = crypto.auth.hmac.sha2.HmacSha256;
+    const Aes128Gcm = crypto.aead.aes_gcm.Aes128Gcm;
+
+    // 1. 生成客户端 X25519 临时密钥对
+    var client_seed: [32]u8 = undefined;
+    @memset(&client_seed, 0x5a);
+    const client_kp = try crypto.dh.X25519.KeyPair.generateDeterministic(client_seed);
+
+    // 2. 构造客户端 ClientHello (包含 TLS 1.3 与 X25519 key_share)
+    var ch_buf: [512]u8 = undefined;
+    ch_buf[0] = 0x16; // Record: Handshake
+    ch_buf[1] = 0x03;
+    ch_buf[2] = 0x01; // Record version: 0x0301 (RFC 8446 §5.1)
+
+    var ch_p: usize = 5;
+    const ch_body_start = ch_p;
+    ch_buf[ch_p] = 0x01; // ClientHello
+    ch_p += 4; // reserve length
+
+    std.mem.writeInt(u16, ch_buf[ch_p..][0..2], 0x0303, .big); // legacy_version
+    ch_p += 2;
+
+    @memset(ch_buf[ch_p .. ch_p + 32], 0x77); // client random
+    ch_p += 32;
+
+    ch_buf[ch_p] = 32; // session id len
+    ch_p += 1;
+    @memset(ch_buf[ch_p .. ch_p + 32], 0x88);
+    ch_p += 32;
+
+    // Cipher suites: TLS_AES_128_GCM_SHA256
+    std.mem.writeInt(u16, ch_buf[ch_p..][0..2], 2, .big);
+    ch_p += 2;
+    std.mem.writeInt(u16, ch_buf[ch_p..][0..2], 0x1301, .big);
+    ch_p += 2;
+
+    ch_buf[ch_p] = 1; // compression len
+    ch_p += 1;
+    ch_buf[ch_p] = 0;
+    ch_p += 1;
+
+    // Extensions
+    const ext_len_pos = ch_p;
+    ch_p += 2;
+    const ext_start = ch_p;
+
+    // supported_versions -> TLS 1.3
+    std.mem.writeInt(u16, ch_buf[ch_p..][0..2], 0x002b, .big);
+    ch_p += 2;
+    std.mem.writeInt(u16, ch_buf[ch_p..][0..2], 3, .big);
+    ch_p += 2;
+    ch_buf[ch_p] = 2;
+    ch_p += 1;
+    std.mem.writeInt(u16, ch_buf[ch_p..][0..2], 0x0304, .big);
+    ch_p += 2;
+
+    // key_share -> X25519
+    std.mem.writeInt(u16, ch_buf[ch_p..][0..2], 0x0033, .big);
+    ch_p += 2;
+    std.mem.writeInt(u16, ch_buf[ch_p..][0..2], 2 + 2 + 2 + 32, .big);
+    ch_p += 2;
+    std.mem.writeInt(u16, ch_buf[ch_p..][0..2], 2 + 2 + 32, .big);
+    ch_p += 2;
+    std.mem.writeInt(u16, ch_buf[ch_p..][0..2], 0x001d, .big);
+    ch_p += 2;
+    std.mem.writeInt(u16, ch_buf[ch_p..][0..2], 32, .big);
+    ch_p += 2;
+    @memcpy(ch_buf[ch_p..][0..32], &client_kp.public_key);
+    ch_p += 32;
+
+    const ext_total = ch_p - ext_start;
+    std.mem.writeInt(u16, ch_buf[ext_len_pos..][0..2], @intCast(ext_total), .big);
+
+    const ch_body_len = ch_p - ch_body_start - 4;
+    ch_buf[ch_body_start + 1] = @intCast((ch_body_len >> 16) & 0xff);
+    ch_buf[ch_body_start + 2] = @intCast((ch_body_len >> 8) & 0xff);
+    ch_buf[ch_body_start + 3] = @intCast(ch_body_len & 0xff);
+
+    const ch_rec_len = ch_p - 5;
+    std.mem.writeInt(u16, ch_buf[3..5], @intCast(ch_rec_len), .big);
+
+    // 3. 服务端处理 ClientHello 并生成完整 ServerHello 飞行响应
+    var s_keys: tls_handshake.HandshakeKeys = .{};
+    try tls_handshake.processClientHello(&s_keys, ch_buf[0..ch_p]);
+
+    var server_flight: [4096]u8 = undefined;
+    const flight_len = try tls_handshake.buildServerHelloResponse(&s_keys, &server_flight);
+    try testing.expect(flight_len > 0);
+
+    // 4. 验证服务端飞行响应包含 ServerHello (0x16), CCS (0x14), 以及 Encrypted Flight (0x17)
+    try testing.expectEqual(@as(u8, 0x16), server_flight[0]);
+
+    // 提取并验证 ServerHello 长度
+    const sh_len = std.mem.readInt(u16, server_flight[3..5], .big);
+    var cursor: usize = 5 + sh_len;
+
+    // ChangeCipherSpec (0x14)
+    try testing.expectEqual(@as(u8, 0x14), server_flight[cursor]);
+    cursor += 6;
+
+    // Encrypted Extensions + Cert + CV + Finished (0x17)
+    try testing.expectEqual(@as(u8, 0x17), server_flight[cursor]);
+    const enc_hs_len = std.mem.readInt(u16, server_flight[cursor + 3 ..][0..2], .big);
+    const enc_aad = server_flight[cursor .. cursor + 5];
+    const enc_ct = server_flight[cursor + 5 .. cursor + 5 + enc_hs_len];
+
+    // 5. 客户端根据 ServerHello 导出对称密钥并解密服务端握手信息
+    const c_shared_secret = try crypto.dh.X25519.scalarmult(client_kp.secret_key, s_keys.server_x25519_public);
+    var zero_32 = [_]u8{0} ** 32;
+    const c_early_secret = HkdfSha256.extract(&zero_32, &zero_32);
+    var empty_hash: [32]u8 = undefined;
+    Sha256.hash(&.{}, &empty_hash, .{});
+    const c_derived_secret = crypto.tls.hkdfExpandLabel(HkdfSha256, c_early_secret, "derived", &empty_hash, 32);
+    const c_handshake_secret = HkdfSha256.extract(&c_derived_secret, &c_shared_secret);
+
+    // 客户端计算 H(ClientHello || ServerHello)
+    var c_transcript = Sha256.init(.{});
+    c_transcript.update(ch_buf[5..ch_p]); // ClientHello body
+    c_transcript.update(server_flight[5 .. 5 + sh_len]); // ServerHello body
+    var c_th_sh: [32]u8 = undefined;
+    var c_snap = c_transcript;
+    c_snap.final(&c_th_sh);
+
+    const c_s_hs_traffic = crypto.tls.hkdfExpandLabel(HkdfSha256, c_handshake_secret, "s hs traffic", &c_th_sh, 32);
+    const c_c_hs_traffic = crypto.tls.hkdfExpandLabel(HkdfSha256, c_handshake_secret, "c hs traffic", &c_th_sh, 32);
+
+    const c_s_hs_key = crypto.tls.hkdfExpandLabel(HkdfSha256, c_s_hs_traffic, "key", &.{}, 16);
+    const c_s_hs_iv = crypto.tls.hkdfExpandLabel(HkdfSha256, c_s_hs_traffic, "iv", &.{}, 12);
+    const c_c_finished_key = crypto.tls.hkdfExpandLabel(HkdfSha256, c_c_hs_traffic, "finished", &.{}, 32);
+
+    // 客户端解密服务端 Encrypted Handshake
+    var plain_hs: [4096]u8 = undefined;
+    const plain_hs_len = enc_ct.len - 16;
+    const s_nonce_hs0 = tls_record.buildNonce(&c_s_hs_iv, 0);
+    try Aes128Gcm.decrypt(
+        plain_hs[0..plain_hs_len],
+        enc_ct[0..plain_hs_len],
+        enc_ct[plain_hs_len..][0..16].*,
+        enc_aad,
+        s_nonce_hs0,
+        c_s_hs_key,
+    );
+    // 验证内部类型为 0x16 Handshake
+    try testing.expectEqual(@as(u8, 0x16), plain_hs[plain_hs_len - 1]);
+
+    // 6. 客户端构造 Client Finished 报文
+    const creds = try tls_handshake.getDefaultCredentials();
+    _ = creds;
+
+    // 更新客户端 transcript 包含服务端的 EE + Cert + CV + SF
+    c_transcript.update(plain_hs[0 .. plain_hs_len - 1]);
+    var c_th_after_sf: [32]u8 = undefined;
+    c_transcript.final(&c_th_after_sf);
+
+    var cf_verify: [32]u8 = undefined;
+    HmacSha256.create(&cf_verify, &c_th_after_sf, &c_c_finished_key);
+
+    var cf_plain: [4 + 32 + 1]u8 = undefined;
+    cf_plain[0] = 0x14; // Finished
+    cf_plain[1] = 0x00;
+    cf_plain[2] = 0x00;
+    cf_plain[3] = 0x20;
+    @memcpy(cf_plain[4..36], &cf_verify);
+    cf_plain[36] = 0x16; // inner type
+
+    var cf_record: [128]u8 = undefined;
+    cf_record[0] = 0x17;
+    cf_record[1] = 0x03;
+    cf_record[2] = 0x03;
+    const cf_ct_len = cf_plain.len + 16;
+    std.mem.writeInt(u16, cf_record[3..5], @intCast(cf_ct_len), .big);
+    const cf_aad = cf_record[0..5];
+
+    const c_hs_key = crypto.tls.hkdfExpandLabel(HkdfSha256, c_c_hs_traffic, "key", &.{}, 16);
+    const c_hs_iv = crypto.tls.hkdfExpandLabel(HkdfSha256, c_c_hs_traffic, "iv", &.{}, 12);
+    const c_nonce_hs0 = tls_record.buildNonce(&c_hs_iv, 0);
+
+    Aes128Gcm.encrypt(
+        cf_record[5..][0..cf_plain.len],
+        cf_record[5 + cf_plain.len ..][0..16],
+        &cf_plain,
+        cf_aad,
+        c_nonce_hs0,
+        c_hs_key,
+    );
+
+    // 7. 服务端校验客户端 Finished
+    const cf_consumed = try tls_handshake.verifyClientFinished(&s_keys, cf_record[0 .. 5 + cf_ct_len]);
+    try testing.expectEqual(@as(usize, 5 + cf_ct_len), cf_consumed);
+    try testing.expect(s_keys.client_finished_processed);
+
+    // 8. 双向数据通信测试：客户端发送 HTTP 请求，服务端解密
+    const http_req = "GET /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    // 派生应用流量秘钥
+    const c_derived_hs = crypto.tls.hkdfExpandLabel(HkdfSha256, c_handshake_secret, "derived", &empty_hash, 32);
+    const c_master_secret = HkdfSha256.extract(&c_derived_hs, &zero_32);
+    const c_c_ap_traffic = crypto.tls.hkdfExpandLabel(HkdfSha256, c_master_secret, "c ap traffic", &c_th_after_sf, 32);
+    const c_s_ap_traffic = crypto.tls.hkdfExpandLabel(HkdfSha256, c_master_secret, "s ap traffic", &c_th_after_sf, 32);
+
+    const c_ap_key = crypto.tls.hkdfExpandLabel(HkdfSha256, c_c_ap_traffic, "key", &.{}, 16);
+    const c_ap_iv = crypto.tls.hkdfExpandLabel(HkdfSha256, c_c_ap_traffic, "iv", &.{}, 12);
+    const s_ap_key = crypto.tls.hkdfExpandLabel(HkdfSha256, c_s_ap_traffic, "key", &.{}, 16);
+    const s_ap_iv = crypto.tls.hkdfExpandLabel(HkdfSha256, c_s_ap_traffic, "iv", &.{}, 12);
+
+    var client_req_rec: [512]u8 = undefined;
+    const req_rec_len = try tls_record.encryptTls13Record(
+        .aes_128_gcm_sha256,
+        &c_ap_key,
+        &c_ap_iv,
+        0,
+        0x17,
+        http_req,
+        &client_req_rec,
+    );
+
+    // 服务端使用 decryptRecord 解密 (传入 record payload，即 client_req_rec[5..req_rec_len])
+    var server_dec_buf: [512]u8 = undefined;
+    const server_pt = try tls_record.decryptRecord(
+        s_keys.cipher_suite,
+        &s_keys.app_rx_key,
+        &s_keys.app_rx_iv,
+        0,
+        client_req_rec[5..req_rec_len],
+        &server_dec_buf,
+    );
+    try testing.expectEqualStrings(http_req, server_pt);
+
+    // 9. 服务端加密 HTTP 响应，客户端解密
+    const http_resp = "HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\nHello TLS 1.3";
+    var server_resp_rec: [512]u8 = undefined;
+    const resp_ct_len = try tls_record.encryptRecord(
+        s_keys.cipher_suite,
+        &s_keys.app_tx_key,
+        &s_keys.app_tx_iv,
+        0,
+        http_resp,
+        &server_resp_rec,
+        5,
+    );
+    // 补全外层 5 字节记录头
+    server_resp_rec[0] = 0x17;
+    server_resp_rec[1] = 0x03;
+    server_resp_rec[2] = 0x03;
+    std.mem.writeInt(u16, server_resp_rec[3..5], @intCast(resp_ct_len), .big);
+
+    // 客户端使用 decryptTls13Record 解密整条记录
+    var client_dec_resp: [512]u8 = undefined;
+    const client_resp_dec = try tls_record.decryptTls13Record(
+        .aes_128_gcm_sha256,
+        &s_ap_key,
+        &s_ap_iv,
+        0,
+        server_resp_rec[0 .. 5 + resp_ct_len],
+        &client_dec_resp,
+    );
+    try testing.expectEqual(@as(u8, 0x17), client_resp_dec.content_type);
+    try testing.expectEqualStrings(http_resp, client_resp_dec.plaintext);
+}
