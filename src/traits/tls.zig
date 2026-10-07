@@ -66,6 +66,8 @@ pub const TlsConfig = struct {
         .tls_aes_128_gcm_sha256,
         .tls_aes_256_gcm_sha384,
         .tls_chacha20_poly1305_sha256,
+        .tls_sm4_gcm_sm3,
+        .tls_mlkem768_x25519_sha256,
     },
 
     alpn_protocols: ?[]const []const u8 = null,     // ALPN 协议列表
@@ -88,6 +90,10 @@ pub const CipherSuite = enum {
     tls_aes_128_gcm_sha256,
     tls_aes_256_gcm_sha384,
     tls_chacha20_poly1305_sha256,
+    // 国密套件 (GB/T 38636-2020 TLS 1.3 国密扩展)
+    tls_sm4_gcm_sm3,
+    // 后量子混合套件 (X25519 + ML-KEM-768)
+    tls_mlkem768_x25519_sha256,
 };
 
 /// TLS 服务端实例，处理服务端的握手、读写和证书获取

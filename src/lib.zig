@@ -66,6 +66,10 @@ pub const impl = struct {
     // 默认 TLS 引擎：基于 Custom Memory BIO 的软件零拷贝 TLS（阶段三）
     pub const default_tls = @import("impl/tls/sw_engine.zig");
     pub const custom_bio = @import("impl/tls/custom_bio.zig");
+    // TLS 核心加密模块（record 层加解密 + 握手状态机 + 国密/后量子原语）
+    pub const tls_record = @import("impl/tls/tls_record.zig");
+    pub const tls_handshake = @import("impl/tls/tls_handshake.zig");
+    pub const sm_crypto = @import("impl/tls/sm_crypto.zig");
     // 内核事件循环：基于 epoll
     pub const kernel_event_loop = @import("impl/kernel/kernel_event_loop.zig");
     // 内核缓冲区池：基于分配器
@@ -146,6 +150,9 @@ pub const quic = struct {
 
 test {
     _ = @import("impl/tls/tls_test.zig");
+    _ = @import("impl/tls/sm_crypto.zig");
+    _ = @import("impl/tls/tls_record.zig");
+    _ = @import("impl/tls/tls_handshake.zig");
     _ = @import("impl/quic/quic_crypto.zig");
 }
 

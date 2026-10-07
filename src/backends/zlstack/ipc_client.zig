@@ -10,6 +10,9 @@ const event_queue = @import("event_queue.zig");
 const pending_rx = @import("pending_rx.zig");
 const socket_traits = @import("../../traits/socket.zig");
 
+// Task 7.2: connect / resolveHost / mapIpcError moved to ipc_client_conn.zig
+const __ipc_client_conn = @import("ipc_client_conn.zig");
+
 const SocketEvent = socket_traits.SocketEvent;
 const WorkerConfig = socket_traits.WorkerConfig;
 const ShmDescriptor = zabi.ipc.ShmDescriptor;
@@ -1068,67 +1071,6 @@ fn issueAcceptBatchMain(req: AcceptBatchReq) !ipc.IpcRecord {
     return record;
 }
 
-pub fn connect(host: []const u8, port: u16) !u64 {
-    initRuntime();
-
-    const ip = try resolveHost(host);
-
-    runtime.lockControlMutex("connect");
-    defer runtime.control_mutex.unlock();
-    const req = ConnectReq{ .remote_ip = ip, .remote_port = port };
-    var rx_fd: i32 = -1;
-    var tx_fd: i32 = -1;
-    const resp = try issueIpcCommand(ipc.uds_fd, ConnectResp, .connect_req, req, &rx_fd, &tx_fd);
-    errdefer {
-        worker_epoll.connEpollDelOwner(0, rx_fd);
-        if (rx_fd >= 0) _ = std.os.linux.close(rx_fd);
-        if (tx_fd >= 0) _ = std.os.linux.close(tx_fd);
-    }
-
-    if (resp.status != 0) {
-        return mapIpcError(resp.status);
-    }
-
-    const c = std.heap.c_allocator.create(conn.Connection) catch unreachable;
-    var conn_installed = false;
-    errdefer if (!conn_installed) {
-        c.rx_descs.deinit(std.heap.c_allocator);
-        conn.releaseConn(c);
-    };
-    c.* = .{
-        .conn_id = resp.conn_id,
-        .state = .connecting,
-        .rx_eventfd = rx_fd,
-        .tx_eventfd = tx_fd,
-        .partial_desc = null,
-        .rx_descs = std.ArrayList(ShmDescriptor).initCapacity(std.heap.c_allocator, 0) catch unreachable,
-        .mutex = .{},
-        .ipc_owned = true,
-    };
-    if (rx_fd >= 0) try worker_epoll.connEpollAddOwner(0, rx_fd, std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP);
-    try conn.putConnCached(resp.conn_id, c);
-    conn_installed = true;
-    rx_fd = -1;
-    tx_fd = -1;
-
-    return resp.conn_id;
-}
-
-fn resolveHost(host: []const u8) !u32 {
-    const addr = try std.Io.net.Ip4Address.parse(host, 0);
-    return std.mem.readInt(u32, &addr.bytes, .big);
-}
-
-pub fn mapIpcError(status: i32) anyerror {
-    const err: zabi.Error = @enumFromInt(status);
-    return switch (err) {
-        .SUCCESS => unreachable,
-        .WOULD_BLOCK => error.WouldBlock,
-        .BAD_FD => error.BadFd,
-        .NO_MEMORY => error.OutOfMemory,
-        .INVALID => error.InvalidArgument,
-        .NOT_SUPPORTED => error.NotSupported,
-        .BACKEND_UNAVAILABLE => error.BackendUnavailable,
-        .UNKNOWN => error.Unknown,
-    };
-}
+// Task 7.2: connect / resolveHost / mapIpcError moved to ipc_client_conn.zig
+pub const connect = __ipc_client_conn.connect;
+pub const mapIpcError = __ipc_client_conn.mapIpcError;
