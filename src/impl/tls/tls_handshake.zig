@@ -197,9 +197,17 @@ pub fn getDefaultCredentials() !CertificateCredentials {
     return CertificateCredentials.default();
 }
 
+/// ALPN 协商应用层协议 (RFC 7301)
+pub const AlpnProtocol = enum {
+    none,
+    h2,
+    http_1_1,
+};
+
 /// 握手密钥材料与状态
 pub const HandshakeKeys = struct {
     cipher_suite: CipherSuite = .aes_128_gcm_sha256,
+    negotiated_alpn: AlpnProtocol = .none,
 
     // ECDHE
     server_x25519_secret: [32]u8 = [_]u8{0} ** 32,
@@ -349,8 +357,8 @@ fn extractKeyShare(keys: *HandshakeKeys, extensions: []const u8) void {
         pos += 4;
         if (pos + ext_len > extensions.len) break;
 
+        const ext_data = extensions[pos .. pos + ext_len];
         if (ext_type == 0x0033) { // key_share
-            const ext_data = extensions[pos .. pos + ext_len];
             var ks_pos: usize = 0;
             if (ext_data.len >= 2) {
                 const shares_len = std.mem.readInt(u16, ext_data[0..2][0..2], .big);
@@ -367,6 +375,31 @@ fn extractKeyShare(keys: *HandshakeKeys, extensions: []const u8) void {
                     @memcpy(&keys.client_x25519_pubkey, ext_data[ks_pos .. ks_pos + 32]);
                 }
                 ks_pos += key_len;
+            }
+        } else if (ext_type == 0x0010) { // ALPN (RFC 7301)
+            if (ext_data.len >= 2) {
+                const alpn_list_len = std.mem.readInt(u16, ext_data[0..2][0..2], .big);
+                var a_pos: usize = 2;
+                const limit = @min(ext_data.len, 2 + alpn_list_len);
+                var found_h2 = false;
+                var found_http11 = false;
+                while (a_pos < limit) {
+                    const proto_len = ext_data[a_pos];
+                    a_pos += 1;
+                    if (a_pos + proto_len > limit) break;
+                    const proto = ext_data[a_pos .. a_pos + proto_len];
+                    if (std.mem.eql(u8, proto, "h2")) {
+                        found_h2 = true;
+                    } else if (std.mem.eql(u8, proto, "http/1.1")) {
+                        found_http11 = true;
+                    }
+                    a_pos += proto_len;
+                }
+                if (found_h2) {
+                    keys.negotiated_alpn = .h2;
+                } else if (found_http11) {
+                    keys.negotiated_alpn = .http_1_1;
+                }
             }
         }
         pos += ext_len;
@@ -510,12 +543,55 @@ pub fn buildServerHelloResponse(keys: *HandshakeKeys, out: []u8) !usize {
     // 1. EncryptedExtensions (0x08)
     const ee_start = ep;
     enc_plain[ep] = 0x08;
-    enc_plain[ep + 1] = 0x00;
-    enc_plain[ep + 2] = 0x00;
-    enc_plain[ep + 3] = 0x02; // length = 2
-    enc_plain[ep + 4] = 0x00;
-    enc_plain[ep + 5] = 0x00; // extensions length = 0
-    ep += 6;
+    switch (keys.negotiated_alpn) {
+        .h2 => {
+            // ALPN extension: type(2)=0x0010, ext_len(2)=0x0005, list_len(2)=0x0003, proto_len(1)=2, "h2"(2)
+            // Handshake header: type=0x08, len=3 bytes = 0x00, 0x00, 0x0b (11)
+            // Extensions list length: 2 bytes = 0x00, 0x09 (9)
+            enc_plain[ep + 1] = 0x00;
+            enc_plain[ep + 2] = 0x00;
+            enc_plain[ep + 3] = 0x0b;
+            enc_plain[ep + 4] = 0x00;
+            enc_plain[ep + 5] = 0x09;
+            enc_plain[ep + 6] = 0x00;
+            enc_plain[ep + 7] = 0x10; // ALPN (0x0010)
+            enc_plain[ep + 8] = 0x00;
+            enc_plain[ep + 9] = 0x05; // Extension Length = 5
+            enc_plain[ep + 10] = 0x00;
+            enc_plain[ep + 11] = 0x03; // ProtocolList Length = 3
+            enc_plain[ep + 12] = 0x02; // Protocol Length = 2
+            enc_plain[ep + 13] = 'h';
+            enc_plain[ep + 14] = '2';
+            ep += 15;
+        },
+        .http_1_1 => {
+            // ALPN extension: type(2)=0x0010, ext_len(2)=0x000b (11), list_len(2)=0x0009, proto_len(1)=8, "http/1.1"(8)
+            // Handshake header: type=0x08, len=3 bytes = 0x00, 0x00, 0x11 (17)
+            // Extensions list length: 2 bytes = 0x00, 0x0f (15)
+            enc_plain[ep + 1] = 0x00;
+            enc_plain[ep + 2] = 0x00;
+            enc_plain[ep + 3] = 0x11;
+            enc_plain[ep + 4] = 0x00;
+            enc_plain[ep + 5] = 0x0f;
+            enc_plain[ep + 6] = 0x00;
+            enc_plain[ep + 7] = 0x10; // ALPN (0x0010)
+            enc_plain[ep + 8] = 0x00;
+            enc_plain[ep + 9] = 0x0b; // Extension Length = 11
+            enc_plain[ep + 10] = 0x00;
+            enc_plain[ep + 11] = 0x09; // ProtocolList Length = 9
+            enc_plain[ep + 12] = 0x08; // Protocol Length = 8
+            @memcpy(enc_plain[ep + 13 .. ep + 21], "http/1.1");
+            ep += 21;
+        },
+        .none => {
+            enc_plain[ep + 1] = 0x00;
+            enc_plain[ep + 2] = 0x00;
+            enc_plain[ep + 3] = 0x02; // length = 2
+            enc_plain[ep + 4] = 0x00;
+            enc_plain[ep + 5] = 0x00; // extensions length = 0
+            ep += 6;
+        },
+    }
     keys.transcript.update(enc_plain[ee_start..ep]);
 
     // 2. Certificate (0x0b)
@@ -801,4 +877,71 @@ test "tls 1.3 process client hello and build server hello response" {
     try testing.expect(!allZeros(&keys.handshake_tx_key));
     try testing.expect(!allZeros(&keys.app_tx_key));
     try testing.expect(!allZeros(&keys.app_rx_key));
+}
+
+test "TLS 1.3 ALPN negotiation h2 and http/1.1" {
+    // 构造带 ALPN 扩展 (h2 + http/1.1) 的 ClientHello
+    var ch_buf: [512]u8 = undefined;
+    ch_buf[0] = 0x01; // ClientHello
+    ch_buf[4] = 0x03; // legacy_version TLS 1.2
+    ch_buf[5] = 0x03;
+    @memset(ch_buf[6..38], 0x42); // random
+    ch_buf[38] = 0; // session id len
+    std.mem.writeInt(u16, ch_buf[39..41][0..2], 2, .big); // cipher suites len
+    std.mem.writeInt(u16, ch_buf[41..43][0..2], 0x1301, .big); // TLS_AES_128_GCM_SHA256
+    ch_buf[43] = 1; // comp len
+    ch_buf[44] = 0;
+
+    var pos: usize = 47;
+    const ext_start = pos;
+
+    // supported_groups + key_share (x25519)
+    std.mem.writeInt(u16, ch_buf[pos..][0..2], 0x0033, .big); // key_share
+    pos += 2;
+    std.mem.writeInt(u16, ch_buf[pos..][0..2], 2 + 2 + 2 + 32, .big);
+    pos += 2;
+    std.mem.writeInt(u16, ch_buf[pos..][0..2], 2 + 2 + 32, .big);
+    pos += 2;
+    std.mem.writeInt(u16, ch_buf[pos..][0..2], 0x001d, .big); // x25519
+    pos += 2;
+    std.mem.writeInt(u16, ch_buf[pos..][0..2], 32, .big);
+    pos += 2;
+    @memset(ch_buf[pos .. pos + 32], 0x77);
+    pos += 32;
+
+    // ALPN 扩展 (0x0010): 包含 "h2" (len 2) 和 "http/1.1" (len 8)
+    // protocol_name_list_length = (1 + 2) + (1 + 8) = 12
+    // extension_data_length = 2 + 12 = 14
+    std.mem.writeInt(u16, ch_buf[pos..][0..2], 0x0010, .big);
+    pos += 2;
+    std.mem.writeInt(u16, ch_buf[pos..][0..2], 14, .big);
+    pos += 2;
+    std.mem.writeInt(u16, ch_buf[pos..][0..2], 12, .big);
+    pos += 2;
+    ch_buf[pos] = 2; // "h2"
+    pos += 1;
+    @memcpy(ch_buf[pos .. pos + 2], "h2");
+    pos += 2;
+    ch_buf[pos] = 8; // "http/1.1"
+    pos += 1;
+    @memcpy(ch_buf[pos .. pos + 8], "http/1.1");
+    pos += 8;
+
+    // extensions length
+    std.mem.writeInt(u16, ch_buf[45..47][0..2], @intCast(pos - ext_start), .big);
+    const body_len = pos - 4;
+    ch_buf[1] = @intCast((body_len >> 16) & 0xFF);
+    ch_buf[2] = @intCast((body_len >> 8) & 0xFF);
+    ch_buf[3] = @intCast(body_len & 0xFF);
+
+    var keys: HandshakeKeys = .{};
+    try processClientHello(&keys, ch_buf[0..pos]);
+
+    // 验证成功协商到 h2
+    try std.testing.expectEqual(AlpnProtocol.h2, keys.negotiated_alpn);
+
+    // 验证服务端构建响应
+    var resp_buf: [4096]u8 = undefined;
+    const resp_len = try buildServerHelloResponse(&keys, &resp_buf);
+    try std.testing.expect(resp_len > 0);
 }
