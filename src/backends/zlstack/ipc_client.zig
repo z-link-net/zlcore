@@ -661,6 +661,7 @@ pub fn registerWorker(config: WorkerConfig) !u32 {
         return 0;
     }
     _ = runtime.registered_worker_count.fetchAdd(1, .release);
+    runtime.g_worker_count = @max(runtime.g_worker_count, @as(usize, @intCast(config.worker_id)) + 1);
     return resp.queue_id;
 }
 
@@ -784,7 +785,8 @@ pub fn acceptOn(listener_id: u64, _worker_id: u16) !u64 {
     var mixed = runtime.g_conn_owner_counter.fetchAdd(1, .monotonic) ^ 0x9E3779B97F4A7C15;
     mixed ^= mixed >> 17;
     mixed ^= mixed >> 31;
-    const conn_owner: u16 = @intCast(mixed % @as(u64, @intCast(@max(runtime.g_worker_count, 1))));
+    const total_workers = @max(runtime.registered_worker_count.load(.acquire), @max(runtime.g_worker_count, 1));
+    const conn_owner: u16 = @intCast(mixed % @as(u64, @intCast(total_workers)));
 
     const c = std.heap.c_allocator.create(conn.Connection) catch unreachable;
     var conn_installed = false;

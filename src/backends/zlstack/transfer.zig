@@ -229,7 +229,8 @@ pub fn recvZcTcp(conn_id: u64) !conn.ZcBuffer {
             continue;
         }
 
-        const slice = if (shm.g_buffers) |buffers| buffers[desc.buf_index * shm.g_buffer_size .. desc.buf_index * shm.g_buffer_size + desc.len] else return error.WouldBlock;
+        const base_idx = desc.buf_index * shm.g_buffer_size + desc.offset;
+        const slice = if (shm.g_buffers) |buffers| buffers[base_idx .. base_idx + desc.len] else return error.WouldBlock;
 
         return conn.ZcBuffer{
             .data = slice,

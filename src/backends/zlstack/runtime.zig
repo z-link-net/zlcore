@@ -137,6 +137,9 @@ pub fn getActualWorkerId(worker_id: u16) u16 {
 }
 
 pub fn getWorkersCount(allocator: std.mem.Allocator) usize {
+    if (std.c.getenv("ZLWEBSERVER_WORKERS")) |w_str| {
+        return std.fmt.parseInt(usize, std.mem.span(w_str), 10) catch 1;
+    }
     if (std.c.getenv("ZLSTACK_WORKERS")) |w_str| {
         return std.fmt.parseInt(usize, std.mem.span(w_str), 10) catch 1;
     }

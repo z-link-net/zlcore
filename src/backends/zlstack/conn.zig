@@ -251,14 +251,15 @@ pub fn eventQueueProjection(handle: u64) u16 {
         defer conn.mutex.unlock();
         return conn.owner_worker_id;
     }
+    const total_workers = @max(runtime.registered_worker_count.load(.acquire), @max(runtime.g_worker_count, 1));
     if ((handle & 0xFFFF_0000_0000_0000) == 0xFFFF_0000_0000_0000) {
         // AppRuntime tokens are registry keys, not physical shard IDs. Use a
         // queue projection only for local event scheduling.
         var mixed = handle ^ (handle >> 29) ^ (handle >> 47);
         mixed ^= mixed >> 17;
-        return @intCast(mixed % @as(u64, @intCast(@max(runtime.g_worker_count, 1))));
+        return @intCast(mixed % @as(u64, @intCast(total_workers)));
     }
-    return zabi.Handle.decodeShard(handle) % @as(u16, @intCast(@max(runtime.g_worker_count, 1)));
+    return zabi.Handle.decodeShard(handle) % @as(u16, @intCast(total_workers));
 }
 
 pub fn setConnWorker(conn_id: u64, worker_id: u16) void {

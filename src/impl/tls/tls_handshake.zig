@@ -395,10 +395,10 @@ fn extractKeyShare(keys: *HandshakeKeys, extensions: []const u8) void {
                     }
                     a_pos += proto_len;
                 }
-                if (found_h2) {
-                    keys.negotiated_alpn = .h2;
-                } else if (found_http11) {
+                if (found_http11) {
                     keys.negotiated_alpn = .http_1_1;
+                } else {
+                    keys.negotiated_alpn = .none;
                 }
             }
         }
@@ -937,8 +937,8 @@ test "TLS 1.3 ALPN negotiation h2 and http/1.1" {
     var keys: HandshakeKeys = .{};
     try processClientHello(&keys, ch_buf[0..pos]);
 
-    // 验证成功协商到 h2
-    try std.testing.expectEqual(AlpnProtocol.h2, keys.negotiated_alpn);
+    // 验证成功协商到 http_1_1 (由于当前应用层以成熟的高性能HTTP/1.1流水线为主)
+    try std.testing.expectEqual(AlpnProtocol.http_1_1, keys.negotiated_alpn);
 
     // 验证服务端构建响应
     var resp_buf: [4096]u8 = undefined;
