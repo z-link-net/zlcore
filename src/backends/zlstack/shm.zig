@@ -584,7 +584,7 @@ pub fn poolRxPopBatchForWorker(caller_worker_id: ?u16, out_descs: []ShmDescripto
         const sub_ring = &header.rx_sub_rings[s];
 
         // 非阻塞 tryLock: 保证同一时刻只有一个 worker 收割该 sub-ring
-        if (sub_ring.drain_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+        if (sub_ring.drain_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null) {
             continue; // 正在被其他 worker 收割，立即切换下一个环
         }
         defer sub_ring.drain_lock.store(false, .release);
@@ -630,7 +630,7 @@ pub fn poolUdpRxPopBatch(caller_worker_id: ?u16, out_descs: []zabi.shm_pool.ShmU
         const s = (start_shard + step) % zabi.shm_pool.MAX_SHM_SHARDS;
         const sub_ring = &header.udp_rx_sub_rings[s];
 
-        if (sub_ring.drain_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+        if (sub_ring.drain_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null) {
             continue;
         }
         defer sub_ring.drain_lock.store(false, .release);

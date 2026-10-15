@@ -201,6 +201,7 @@ pub fn getDefaultCredentials() !CertificateCredentials {
 pub const AlpnProtocol = enum {
     none,
     h2,
+    h3,
     http_1_1,
 };
 
@@ -244,6 +245,9 @@ pub const HandshakeKeys = struct {
 
     // 状态标记
     client_finished_processed: bool = false,
+
+    // 客户端 QUIC 传输参数 (RFC 9001 §8.2, extension 0x0039)
+    client_transport_params: ?[]const u8 = null,
 
     // Transcript 滚动哈希上下文 (RFC 8446 §4.4.1)
     transcript: Sha256 = Sha256.init(.{}),
@@ -381,26 +385,35 @@ fn extractKeyShare(keys: *HandshakeKeys, extensions: []const u8) void {
                 const alpn_list_len = std.mem.readInt(u16, ext_data[0..2][0..2], .big);
                 var a_pos: usize = 2;
                 const limit = @min(ext_data.len, 2 + alpn_list_len);
-                var found_h2 = false;
-                var found_http11 = false;
-                while (a_pos < limit) {
-                    const proto_len = ext_data[a_pos];
-                    a_pos += 1;
-                    if (a_pos + proto_len > limit) break;
-                    const proto = ext_data[a_pos .. a_pos + proto_len];
-                    if (std.mem.eql(u8, proto, "h2")) {
-                        found_h2 = true;
-                    } else if (std.mem.eql(u8, proto, "http/1.1")) {
-                        found_http11 = true;
+                    var found_h2 = false;
+                    var found_h3 = false;
+                    var found_http11 = false;
+                    while (a_pos < limit) {
+                        const proto_len = ext_data[a_pos];
+                        a_pos += 1;
+                        if (a_pos + proto_len > limit) break;
+                        const proto = ext_data[a_pos .. a_pos + proto_len];
+                        if (std.mem.eql(u8, proto, "h2")) {
+                            found_h2 = true;
+                        } else if (std.mem.eql(u8, proto, "h3")) {
+                            found_h3 = true;
+                        } else if (std.mem.eql(u8, proto, "http/1.1")) {
+                            found_http11 = true;
+                        }
+                        a_pos += proto_len;
                     }
-                    a_pos += proto_len;
-                }
-                if (found_http11) {
-                    keys.negotiated_alpn = .http_1_1;
-                } else {
-                    keys.negotiated_alpn = .none;
-                }
+                    if (found_h2) {
+                        keys.negotiated_alpn = .h2;
+                    } else if (found_h3) {
+                        keys.negotiated_alpn = .h3;
+                    } else if (found_http11) {
+                        keys.negotiated_alpn = .http_1_1;
+                    } else {
+                        keys.negotiated_alpn = .none;
+                    }
             }
+        } else if (ext_type == 0x0039 or ext_type == 0xffa5) { // quic_transport_parameters (RFC 9001 §8.2)
+            keys.client_transport_params = ext_data;
         }
         pos += ext_len;
     }
@@ -562,6 +575,24 @@ pub fn buildServerHelloResponse(keys: *HandshakeKeys, out: []u8) !usize {
             enc_plain[ep + 12] = 0x02; // Protocol Length = 2
             enc_plain[ep + 13] = 'h';
             enc_plain[ep + 14] = '2';
+            ep += 15;
+        },
+        .h3 => {
+            // ALPN extension: type(2)=0x0010, ext_len(2)=0x0005, list_len(2)=0x0003, proto_len(1)=2, "h3"(2)
+            enc_plain[ep + 1] = 0x00;
+            enc_plain[ep + 2] = 0x00;
+            enc_plain[ep + 3] = 0x0b;
+            enc_plain[ep + 4] = 0x00;
+            enc_plain[ep + 5] = 0x09;
+            enc_plain[ep + 6] = 0x00;
+            enc_plain[ep + 7] = 0x10; // ALPN (0x0010)
+            enc_plain[ep + 8] = 0x00;
+            enc_plain[ep + 9] = 0x05; // Extension Length = 5
+            enc_plain[ep + 10] = 0x00;
+            enc_plain[ep + 11] = 0x03; // ProtocolList Length = 3
+            enc_plain[ep + 12] = 0x02; // Protocol Length = 2
+            enc_plain[ep + 13] = 'h';
+            enc_plain[ep + 14] = '3';
             ep += 15;
         },
         .http_1_1 => {
@@ -937,8 +968,8 @@ test "TLS 1.3 ALPN negotiation h2 and http/1.1" {
     var keys: HandshakeKeys = .{};
     try processClientHello(&keys, ch_buf[0..pos]);
 
-    // 验证成功协商到 http_1_1 (由于当前应用层以成熟的高性能HTTP/1.1流水线为主)
-    try std.testing.expectEqual(AlpnProtocol.http_1_1, keys.negotiated_alpn);
+    // 验证成功协商到 h2 (当客户端请求 h2 时优先协商 HTTP/2)
+    try std.testing.expectEqual(AlpnProtocol.h2, keys.negotiated_alpn);
 
     // 验证服务端构建响应
     var resp_buf: [4096]u8 = undefined;

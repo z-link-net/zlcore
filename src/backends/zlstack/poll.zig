@@ -193,6 +193,15 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
                     return err;
                 };
             }
+        } else if (fd == ipc.app_rx_eventfd) {
+            _ = stats.g_poll_wake_rx.fetchAdd(1, .monotonic);
+            ipc.drainEventfd(fd);
+            if (ipc_client.hasPendingAccepts()) {
+                event_queue.enqueueLocalEvent(worker_id, .{
+                    .typ = .accept_ready,
+                    .listener_id = ipc_client.peekPendingAcceptListenerId(),
+                }) catch {};
+            }
         } else {
             _ = stats.g_poll_wake_rx.fetchAdd(1, .monotonic);
             ipc.drainEventfd(fd);

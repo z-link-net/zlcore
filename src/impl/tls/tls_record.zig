@@ -178,6 +178,17 @@ pub fn decryptRecord(
                             // 握手报文 (如 Client Finished)，对应用层交付空切片
                             return out[0..0];
                         }
+                        if (inner_ct == 0x15) {
+                            // TLS 1.3 Alert (如 [1, 0] close_notify)
+                            if (real_pt.len >= 2 and real_pt[1] == 0) {
+                                return error.PeerClosed;
+                            }
+                            return error.TlsAlertReceived;
+                        }
+                        if (inner_ct == 0x14) {
+                            // ChangeCipherSpec
+                            return out[0..0];
+                        }
                         if (out.len < real_pt.len) return error.OutputBufferTooSmall;
                         @memcpy(out[0..real_pt.len], real_pt);
                         return out[0..real_pt.len];

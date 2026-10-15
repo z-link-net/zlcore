@@ -1,6 +1,7 @@
 const std = @import("std");
 const zabi = @import("zlstack_abi");
 const stats = @import("stats.zig");
+const socket_traits = @import("../../traits/socket.zig");
 
 pub const ffi = @import("ffi.zig");
 pub const runtime = @import("runtime.zig");
@@ -47,6 +48,7 @@ pub const handoffTakeover = ipc_client.handoffTakeover;
 pub const accept = ipc_client.accept;
 pub const acceptOn = ipc_client.acceptOn;
 pub const acceptBatch = ipc_client.acceptBatch;
+pub const hasPendingAccepts = ipc_client.hasPendingAccepts;
 pub const connect = ipc_client.connect;
 
 // Test hooks
@@ -91,11 +93,15 @@ pub const recvUdpZc = udp.recvUdpZc;
 
 // Routing / ownership (conn)
 pub const setConnWorker = conn.setConnWorker;
+pub const getConnWorker = conn.getConnWorker;
 pub const eventQueueProjection = conn.eventQueueProjection;
 pub const wakeWorker = event_queue.wakeWorker;
 
+pub fn pushIncomingEvent(worker_id: usize, event: socket_traits.SocketEvent) void {
+    event_queue.enqueueLocalEvent(@intCast(worker_id), event) catch {};
+}
+
 comptime {
-    const socket_traits = @import("../../traits/socket.zig");
     if (!socket_traits.isSocketApi(@This())) {
         @compileError("backends/zlstack/socket.zig violates isSocketApi contract");
     }

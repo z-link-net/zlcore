@@ -287,3 +287,10 @@ pub fn setConnWorker(conn_id: u64, worker_id: u16) void {
         }
     }
 }
+
+pub fn getConnWorker(conn_id: u64) ?u16 {
+    if (getConnCached(conn_id)) |conn| {
+        return conn.owner_worker_id;
+    }
+    return null;
+}

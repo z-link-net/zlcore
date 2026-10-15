@@ -9,6 +9,7 @@ const worker_epoll = @import("worker_epoll.zig");
 const event_queue = @import("event_queue.zig");
 const pending_rx = @import("pending_rx.zig");
 const socket_traits = @import("../../traits/socket.zig");
+const Mutex = @import("../../utils/mutex.zig").Mutex;
 
 // Task 7.2: connect / resolveHost / mapIpcError moved to ipc_client_conn.zig
 const __ipc_client_conn = @import("ipc_client_conn.zig");
@@ -708,7 +709,7 @@ pub fn listen(port: u16) !u64 {
     return resp.listener_id;
 }
 
-pub fn listenOnAllShards(port: u16) !void {
+pub fn listenOnAllShards(port: u16) !u64 {
     std.log.debug("listenOnAllShards ENTRY: port={} uds_fd={}", .{ port, ipc.uds_fd });
     initRuntime();
 
@@ -725,10 +726,24 @@ pub fn listenOnAllShards(port: u16) !void {
         return mapIpcError(resp.status);
     }
 
+    const c = std.heap.c_allocator.create(conn.Connection) catch unreachable;
+    c.* = .{
+        .conn_id = resp.listener_id,
+        .state = .listening,
+        .rx_eventfd = -1,
+        .tx_eventfd = -1,
+        .partial_desc = null,
+        .rx_descs = std.ArrayList(ShmDescriptor).initCapacity(std.heap.c_allocator, 0) catch unreachable,
+        .mutex = .{},
+        .ipc_owned = true,
+    };
+    try conn.putConnCached(resp.listener_id, c);
+
     std.log.info("listenOnAllShards SUCCESS: port={} listener_id={}", .{ port, resp.listener_id });
     enableZeroCopyTxLocked() catch |err| {
         std.log.warn("listenOnAllShards: enableZeroCopyTx auto-init warning: {any}", .{err});
     };
+    return resp.listener_id;
 }
 
 pub fn handoffTakeover(old_pid: i32, port: u16) !u32 {
@@ -827,10 +842,29 @@ pub fn acceptOn(listener_id: u64, _worker_id: u16) !u64 {
     return resp.conn_id;
 }
 
+pub inline fn hasPendingAccepts() bool {
+    if (shm.g_control_shm) |ctrl| {
+        return ctrl.getAcceptDepth() > 0;
+    }
+    return false;
+}
+
+pub inline fn peekPendingAcceptListenerId() ?u64 {
+    if (shm.g_control_shm) |ctrl| {
+        return ctrl.peekAcceptListenerId();
+    }
+    return null;
+}
+
+var accept_batch_mutex = Mutex{};
+
 /// 一次 IPC 往返批量接受多个连接，替代逐连接 accept_conn 串行链。
 /// 返回实际接受的连接数；out_conns 前 count 项为已建立的 conn_id。
 /// count == 0 表示 listener 当前无待接受连接（daemon 已回空响应）。
 pub fn acceptBatch(listener_id: u64, max_count: usize, out_conns: []u64) !usize {
+    accept_batch_mutex.lock();
+    defer accept_batch_mutex.unlock();
+
     if (ipc.ipc_connection_count == 0 or ipc.uds_fd == -1) return error.NotConnected;
     const want: u32 = @intCast(@min(max_count, zabi.ipc.ACCEPT_BATCH_MAX));
 

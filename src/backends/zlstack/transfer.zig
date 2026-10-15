@@ -8,6 +8,7 @@ const worker_epoll = @import("worker_epoll.zig");
 const close_queue = @import("close_queue.zig");
 const socket_traits = @import("../../traits/socket.zig");
 const ipc_client = @import("ipc_client.zig");
+const event_queue = @import("event_queue.zig");
 
 const ShmDescriptor = zabi.ipc.ShmDescriptor;
 const SendRequest = socket_traits.SendRequest;
@@ -132,6 +133,7 @@ pub fn recv(conn_id: u64, out: []u8) !usize {
     c.mutex.lock();
     defer c.mutex.unlock();
 
+    var tried_drain = false;
     while (true) {
         var desc: ShmDescriptor = undefined;
         if (c.partial_desc) |pd| {
@@ -156,6 +158,17 @@ pub fn recv(conn_id: u64, out: []u8) !usize {
                 c.rx_head = 0;
                 c.rx_descs.clearRetainingCapacity();
                 if (c.state == .closed or c.state == .closing) return 0;
+
+                // 并发优化：若本地未读到且尚未 drain，释放锁主动排空一次 SHM 环，防止小包/握手数据滞留
+                if (!tried_drain) {
+                    tried_drain = true;
+                    c.mutex.unlock();
+                    const drained = event_queue.drainRxRingForWorker(null);
+                    c.mutex.lock();
+                    if (drained > 0 and c.rx_head < c.rx_descs.items.len) {
+                        continue;
+                    }
+                }
                 return error.WouldBlock;
             }
         }
@@ -196,6 +209,7 @@ pub fn recvZcTcp(conn_id: u64) !conn.ZcBuffer {
     c.mutex.lock();
     defer c.mutex.unlock();
 
+    var tried_drain = false;
     while (true) {
         // P0-PERF: 使用 head 索引替代 orderedRemove(0)，同 recv()。
         if (c.rx_head >= c.rx_descs.items.len) {
@@ -203,6 +217,15 @@ pub fn recvZcTcp(conn_id: u64) !conn.ZcBuffer {
             c.rx_descs.clearRetainingCapacity();
             if (c.state == .closed or c.state == .closing) {
                 return conn.ZcBuffer{ .data = &.{}, .handle = @ptrFromInt(1) };
+            }
+            if (!tried_drain) {
+                tried_drain = true;
+                c.mutex.unlock();
+                const drained = event_queue.drainRxRingForWorker(null);
+                c.mutex.lock();
+                if (drained > 0 and c.rx_head < c.rx_descs.items.len) {
+                    continue;
+                }
             }
             return error.WouldBlock;
         }

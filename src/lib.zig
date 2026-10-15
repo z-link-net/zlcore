@@ -146,6 +146,8 @@ pub const quic = struct {
     pub const crypto_provider = @import("impl/quic/quic_crypto.zig");
     // QUIC 传输适配层：实现 zlquic.TransportProvider，基于 zlcore.protocols.udp
     pub const transport_provider = @import("impl/quic/quic_transport.zig");
+    // QUIC TLS 握手适配层：实现 zlquic.TlsHandshakeProvider，复用 zlcore.tls_handshake
+    pub const tls_handshake_provider = @import("impl/quic/quic_tls_handshake.zig");
 };
 
 test {

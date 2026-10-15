@@ -349,22 +349,23 @@ pub fn listen(port: u16) !u64 {
 
 // 为每个已注册 Worker 创建独立的 SO_REUSEPORT 监听 socket，
 // 由内核按连接四元组哈希分发到不同 Worker，避免单 Worker 抢收所有连接。
-pub fn listenOnAllShards(port: u16) !void {
+pub fn listenOnAllShards(port: u16) !u64 {
     const reg = getRegistry();
     reg.mutex.lock();
     defer reg.mutex.unlock();
 
     if (reg.worker_epfds.items.len == 0) {
         std.log.warn("listenOnAllShards: no worker registered yet, falling back to single listener", .{});
-        _ = try listen(port);
-        return;
+        return try listen(port);
     }
 
+    var first_fd: ?std.posix.socket_t = null;
     for (reg.worker_epfds.items) |epfd| {
         const fd = try createListenerSocket(port, true);
         errdefer sys_close(fd);
 
         try reg.listeners.append(fd);
+        if (first_fd == null) first_fd = fd;
 
         var ev = std.os.linux.epoll_event{
             .events = std.os.linux.EPOLL.IN | std.os.linux.EPOLL.PRI,
@@ -376,6 +377,7 @@ pub fn listenOnAllShards(port: u16) !void {
     }
 
     std.log.info("posix_socket: created {} SO_REUSEPORT listeners on port {}", .{ reg.worker_epfds.items.len, port });
+    return HandleCodec.encodePosixFd(first_fd.?);
 }
 
 // 接受新连接，并将连接注册到当前线程的 epoll 实例

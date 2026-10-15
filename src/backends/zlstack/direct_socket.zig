@@ -32,11 +32,13 @@ const C_SendRequest = extern struct {
 // C ABI direct in-process bindings
 extern fn zl_init() callconv(.c) zabi.Error;
 extern fn zl_listener_create(port: u16) callconv(.c) u64;
+extern fn zl_listener_create_all(port: u16) callconv(.c) zabi.Error;
 extern fn zl_conn_open(flow_id: u64) callconv(.c) u64;
 extern fn zl_conn_send(conn: u64, buf: [*]const u8, len: usize) callconv(.c) isize;
 extern fn zl_conn_send_batch_multi(reqs: [*]const C_SendRequest, count: usize) callconv(.c) isize;
 extern fn zl_conn_recv(conn: u64, buf: [*]u8, len: usize) callconv(.c) isize;
 extern fn zl_close(conn: u64) callconv(.c) zabi.Error;
+extern fn zl_flush() callconv(.c) void;
 extern fn zl_wait(timeout_ms: c_int) callconv(.c) isize;
 
 extern fn zlstack_wait_on(worker_id: u16, timeout_ms: i32) usize;
@@ -85,8 +87,11 @@ pub fn listen(port: u16) !u64 {
     return handle;
 }
 
-pub fn listenOnAllShards(port: u16) !void {
-    _ = try listen(port);
+pub fn listenOnAllShards(port: u16) !u64 {
+    initRuntime();
+    const rc = zl_listener_create_all(port);
+    if (rc != .SUCCESS) return error.BindFailed;
+    return try listen(port);
 }
 
 pub fn accept(listener_id: u64) !u64 {
@@ -201,8 +206,8 @@ pub fn reapOnBatch(worker_id: u16, out: []SocketEvent) usize {
     for (0..n) |i| {
         out[i] = .{
             .typ = c_events[i].typ,
-            .conn_id = c_events[i].conn_id,
-            .listener_id = c_events[i].listener_id,
+            .conn_id = if (c_events[i].conn_id != 0) c_events[i].conn_id else null,
+            .listener_id = if (c_events[i].listener_id != 0) c_events[i].listener_id else null,
             .data = if (c_events[i].data_ptr) |ptr| ptr[0..c_events[i].data_len] else null,
         };
     }
@@ -250,6 +255,12 @@ pub fn setConnWorker(conn_id: u64, worker_id: u16) void {
 }
 
 pub fn eventQueueProjection(handle: u64) u16 {
-    _ = handle;
-    return 0;
+    if ((handle & 0xFFFF_0000_0000_0000) == 0xFFFF_0000_0000_0000) {
+        return @intCast(handle & 0x3);
+    }
+    return @intCast((handle >> 48) & 0xFFFF);
+}
+
+pub fn flushPendingTxNotify() void {
+    zl_flush();
 }

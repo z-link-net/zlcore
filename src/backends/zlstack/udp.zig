@@ -7,6 +7,7 @@ const runtime = @import("runtime.zig");
 const ipc = @import("ipc.zig");
 const ipc_client = @import("ipc_client.zig");
 const transfer = @import("transfer.zig");
+const stats = @import("stats.zig");
 
 const ShmDescriptor = zabi.ipc.ShmDescriptor;
 const BindPortReq = zabi.ipc.BindPortReq;
@@ -23,6 +24,7 @@ const UdpSocket = struct {
     local_port: u16,
     state: conn.ConnState,
     rx_eventfd: i32,
+    tx_eventfd: i32,
     mutex: Mutex,
 
     pub fn create(handle: UdpHandle, port: u16) *UdpSocket {
@@ -32,6 +34,7 @@ const UdpSocket = struct {
             .local_port = port,
             .state = .bound,
             .rx_eventfd = -1,
+            .tx_eventfd = -1,
             .mutex = .{},
         };
         return sock;
@@ -105,7 +108,9 @@ pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8)
 
     if (sock.state != .bound) return error.ConnectionClosed;
 
-    const encoded_conn_id: u64 = @as(u64, dst_ip) << 32 | @as(u64, dst_port) << 16 | (handle & 0xFFFF);
+    std.log.err("[UDP_SENDTO] handle={} dst_ip={x} dst_port={} buf_len={} tx_fd={}", .{ handle, dst_ip, dst_port, buf.len, if (sock.tx_eventfd >= 0) sock.tx_eventfd else ipc.app_tx_eventfd });
+
+    const encoded_conn_id: u64 = @as(u64, dst_ip) << 32 | @as(u64, dst_port) << 16 | (@as(u64, sock.local_port) & 0xFFFF);
 
     const buf_ptr_idx = shm.shmAllocBufferWithWatermark(false) orelse return error.WouldBlock;
     const slice = if (shm.g_buffers) |buffers| buffers[buf_ptr_idx * shm.g_buffer_size .. buf_ptr_idx * shm.g_buffer_size + shm.g_buffer_size] else return error.WouldBlock;
@@ -123,6 +128,13 @@ pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8)
     if (!shm.txPush(desc)) {
         shm.shmReleaseBuffer(buf_ptr_idx);
         return error.WouldBlock;
+    }
+
+    const tx_fd = if (sock.tx_eventfd >= 0) sock.tx_eventfd else ipc.app_tx_eventfd;
+    if (tx_fd >= 0) {
+        const val: u64 = 1;
+        _ = std.os.linux.write(tx_fd, @ptrCast(&val), 8);
+        _ = stats.ipc_tx_eventfd_write.fetchAdd(1, .monotonic);
     }
 
     return write_len;
@@ -172,15 +184,6 @@ pub fn recvZc(handle: UdpHandle) !conn.ZcBuffer {
         };
     }
 
-    var desc: ShmDescriptor = undefined;
-    if (shm.poolRxPop(&desc)) {
-        const slice = if (shm.g_buffers) |buffers| buffers[desc.buf_index * shm.g_buffer_size .. desc.buf_index * shm.g_buffer_size + desc.len] else return error.WouldBlock;
-        return conn.ZcBuffer{
-            .data = slice,
-            .handle = @ptrFromInt(@as(usize, desc.buf_index) + 2),
-        };
-    }
-
     return error.WouldBlock;
 }
 
@@ -201,19 +204,6 @@ pub fn recvUdpZc(handle: UdpHandle) !@import("../../traits/socket.zig").UdpDatag
             .local_port = udp_desc.dst_port,
             .lease_handle = @ptrFromInt(@as(usize, udp_desc.slot_id) + 2),
             .gso_size = udp_desc.gso_size,
-        };
-    }
-
-    var desc: ShmDescriptor = undefined;
-    if (shm.poolRxPop(&desc)) {
-        const slice = if (shm.g_buffers) |buffers| buffers[desc.buf_index * shm.g_buffer_size .. desc.buf_index * shm.g_buffer_size + desc.len] else return error.WouldBlock;
-        return .{
-            .data = slice,
-            .remote_ip = 0,
-            .remote_port = 0,
-            .local_port = sock.local_port,
-            .lease_handle = @ptrFromInt(@as(usize, desc.buf_index) + 2),
-            .gso_size = 0,
         };
     }
 
