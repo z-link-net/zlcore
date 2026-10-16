@@ -14,7 +14,7 @@ const PendingRxQueue = struct {
     created_at_ms: i64,
 };
 var pending_rx = std.AutoHashMap(u64, PendingRxQueue).init(std.heap.c_allocator);
-var last_pending_rx_cleanup_ms: i64 = 0;
+var last_pending_rx_cleanup_ms = std.atomic.Value(i64).init(0);
 pub var g_pending_rx_count = std.atomic.Value(usize).init(0);
 
 pub fn appendPendingRx(conn_id: u64, desc: ShmDescriptor) void {
@@ -133,10 +133,11 @@ pub fn cleanupPendingRx() void {
     const now_ms: i64 = @as(i64, @intCast(now_ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(now_ts.nsec)), 1_000_000);
 
     // Only cleanup once per second to avoid lock contention
-    if (now_ms - last_pending_rx_cleanup_ms < 1000) return;
+    const last_ms = last_pending_rx_cleanup_ms.load(.acquire);
+    if (now_ms - last_ms < 1000) return;
 
     pending_rx_mutex.lock();
-    last_pending_rx_cleanup_ms = now_ms;
+    last_pending_rx_cleanup_ms.store(now_ms, .release);
     var it = pending_rx.iterator();
     var to_remove = std.ArrayList(u64).empty;
     defer to_remove.deinit(std.heap.c_allocator);

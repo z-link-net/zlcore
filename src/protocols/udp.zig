@@ -74,3 +74,10 @@ pub inline fn setThreadWorkerId(wid: u16) void {
     }
 }
 
+/// 设置当前线程的 Worker ID 及总 Worker 数量（用于分片步长映射）
+pub inline fn setThreadWorkerInfo(wid: u16, count: u16) void {
+    if (comptime @hasDecl(backend_socket, "setThreadWorkerInfo")) {
+        backend_socket.setThreadWorkerInfo(wid, count);
+    }
+}
+

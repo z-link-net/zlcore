@@ -11,6 +11,7 @@ const ffi = @import("ffi.zig");
 const socket_traits = @import("../../traits/socket.zig");
 const shm = @import("shm.zig");
 const transfer = @import("transfer.zig");
+const pending_rx = @import("pending_rx.zig");
 
 const SocketEvent = socket_traits.SocketEvent;
 
@@ -217,6 +218,9 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     ws.mutex.unlock();
 
     close_queue.flushPendingCloses();
+    if (pending_rx.g_pending_rx_count.load(.acquire) > 0) {
+        pending_rx.cleanupPendingRx();
+    }
 
     if (local_len > 0) {
         _ = stats.globalStageStats().completion_send_ready_calls.fetchAdd(@intCast(local_len), .monotonic);
@@ -227,6 +231,9 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
 
 pub fn driveOnce() !usize {
     close_queue.flushPendingCloses();
+    if (pending_rx.g_pending_rx_count.load(.acquire) > 0) {
+        pending_rx.cleanupPendingRx();
+    }
     if (runtime.isReady()) return 0;
     if (ffi.__zlstack_runtime_ready()) {
         return ffi.zlstack_drive_once();

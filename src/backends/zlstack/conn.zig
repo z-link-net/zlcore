@@ -3,6 +3,7 @@ const zabi = @import("zlstack_abi");
 const Mutex = @import("../../utils/mutex.zig").Mutex;
 const runtime = @import("runtime.zig");
 const worker_epoll = @import("worker_epoll.zig");
+const shm = @import("shm.zig");
 
 const ShmDescriptor = zabi.ipc.ShmDescriptor;
 
@@ -145,9 +146,21 @@ pub inline fn allocConn() !*Connection {
 
 /// 释放连接对象：回收进池（保留容量不销毁 —— 保证 Local Conn Cache 指针安全与零分配复用）。
 pub inline fn releaseConn(c: *Connection) void {
+    if (c.partial_desc) |pd| {
+        if (pd.buf_index != 0) {
+            shm.shmReleaseBuffer(pd.buf_index);
+        }
+        c.partial_desc = null;
+    }
+    while (c.rx_head < c.rx_descs.items.len) {
+        const desc = c.rx_descs.items[c.rx_head];
+        c.rx_head += 1;
+        if (desc.buf_index != 0) {
+            shm.shmReleaseBuffer(desc.buf_index);
+        }
+    }
     c.rx_descs.clearRetainingCapacity();
     c.rx_head = 0;
-    c.partial_desc = null;
     connPoolPut(c);
 }
 

@@ -91,6 +91,7 @@ pub const udpRecv = udp.udpRecv;
 pub const recvZc = udp.recvZc;
 pub const recvUdpZc = udp.recvUdpZc;
 pub const setThreadWorkerId = shm.setThreadWorkerId;
+pub const setThreadWorkerInfo = shm.setThreadWorkerInfo;
 
 // Routing / ownership (conn)
 pub const setConnWorker = conn.setConnWorker;

@@ -73,18 +73,15 @@ pub fn udpOpen(local_port: u16) !UdpHandle {
         try udp_sockets.put(resp.listener_id, sock);
     }
 
-    const c = std.heap.c_allocator.create(conn.Connection) catch unreachable;
-    c.* = .{
-        .conn_id = resp.listener_id,
-        .state = .bound,
-        .rx_eventfd = -1,
-        .tx_eventfd = -1,
-        .partial_desc = null,
-        .rx_descs = std.ArrayList(ShmDescriptor).initCapacity(std.heap.c_allocator, 0) catch unreachable,
-        .mutex = .{},
-        .ipc_owned = true,
-    };
-    try conn.putConn(resp.listener_id, c);
+    const c = try conn.allocConn();
+    c.conn_id = resp.listener_id;
+    c.state = .bound;
+    c.rx_eventfd = -1;
+    c.tx_eventfd = -1;
+    c.partial_desc = null;
+    c.mutex = .{};
+    c.ipc_owned = true;
+    try conn.putConnCached(resp.listener_id, c);
 
     return resp.listener_id;
 }
@@ -98,18 +95,24 @@ pub fn udpClose(handle: UdpHandle) !void {
     udp_mutex.unlock();
 
     const sock = kv.value;
-    sock.mutex.lock();
-    defer sock.mutex.unlock();
+    defer std.heap.c_allocator.destroy(sock);
 
-    if (sock.rx_eventfd >= 0) {
-        _ = std.os.linux.close(sock.rx_eventfd);
+    sock.mutex.lock();
+    sock.state = .closed;
+    const rx_fd = sock.rx_eventfd;
+    const tx_fd = sock.tx_eventfd;
+    sock.rx_eventfd = -1;
+    sock.tx_eventfd = -1;
+    sock.mutex.unlock();
+
+    if (rx_fd >= 0) {
+        _ = std.os.linux.close(rx_fd);
+    }
+    if (tx_fd >= 0 and tx_fd != ipc.app_tx_eventfd) {
+        _ = std.os.linux.close(tx_fd);
     }
 
-    try transfer.close(handle);
-
-    _ = conn.removeConn(handle);
-
-    std.heap.c_allocator.destroy(sock);
+    transfer.close(handle) catch {};
 }
 
 pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8) !usize {

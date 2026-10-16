@@ -617,9 +617,24 @@ pub fn poolRxPop(out_desc: *ShmDescriptor) bool {
 }
 
 pub threadlocal var tl_worker_id: ?u16 = null;
+pub threadlocal var tl_worker_count: u16 = 0;
 
 pub fn setThreadWorkerId(wid: u16) void {
     tl_worker_id = wid;
+    if (tl_worker_count == 0) {
+        if (std.c.getenv("ZLWEBSERVER_WORKERS")) |w_str| {
+            tl_worker_count = std.fmt.parseInt(u16, std.mem.span(w_str), 10) catch 1;
+        } else if (std.c.getenv("ZLSTACK_WORKERS")) |w_str| {
+            tl_worker_count = std.fmt.parseInt(u16, std.mem.span(w_str), 10) catch 1;
+        } else {
+            tl_worker_count = 1;
+        }
+    }
+}
+
+pub fn setThreadWorkerInfo(wid: u16, count: u16) void {
+    tl_worker_id = wid;
+    tl_worker_count = if (count > 0) count else 1;
 }
 
 pub fn poolUdpRxPopBatch(caller_worker_id: ?u16, out_descs: []zabi.shm_pool.ShmUdpDesc) usize {
@@ -629,13 +644,12 @@ pub fn poolUdpRxPopBatch(caller_worker_id: ?u16, out_descs: []zabi.shm_pool.ShmU
     const sub_cap = header.udp_sub_ring_capacity;
     const sub_mask = header.udp_sub_ring_mask;
     const wid_opt = caller_worker_id orelse tl_worker_id;
+    const stride: usize = if (wid_opt != null and tl_worker_count > 0) tl_worker_count else 1;
     const start_shard = if (wid_opt) |wid| (wid % zabi.shm_pool.MAX_SHM_SHARDS) else 0;
 
     var total_popped: usize = 0;
-    var step: usize = 0;
-    const max_steps: usize = if (wid_opt != null) 1 else zabi.shm_pool.MAX_SHM_SHARDS;
-    while (step < max_steps and total_popped < out_descs.len) : (step += 1) {
-        const s = (start_shard + step) % zabi.shm_pool.MAX_SHM_SHARDS;
+    var s = start_shard;
+    while (s < zabi.shm_pool.MAX_SHM_SHARDS and total_popped < out_descs.len) : (s += stride) {
         const sub_ring = &header.udp_rx_sub_rings[s];
 
         if (sub_ring.drain_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null) {
