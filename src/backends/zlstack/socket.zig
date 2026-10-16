@@ -90,6 +90,7 @@ pub const udpSendTo = udp.udpSendTo;
 pub const udpRecv = udp.udpRecv;
 pub const recvZc = udp.recvZc;
 pub const recvUdpZc = udp.recvUdpZc;
+pub const setThreadWorkerId = shm.setThreadWorkerId;
 
 // Routing / ownership (conn)
 pub const setConnWorker = conn.setConnWorker;

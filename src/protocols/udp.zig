@@ -67,3 +67,10 @@ pub inline fn recvDatagramZc(handle: Handle) !UdpDatagramView {
     return try backend_socket.recvUdpZc(handle);
 }
 
+/// 设置当前线程的 Worker ID（用于 SHM UDP 接收分片 1:1 亲和性）
+pub inline fn setThreadWorkerId(wid: u16) void {
+    if (comptime @hasDecl(backend_socket, "setThreadWorkerId")) {
+        backend_socket.setThreadWorkerId(wid);
+    }
+}
+

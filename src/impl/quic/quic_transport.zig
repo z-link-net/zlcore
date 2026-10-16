@@ -73,6 +73,12 @@ pub const QuicTransportProvider = struct {
         };
     }
 
+    fn releaseBufferHandle(handle: ?*anyopaque) void {
+        if (handle) |h| {
+            udp_api.releaseZcBuffer(h);
+        }
+    }
+
     fn recvDatagram(ptr: *anyopaque, handle: tp.UdpHandle) anyerror!tp.UdpDatagram {
         _ = ptr;
         const dgram = try udp_api.recvDatagramZc(handle);
@@ -82,6 +88,7 @@ pub const QuicTransportProvider = struct {
             .remote_port = dgram.remote_port,
             .local_port = dgram.local_port,
             .lease_handle = dgram.lease_handle,
+            .release_fn = releaseBufferHandle,
         };
     }
 

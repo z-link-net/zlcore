@@ -49,6 +49,18 @@ pub fn udpOpen(local_port: u16) !UdpHandle {
 
     runtime.lockControlMutex("udpOpen");
     defer runtime.control_mutex.unlock();
+
+    {
+        udp_mutex.lock();
+        defer udp_mutex.unlock();
+        var it = udp_sockets.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.*.local_port == local_port) {
+                return entry.key_ptr.*;
+            }
+        }
+    }
+
     const req = BindPortReq{ .port = local_port };
     const resp = try ipc_client.issueIpcCommand(ipc.uds_fd, BindPortResp, .bind_udp_port, req, null, null);
 
@@ -103,12 +115,9 @@ pub fn udpClose(handle: UdpHandle) !void {
 pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8) !usize {
     const sock = udp_sockets.get(handle) orelse return error.BadFd;
 
-    sock.mutex.lock();
-    defer sock.mutex.unlock();
-
     if (sock.state != .bound) return error.ConnectionClosed;
 
-    std.log.err("[UDP_SENDTO] handle={} dst_ip={x} dst_port={} buf_len={} tx_fd={}", .{ handle, dst_ip, dst_port, buf.len, if (sock.tx_eventfd >= 0) sock.tx_eventfd else ipc.app_tx_eventfd });
+    std.log.debug("[UDP_SENDTO] handle={} dst_ip={x} dst_port={} buf_len={} tx_fd={}", .{ handle, dst_ip, dst_port, buf.len, if (sock.tx_eventfd >= 0) sock.tx_eventfd else ipc.app_tx_eventfd });
 
     const encoded_conn_id: u64 = @as(u64, dst_ip) << 32 | @as(u64, dst_port) << 16 | (@as(u64, sock.local_port) & 0xFFFF);
 
@@ -188,10 +197,7 @@ pub fn recvZc(handle: UdpHandle) !conn.ZcBuffer {
 }
 
 pub fn recvUdpZc(handle: UdpHandle) !@import("../../traits/socket.zig").UdpDatagramView {
-    const sock = udp_sockets.get(handle) orelse return error.BadFd;
-
-    sock.mutex.lock();
-    defer sock.mutex.unlock();
+    _ = udp_sockets.get(handle) orelse return error.BadFd;
 
     var udp_desc: zabi.shm_pool.ShmUdpDesc = undefined;
     if (shm.poolUdpRxPop(&udp_desc)) {

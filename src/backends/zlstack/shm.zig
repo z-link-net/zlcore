@@ -616,17 +616,25 @@ pub fn poolRxPop(out_desc: *ShmDescriptor) bool {
     return false;
 }
 
+pub threadlocal var tl_worker_id: ?u16 = null;
+
+pub fn setThreadWorkerId(wid: u16) void {
+    tl_worker_id = wid;
+}
+
 pub fn poolUdpRxPopBatch(caller_worker_id: ?u16, out_descs: []zabi.shm_pool.ShmUdpDesc) usize {
     if (out_descs.len == 0 or g_udp_rx_ring == null or g_pool_header == null) return 0;
     const ring = g_udp_rx_ring.?;
     const header = g_pool_header.?;
     const sub_cap = header.udp_sub_ring_capacity;
     const sub_mask = header.udp_sub_ring_mask;
-    const start_shard = if (caller_worker_id) |wid| (wid % zabi.shm_pool.MAX_SHM_SHARDS) else 0;
+    const wid_opt = caller_worker_id orelse tl_worker_id;
+    const start_shard = if (wid_opt) |wid| (wid % zabi.shm_pool.MAX_SHM_SHARDS) else 0;
 
     var total_popped: usize = 0;
     var step: usize = 0;
-    while (step < zabi.shm_pool.MAX_SHM_SHARDS and total_popped < out_descs.len) : (step += 1) {
+    const max_steps: usize = if (wid_opt != null) 1 else zabi.shm_pool.MAX_SHM_SHARDS;
+    while (step < max_steps and total_popped < out_descs.len) : (step += 1) {
         const s = (start_shard + step) % zabi.shm_pool.MAX_SHM_SHARDS;
         const sub_ring = &header.udp_rx_sub_rings[s];
 
@@ -639,7 +647,13 @@ pub fn poolUdpRxPopBatch(caller_worker_id: ?u16, out_descs: []zabi.shm_pool.ShmU
         const w = sub_ring.write_index.load(.acquire);
         if (r == w) continue;
 
-        const available = @as(usize, @intCast(w -% r));
+        const diff = w -% r;
+        if (diff > sub_cap) {
+            sub_ring.read_index.store(w, .release);
+            continue;
+        }
+
+        const available = @as(usize, @intCast(diff));
         const to_pop = @min(out_descs.len - total_popped, available);
 
         var i: usize = 0;
@@ -655,7 +669,7 @@ pub fn poolUdpRxPopBatch(caller_worker_id: ?u16, out_descs: []zabi.shm_pool.ShmU
 
 pub fn poolUdpRxPop(out_desc: *zabi.shm_pool.ShmUdpDesc) bool {
     var buf: [1]zabi.shm_pool.ShmUdpDesc = undefined;
-    if (poolUdpRxPopBatch(null, &buf) > 0) {
+    if (poolUdpRxPopBatch(tl_worker_id, &buf) > 0) {
         out_desc.* = buf[0];
         return true;
     }

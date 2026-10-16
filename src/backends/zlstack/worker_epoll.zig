@@ -98,8 +98,9 @@ pub fn registerAppRxEventfdInWorkerEpolls() void {
     for (0..needed) |i| {
         const ws = &g_worker_states[i];
         if (ws.epoll_fd < 0) continue;
+        const flags: u32 = if (i < 4) 0 else EPOLLEXCLUSIVE;
         var event = std.os.linux.epoll_event{
-            .events = std.os.linux.EPOLL.IN | EPOLLEXCLUSIVE,
+            .events = std.os.linux.EPOLL.IN | flags,
             .data = .{ .fd = ipc.app_rx_eventfd },
         };
         _ = std.os.linux.syscall4(
