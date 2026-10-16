@@ -545,7 +545,7 @@ pub const MlKem768 = struct {
     pub const ciphertext_length = 1088;
     pub const shared_secret_length = 32;
 
-    const MlKem = crypto.kem.ml_kem.nist.MLKem768;
+    const MlKem = crypto.kem.ml_kem.MLKem768;
 
     pub fn generateDeterministic(seed: [64]u8) !struct {
         public_key: [public_key_length]u8,

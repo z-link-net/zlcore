@@ -49,7 +49,7 @@
 ## 🛠️ 构建与测试
 
 ### 环境要求
-- [Zig](https://ziglang.org/) `0.16.0-dev`
+- [Zig](https://ziglang.org/) `0.16.0`
 
 ### 构建
 ```bash

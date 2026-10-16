@@ -210,10 +210,20 @@ pub const HandshakeKeys = struct {
     cipher_suite: CipherSuite = .aes_128_gcm_sha256,
     negotiated_alpn: AlpnProtocol = .none,
 
+    // 协商选择的密钥交换 NamedGroup (例如 0x001d = X25519, 0x11ec = X25519MLKEM768, 0x6399 = X25519Kyber768Draft00)
+    negotiated_group: u16 = 0x001d,
+
     // ECDHE
     server_x25519_secret: [32]u8 = [_]u8{0} ** 32,
     server_x25519_public: [32]u8 = [_]u8{0} ** 32,
     client_x25519_pubkey: [32]u8 = [_]u8{0} ** 32,
+
+    // 后量子 ML-KEM-768 (PQC Hybrid)
+    is_pqc_hybrid: bool = false,
+    client_mlkem_pubkey: [sm.MlKem768.public_key_length]u8 = [_]u8{0} ** sm.MlKem768.public_key_length,
+    server_mlkem_ciphertext: [sm.MlKem768.ciphertext_length]u8 = [_]u8{0} ** sm.MlKem768.ciphertext_length,
+    mlkem_shared_secret: [sm.MlKem768.shared_secret_length]u8 = [_]u8{0} ** sm.MlKem768.shared_secret_length,
+
     shared_secret: [32]u8 = [_]u8{0} ** 32,
 
     // 握手密钥
@@ -309,6 +319,8 @@ pub fn processClientHello(keys: *HandshakeKeys, data: []const u8) !void {
                 matched_suite = .chacha20_poly1305_sha256;
             } else if (suite_code == @intFromEnum(CipherSuite.sm4_gcm_sm3)) {
                 matched_suite = .sm4_gcm_sm3;
+            } else if (suite_code == @intFromEnum(CipherSuite.mlkem768_x25519_sha256)) {
+                matched_suite = .mlkem768_x25519_sha256;
             }
         }
     }
@@ -342,7 +354,23 @@ pub fn processClientHello(keys: *HandshakeKeys, data: []const u8) !void {
 
     // 计算 shared_secret
     if (!allZeros(&keys.client_x25519_pubkey)) {
-        keys.shared_secret = crypto.dh.X25519.scalarmult(server_kp.secret_key, keys.client_x25519_pubkey) catch [_]u8{0} ** 32;
+        const x25519_ss = crypto.dh.X25519.scalarmult(server_kp.secret_key, keys.client_x25519_pubkey) catch [_]u8{0} ** 32;
+        if (keys.is_pqc_hybrid and !allZeros(&keys.client_mlkem_pubkey)) {
+            var kem_seed: [32]u8 = undefined;
+            const kr = std.os.linux.getrandom(&kem_seed, kem_seed.len, 0);
+            if (std.os.linux.errno(kr) != .SUCCESS) return error.RandomFailed;
+            const kem_res = try sm.MlKem768.encapsDeterministic(&keys.client_mlkem_pubkey, kem_seed);
+            keys.server_mlkem_ciphertext = kem_res.ciphertext;
+            keys.mlkem_shared_secret = kem_res.shared_secret;
+
+            // 混合共享密钥计算 (IETF PQC draft combiner: Sha256(mlkem_ss || x25519_ss))
+            var hybrid_input: [32 + 32]u8 = undefined;
+            @memcpy(hybrid_input[0..32], &keys.mlkem_shared_secret);
+            @memcpy(hybrid_input[32..64], &x25519_ss);
+            Sha256.hash(&hybrid_input, &keys.shared_secret, .{});
+        } else {
+            keys.shared_secret = x25519_ss;
+        }
     }
 }
 
@@ -375,8 +403,17 @@ fn extractKeyShare(keys: *HandshakeKeys, extensions: []const u8) void {
                 const key_len = std.mem.readInt(u16, ext_data[ks_pos + 2 ..][0..2], .big);
                 ks_pos += 4;
                 if (ks_pos + key_len > ext_data.len) break;
-                if (group == 0x001d and key_len == 32) { // x25519
-                    @memcpy(&keys.client_x25519_pubkey, ext_data[ks_pos .. ks_pos + 32]);
+                if ((group == 0x11ec or group == 0x6399) and key_len == sm.MlKem768.public_key_length + 32) {
+                    // 后量子 X25519MLKEM768 混合密钥交换 (1184 bytes ML-KEM PK + 32 bytes X25519 PK)
+                    keys.is_pqc_hybrid = true;
+                    keys.negotiated_group = group;
+                    @memcpy(&keys.client_mlkem_pubkey, ext_data[ks_pos .. ks_pos + sm.MlKem768.public_key_length]);
+                    @memcpy(&keys.client_x25519_pubkey, ext_data[ks_pos + sm.MlKem768.public_key_length .. ks_pos + sm.MlKem768.public_key_length + 32]);
+                } else if (group == 0x001d and key_len == 32) { // x25519
+                    if (!keys.is_pqc_hybrid) {
+                        @memcpy(&keys.client_x25519_pubkey, ext_data[ks_pos .. ks_pos + 32]);
+                        keys.negotiated_group = 0x001d;
+                    }
                 }
                 ks_pos += key_len;
             }
@@ -471,17 +508,32 @@ pub fn buildServerHelloResponse(keys: *HandshakeKeys, out: []u8) !usize {
     std.mem.writeInt(u16, out[tx_p..][0..2], 0x0304, .big);
     tx_p += 2;
 
-    // key_share (0x0033) -> X25519 (0x001d), 32 bytes
+    // key_share (0x0033)
     std.mem.writeInt(u16, out[tx_p..][0..2], 0x0033, .big);
     tx_p += 2;
-    std.mem.writeInt(u16, out[tx_p..][0..2], 4 + 32, .big);
-    tx_p += 2;
-    std.mem.writeInt(u16, out[tx_p..][0..2], 0x001d, .big);
-    tx_p += 2;
-    std.mem.writeInt(u16, out[tx_p..][0..2], 32, .big);
-    tx_p += 2;
-    @memcpy(out[tx_p..][0..32], &keys.server_x25519_public);
-    tx_p += 32;
+    if (keys.is_pqc_hybrid) {
+        // PQC 混合组: group (2) + key_len (2) + mlkem_ct (1088) + x25519_pk (32) = 1124 bytes
+        const key_share_len: u16 = sm.MlKem768.ciphertext_length + 32;
+        std.mem.writeInt(u16, out[tx_p..][0..2], 4 + key_share_len, .big);
+        tx_p += 2;
+        std.mem.writeInt(u16, out[tx_p..][0..2], keys.negotiated_group, .big);
+        tx_p += 2;
+        std.mem.writeInt(u16, out[tx_p..][0..2], key_share_len, .big);
+        tx_p += 2;
+        @memcpy(out[tx_p..][0..sm.MlKem768.ciphertext_length], &keys.server_mlkem_ciphertext);
+        tx_p += sm.MlKem768.ciphertext_length;
+        @memcpy(out[tx_p..][0..32], &keys.server_x25519_public);
+        tx_p += 32;
+    } else {
+        std.mem.writeInt(u16, out[tx_p..][0..2], 4 + 32, .big);
+        tx_p += 2;
+        std.mem.writeInt(u16, out[tx_p..][0..2], 0x001d, .big);
+        tx_p += 2;
+        std.mem.writeInt(u16, out[tx_p..][0..2], 32, .big);
+        tx_p += 2;
+        @memcpy(out[tx_p..][0..32], &keys.server_x25519_public);
+        tx_p += 32;
+    }
 
     const sh_ext_len = tx_p - sh_ext_start;
     std.mem.writeInt(u16, out[sh_ext_len_pos..][0..2], @intCast(sh_ext_len), .big);
@@ -975,4 +1027,123 @@ test "TLS 1.3 ALPN negotiation h2 and http/1.1" {
     var resp_buf: [4096]u8 = undefined;
     const resp_len = try buildServerHelloResponse(&keys, &resp_buf);
     try std.testing.expect(resp_len > 0);
+}
+
+test "TLS 1.3 Post-Quantum Cryptography (ML-KEM-768 + X25519 hybrid) handshake and key derivation" {
+    const testing = std.testing;
+
+    // 1. 客户端生成后量子 ML-KEM-768 密钥对与 X25519 密钥对
+    const client_mlkem_seed: [64]u8 = [_]u8{0x5a} ** 64;
+    const client_mlkem_kp = try sm.MlKem768.generateDeterministic(client_mlkem_seed);
+
+    const client_x25519_seed: [32]u8 = [_]u8{0x3c} ** 32;
+    const client_x25519_kp = try crypto.dh.X25519.KeyPair.generateDeterministic(client_x25519_seed);
+
+    // 2. 构造客户端 ClientHello (携带 0x11ec X25519MLKEM768 混合组 key_share)
+    var ch_buf: [2048]u8 = undefined;
+    ch_buf[0] = 0x01; // ClientHello
+    ch_buf[4] = 0x03; // legacy_version TLS 1.2
+    ch_buf[5] = 0x03;
+    @memset(ch_buf[6..38], 0x88); // random
+    ch_buf[38] = 0; // session id len
+
+    // Cipher suites: 提供 mlkem768_x25519_sha256 (0xCCA8) 和 aes_128_gcm_sha256 (0x1301)
+    std.mem.writeInt(u16, ch_buf[39..41][0..2], 4, .big);
+    std.mem.writeInt(u16, ch_buf[41..43][0..2], 0xCCA8, .big);
+    std.mem.writeInt(u16, ch_buf[43..45][0..2], 0x1301, .big);
+    ch_buf[45] = 1; // comp len
+    ch_buf[46] = 0;
+
+    var pos: usize = 49;
+    const ext_start = pos;
+
+    // supported_versions (0x002b) -> TLS 1.3 (0x0304)
+    std.mem.writeInt(u16, ch_buf[pos..][0..2], 0x002b, .big);
+    pos += 2;
+    std.mem.writeInt(u16, ch_buf[pos..][0..2], 3, .big);
+    pos += 2;
+    ch_buf[pos] = 2;
+    pos += 1;
+    std.mem.writeInt(u16, ch_buf[pos..][0..2], 0x0304, .big);
+    pos += 2;
+
+    // key_share 扩展 (0x0033)
+    // group: 0x11ec (X25519MLKEM768), key_len: 1184 + 32 = 1216
+    const pqc_key_len: u16 = sm.MlKem768.public_key_length + 32;
+    std.mem.writeInt(u16, ch_buf[pos..][0..2], 0x0033, .big);
+    pos += 2;
+    std.mem.writeInt(u16, ch_buf[pos..][0..2], 2 + 2 + 2 + pqc_key_len, .big); // ext len
+    pos += 2;
+    std.mem.writeInt(u16, ch_buf[pos..][0..2], 2 + 2 + pqc_key_len, .big); // shares len
+    pos += 2;
+    std.mem.writeInt(u16, ch_buf[pos..][0..2], 0x11ec, .big); // NamedGroup X25519MLKEM768
+    pos += 2;
+    std.mem.writeInt(u16, ch_buf[pos..][0..2], pqc_key_len, .big);
+    pos += 2;
+    @memcpy(ch_buf[pos..][0..sm.MlKem768.public_key_length], &client_mlkem_kp.public_key);
+    pos += sm.MlKem768.public_key_length;
+    @memcpy(ch_buf[pos..][0..32], &client_x25519_kp.public_key);
+    pos += 32;
+
+    // extensions length
+    std.mem.writeInt(u16, ch_buf[47..49][0..2], @intCast(pos - ext_start), .big);
+    const body_len = pos - 4;
+    ch_buf[1] = @intCast((body_len >> 16) & 0xFF);
+    ch_buf[2] = @intCast((body_len >> 8) & 0xFF);
+    ch_buf[3] = @intCast(body_len & 0xFF);
+
+    // 3. 服务端配置后量子套件并解析 ClientHello
+    var server_keys: HandshakeKeys = .{
+        .cipher_suite = .mlkem768_x25519_sha256,
+    };
+    try processClientHello(&server_keys, ch_buf[0..pos]);
+
+    // 验证握手协商为后量子混合模式
+    try testing.expect(server_keys.is_pqc_hybrid);
+    try testing.expectEqual(@as(u16, 0x11ec), server_keys.negotiated_group);
+    try testing.expectEqual(CipherSuite.mlkem768_x25519_sha256, server_keys.cipher_suite);
+    try testing.expect(!allZeros(&server_keys.server_mlkem_ciphertext));
+    try testing.expect(!allZeros(&server_keys.shared_secret));
+
+    // 4. 服务端生成 ServerHello 响应
+    var resp_buf: [4096]u8 = undefined;
+    const resp_len = try buildServerHelloResponse(&server_keys, &resp_buf);
+    try testing.expect(resp_len > 0);
+
+    // 5. 模拟客户端接收 ServerHello 并使用后量子私钥解密共享秘密
+    const client_decaps_mlkem_ss = try sm.MlKem768.decaps(&client_mlkem_kp.secret_key, &server_keys.server_mlkem_ciphertext);
+    const client_calc_x25519_ss = try crypto.dh.X25519.scalarmult(client_x25519_kp.secret_key, server_keys.server_x25519_public);
+
+    var client_hybrid_input: [64]u8 = undefined;
+    @memcpy(client_hybrid_input[0..32], &client_decaps_mlkem_ss);
+    @memcpy(client_hybrid_input[32..64], &client_calc_x25519_ss);
+    var client_shared_secret: [32]u8 = undefined;
+    Sha256.hash(&client_hybrid_input, &client_shared_secret, .{});
+
+    // 关键断言：客户端使用 ML-KEM-768 解封装和 X25519 算出的混合密钥与服务端 100% 相同！
+    try testing.expectEqualSlices(u8, &server_keys.shared_secret, &client_shared_secret);
+
+    // 6. 测试应用数据使用后量子协商出的密钥进行加解密往返
+    const test_payload = "POST-QUANTUM RESISTANT HTTP/1.1 200 OK";
+    var ct_buf: [256]u8 = undefined;
+    var pt_buf: [256]u8 = undefined;
+
+    const ct_len = try record.encryptRecord(
+        server_keys.cipher_suite,
+        &server_keys.app_tx_key,
+        &server_keys.app_tx_iv,
+        0,
+        test_payload,
+        &ct_buf,
+        0,
+    );
+    const decrypted = try record.decryptRecord(
+        server_keys.cipher_suite,
+        &server_keys.app_tx_key,
+        &server_keys.app_tx_iv,
+        0,
+        ct_buf[0..ct_len],
+        &pt_buf,
+    );
+    try testing.expectEqualStrings(test_payload, decrypted);
 }
