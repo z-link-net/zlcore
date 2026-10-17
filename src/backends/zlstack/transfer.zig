@@ -19,6 +19,25 @@ threadlocal var tl_fd_count: usize = 0;
 
 pub const TX_NOTIFY_BATCH_THRESHOLD: usize = 64;
 
+pub fn notifyTxFd(tx_fd: i32) void {
+    if (tx_fd < 0) return;
+    var exists = false;
+    for (tl_unique_fds[0..tl_fd_count]) |existing| {
+        if (existing == tx_fd) {
+            exists = true;
+            break;
+        }
+    }
+    if (!exists and tl_fd_count < tl_unique_fds.len) {
+        tl_unique_fds[tl_fd_count] = tx_fd;
+        tl_fd_count += 1;
+    }
+    tl_pending_tx_notifies += 1;
+    if (tl_pending_tx_notifies >= TX_NOTIFY_BATCH_THRESHOLD) {
+        flushPendingTxNotify();
+    }
+}
+
 pub fn flushPendingTxNotify() void {
     if (tl_pending_tx_notifies > 0 and tl_fd_count > 0) {
         const val: u64 = 1;

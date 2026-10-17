@@ -147,7 +147,8 @@ pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8)
         .flags = ShmDescriptor.FLAG_UDP,
     };
 
-    if (!shm.txPush(desc)) {
+    const push_res = shm.txPushWithStatus(desc);
+    if (!push_res.ok) {
         std.log.err("[UDP_SENDTO_ERR] txPush returned false!", .{});
         shm.shmReleaseBuffer(buf_ptr_idx);
         return error.WouldBlock;
@@ -155,15 +156,7 @@ pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8)
 
     const tx_fd = if (sock.tx_eventfd >= 0) sock.tx_eventfd else ipc.app_tx_eventfd;
     if (tx_fd >= 0) {
-        const val: u64 = 1;
-        const w_rc = std.os.linux.write(tx_fd, @ptrCast(&val), 8);
-        const w_err = std.os.linux.errno(w_rc);
-        if (w_err != .SUCCESS) {
-            std.log.err("[UDP_SENDTO_ERR] write to tx_fd={} failed: {any}", .{ tx_fd, w_err });
-        }
-        _ = stats.ipc_tx_eventfd_write.fetchAdd(1, .monotonic);
-    } else {
-        std.log.err("[UDP_SENDTO_ERR] no valid tx_fd! sock.tx_eventfd={} ipc.app_tx_eventfd={}", .{ sock.tx_eventfd, ipc.app_tx_eventfd });
+        transfer.notifyTxFd(tx_fd);
     }
 
     return write_len;
