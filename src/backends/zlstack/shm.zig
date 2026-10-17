@@ -637,6 +637,26 @@ pub fn setThreadWorkerInfo(wid: u16, count: u16) void {
     tl_worker_count = if (count > 0) count else 1;
 }
 
+pub fn udpSubRingHasPending(shard_index: usize) bool {
+    if (g_udp_rx_ring == null or g_pool_header == null) return false;
+    if (shard_index >= zabi.shm_pool.MAX_SHM_SHARDS) return false;
+    const sub_ring = &g_pool_header.?.udp_rx_sub_rings[shard_index];
+    const r = sub_ring.read_index.load(.monotonic);
+    const w = sub_ring.write_index.load(.acquire);
+    return r != w;
+}
+
+pub fn udpAnySubRingHasPending() bool {
+    if (g_udp_rx_ring == null or g_pool_header == null) return false;
+    for (0..zabi.shm_pool.MAX_SHM_SHARDS) |s| {
+        const sub_ring = &g_pool_header.?.udp_rx_sub_rings[s];
+        const r = sub_ring.read_index.load(.monotonic);
+        const w = sub_ring.write_index.load(.acquire);
+        if (r != w) return true;
+    }
+    return false;
+}
+
 pub fn poolUdpRxPopBatch(caller_worker_id: ?u16, out_descs: []zabi.shm_pool.ShmUdpDesc) usize {
     if (out_descs.len == 0 or g_udp_rx_ring == null or g_pool_header == null) return 0;
     const ring = g_udp_rx_ring.?;
@@ -644,39 +664,79 @@ pub fn poolUdpRxPopBatch(caller_worker_id: ?u16, out_descs: []zabi.shm_pool.ShmU
     const sub_cap = header.udp_sub_ring_capacity;
     const sub_mask = header.udp_sub_ring_mask;
     const wid_opt = caller_worker_id orelse tl_worker_id;
-    const stride: usize = if (wid_opt != null and tl_worker_count > 0) tl_worker_count else 1;
-    const start_shard = if (wid_opt) |wid| (wid % zabi.shm_pool.MAX_SHM_SHARDS) else 0;
 
     var total_popped: usize = 0;
-    var s = start_shard;
-    while (s < zabi.shm_pool.MAX_SHM_SHARDS and total_popped < out_descs.len) : (s += stride) {
-        const sub_ring = &header.udp_rx_sub_rings[s];
+    if (wid_opt) |wid| {
+        const worker_count = if (tl_worker_count > 0) tl_worker_count else 1;
+        var s: usize = 0;
+        while (s < zabi.shm_pool.MAX_SHM_SHARDS and total_popped < out_descs.len) : (s += 1) {
+            if (worker_count >= zabi.shm_pool.MAX_SHM_SHARDS) {
+                if (s != (wid % zabi.shm_pool.MAX_SHM_SHARDS)) continue;
+            } else {
+                if ((s % worker_count) != (wid % worker_count)) continue;
+            }
 
-        if (sub_ring.drain_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null) {
-            continue;
+            const sub_ring = &header.udp_rx_sub_rings[s];
+            if (sub_ring.drain_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null) {
+                continue;
+            }
+
+            const r = sub_ring.read_index.load(.monotonic);
+            const w = sub_ring.write_index.load(.acquire);
+            if (r == w) {
+                sub_ring.drain_lock.store(false, .release);
+                continue;
+            }
+
+            const diff = w -% r;
+            if (diff > sub_cap) {
+                sub_ring.read_index.store(w, .release);
+                sub_ring.drain_lock.store(false, .release);
+                continue;
+            }
+
+            const available = @as(usize, @intCast(diff));
+            const to_pop = @min(out_descs.len - total_popped, available);
+
+            var i: usize = 0;
+            while (i < to_pop) : (i += 1) {
+                const slot_idx = s * sub_cap + ((r + i) & sub_mask);
+                out_descs[total_popped + i] = ring[slot_idx];
+            }
+            sub_ring.read_index.store(r + to_pop, .release);
+            sub_ring.drain_lock.store(false, .release);
+            total_popped += to_pop;
         }
-        defer sub_ring.drain_lock.store(false, .release);
-
-        const r = sub_ring.read_index.load(.monotonic);
-        const w = sub_ring.write_index.load(.acquire);
-        if (r == w) continue;
-
-        const diff = w -% r;
-        if (diff > sub_cap) {
-            sub_ring.read_index.store(w, .release);
-            continue;
+    } else {
+        var s: usize = 0;
+        while (s < zabi.shm_pool.MAX_SHM_SHARDS and total_popped < out_descs.len) : (s += 1) {
+            const sub_ring = &header.udp_rx_sub_rings[s];
+            if (sub_ring.drain_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null) {
+                continue;
+            }
+            const r = sub_ring.read_index.load(.monotonic);
+            const w = sub_ring.write_index.load(.acquire);
+            if (r == w) {
+                sub_ring.drain_lock.store(false, .release);
+                continue;
+            }
+            const diff = w -% r;
+            if (diff > sub_cap) {
+                sub_ring.read_index.store(w, .release);
+                sub_ring.drain_lock.store(false, .release);
+                continue;
+            }
+            const available = @as(usize, @intCast(diff));
+            const to_pop = @min(out_descs.len - total_popped, available);
+            var i: usize = 0;
+            while (i < to_pop) : (i += 1) {
+                const slot_idx = s * sub_cap + ((r + i) & sub_mask);
+                out_descs[total_popped + i] = ring[slot_idx];
+            }
+            sub_ring.read_index.store(r + to_pop, .release);
+            sub_ring.drain_lock.store(false, .release);
+            total_popped += to_pop;
         }
-
-        const available = @as(usize, @intCast(diff));
-        const to_pop = @min(out_descs.len - total_popped, available);
-
-        var i: usize = 0;
-        while (i < to_pop) : (i += 1) {
-            const slot_idx = s * sub_cap + ((r + i) & sub_mask);
-            out_descs[total_popped + i] = ring[slot_idx];
-        }
-        sub_ring.read_index.store(r + to_pop, .release);
-        total_popped += to_pop;
     }
     return total_popped;
 }

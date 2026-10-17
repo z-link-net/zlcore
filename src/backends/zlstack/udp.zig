@@ -116,16 +116,26 @@ pub fn udpClose(handle: UdpHandle) !void {
 }
 
 pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8) !usize {
-    const sock = udp_sockets.get(handle) orelse return error.BadFd;
+    const sock = udp_sockets.get(handle) orelse {
+        std.log.err("[UDP_SENDTO_ERR] handle=0x{x} not found in udp_sockets! map_count={}", .{ handle, udp_sockets.count() });
+        return error.BadFd;
+    };
 
-    if (sock.state != .bound) return error.ConnectionClosed;
-
-    std.log.debug("[UDP_SENDTO] handle={} dst_ip={x} dst_port={} buf_len={} tx_fd={}", .{ handle, dst_ip, dst_port, buf.len, if (sock.tx_eventfd >= 0) sock.tx_eventfd else ipc.app_tx_eventfd });
+    if (sock.state != .bound) {
+        std.log.err("[UDP_SENDTO_ERR] handle=0x{x} state not bound: {any}", .{ handle, sock.state });
+        return error.ConnectionClosed;
+    }
 
     const encoded_conn_id: u64 = @as(u64, dst_ip) << 32 | @as(u64, dst_port) << 16 | (@as(u64, sock.local_port) & 0xFFFF);
 
-    const buf_ptr_idx = shm.shmAllocBufferWithWatermark(false) orelse return error.WouldBlock;
-    const slice = if (shm.g_buffers) |buffers| buffers[buf_ptr_idx * shm.g_buffer_size .. buf_ptr_idx * shm.g_buffer_size + shm.g_buffer_size] else return error.WouldBlock;
+    const buf_ptr_idx = shm.shmAllocBufferWithWatermark(false) orelse {
+        std.log.err("[UDP_SENDTO_ERR] shmAllocBufferWithWatermark failed (WouldBlock)", .{});
+        return error.WouldBlock;
+    };
+    const slice = if (shm.g_buffers) |buffers| buffers[buf_ptr_idx * shm.g_buffer_size .. buf_ptr_idx * shm.g_buffer_size + shm.g_buffer_size] else {
+        std.log.err("[UDP_SENDTO_ERR] g_buffers is null!", .{});
+        return error.WouldBlock;
+    };
     const write_len = @min(slice.len, buf.len);
     @memcpy(slice[0..write_len], buf[0..write_len]);
 
@@ -138,6 +148,7 @@ pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8)
     };
 
     if (!shm.txPush(desc)) {
+        std.log.err("[UDP_SENDTO_ERR] txPush returned false!", .{});
         shm.shmReleaseBuffer(buf_ptr_idx);
         return error.WouldBlock;
     }
@@ -145,8 +156,14 @@ pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8)
     const tx_fd = if (sock.tx_eventfd >= 0) sock.tx_eventfd else ipc.app_tx_eventfd;
     if (tx_fd >= 0) {
         const val: u64 = 1;
-        _ = std.os.linux.write(tx_fd, @ptrCast(&val), 8);
+        const w_rc = std.os.linux.write(tx_fd, @ptrCast(&val), 8);
+        const w_err = std.os.linux.errno(w_rc);
+        if (w_err != .SUCCESS) {
+            std.log.err("[UDP_SENDTO_ERR] write to tx_fd={} failed: {any}", .{ tx_fd, w_err });
+        }
         _ = stats.ipc_tx_eventfd_write.fetchAdd(1, .monotonic);
+    } else {
+        std.log.err("[UDP_SENDTO_ERR] no valid tx_fd! sock.tx_eventfd={} ipc.app_tx_eventfd={}", .{ sock.tx_eventfd, ipc.app_tx_eventfd });
     }
 
     return write_len;
