@@ -49,11 +49,13 @@ extern fn __zlstack_runtime_ready() bool;
 
 var is_inited: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 
-pub fn initRuntime() void {
+pub fn initRuntime() !void {
     if (is_inited.swap(true, .acq_rel)) return;
     const rc = zl_init();
     if (rc != .SUCCESS) {
+        is_inited.store(false, .release);
         std.log.err("direct_socket: zl_init failed: {any}", .{rc});
+        return error.RuntimeInitFailed;
     }
 }
 
@@ -68,7 +70,7 @@ pub fn getQueueCount(allocator: std.mem.Allocator) usize {
 }
 
 pub fn registerWorker(config: WorkerConfig) !u32 {
-    initRuntime();
+    try initRuntime();
     return config.queue_id;
 }
 
@@ -81,14 +83,14 @@ pub fn unregisterWorker(queue_id: u32) void {
 }
 
 pub fn listen(port: u16) !u64 {
-    initRuntime();
+    try initRuntime();
     const handle = zl_listener_create(port);
     if (handle == 0) return error.BindFailed;
     return handle;
 }
 
 pub fn listenOnAllShards(port: u16) !u64 {
-    initRuntime();
+    try initRuntime();
     const rc = zl_listener_create_all(port);
     if (rc != .SUCCESS) return error.BindFailed;
     return try listen(port);

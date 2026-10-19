@@ -19,7 +19,7 @@ const SocketEvent = socket_traits.SocketEvent;
 var v6_last_log_ms: i64 = 0;
 
 pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
-    ipc_client.initRuntime();
+    try ipc_client.initRuntime();
     // P0-PERF: 准备等待或出队前，排空所有延迟聚合的 TX eventfd 通知
     transfer.flushPendingTxNotify();
     const actual_id = runtime.getActualWorkerId(worker_id);

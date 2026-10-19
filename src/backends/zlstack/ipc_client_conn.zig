@@ -14,7 +14,7 @@ const ConnectReq = zabi.ipc.ConnectReq;
 const ConnectResp = zabi.ipc.ConnectResp;
 
 pub fn connect(host: []const u8, port: u16) !u64 {
-    parent.initRuntime();
+    try parent.initRuntime();
 
     const ip = try resolveHost(host);
 

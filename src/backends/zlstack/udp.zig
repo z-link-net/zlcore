@@ -45,7 +45,7 @@ var udp_sockets = std.AutoHashMap(UdpHandle, *UdpSocket).init(std.heap.c_allocat
 var udp_mutex = Mutex{};
 
 pub fn udpOpen(local_port: u16) !UdpHandle {
-    ipc_client.initRuntime();
+    try ipc_client.initRuntime();
 
     runtime.lockControlMutex("udpOpen");
     defer runtime.control_mutex.unlock();

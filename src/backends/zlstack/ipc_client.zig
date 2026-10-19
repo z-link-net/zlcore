@@ -78,40 +78,90 @@ pub fn closeIpcConnection() void {
     if (in_flight_command) |pending| pending.response = null;
 }
 
-pub fn initRuntime() void {
-    const state = @as(runtime.InitState, @enumFromInt(runtime.init_state.load(.acquire)));
-    if (state == .ready) return;
-    if (state == .failed) std.process.exit(1);
-    if (runtime.init_state.cmpxchgStrong(@intFromEnum(runtime.InitState.uninit), @intFromEnum(runtime.InitState.initing), .acq_rel, .acquire)) |observed| {
-        switch (@as(runtime.InitState, @enumFromInt(observed))) {
+fn rollbackPreReadyInit() void {
+    // initRuntime publishes .ready only after every fallible initialization
+    // step. No worker may use these globals while the state is .initing, so
+    // this rollback can release the partially constructed worker state.
+    for (&worker_epoll.g_worker_states) |*ws| {
+        if (ws.epoll_fd >= 0) _ = std.os.linux.close(ws.epoll_fd);
+        if (ws.queue_eventfd >= 0) _ = std.os.linux.close(ws.queue_eventfd);
+        ws.epoll_fd = -1;
+        ws.queue_eventfd = -1;
+        ws.event_queue.deinit(std.heap.c_allocator);
+        ws.event_queue = .empty;
+        ws.event_head = 0;
+    }
+
+    for (ipc.ipc_connections[0..ipc.ipc_connection_count]) |*c| {
+        if (c.uds_fd >= 0 and c.uds_fd != ipc.uds_fd) _ = std.os.linux.close(c.uds_fd);
+        if (c.backend_epoll_fd >= 0 and c.backend_epoll_fd != ipc.backend_epoll_fd) _ = std.os.linux.close(c.backend_epoll_fd);
+        if (c.queue_eventfd >= 0 and c.queue_eventfd != ipc.queue_eventfd) _ = std.os.linux.close(c.queue_eventfd);
+        c.* = .{};
+    }
+    if (ipc.uds_fd >= 0) _ = std.os.linux.close(ipc.uds_fd);
+    if (ipc.backend_epoll_fd >= 0) _ = std.os.linux.close(ipc.backend_epoll_fd);
+    if (ipc.queue_eventfd >= 0) _ = std.os.linux.close(ipc.queue_eventfd);
+    if (ipc.app_rx_eventfd >= 0) _ = std.os.linux.close(ipc.app_rx_eventfd);
+    if (ipc.app_tx_eventfd >= 0 and ipc.app_tx_eventfd != ipc.app_rx_eventfd) _ = std.os.linux.close(ipc.app_tx_eventfd);
+
+    ipc.uds_fd = -1;
+    ipc.backend_epoll_fd = -1;
+    ipc.queue_eventfd = -1;
+    ipc.app_rx_eventfd = -1;
+    ipc.app_tx_eventfd = -1;
+    ipc.ipc_connected = false;
+    ipc.ipc_connection_count = 0;
+    ipc.ipc_connections = [_]ipc.IpcConnection{.{}} ** ipc.MAX_IPC_CONNECTIONS;
+    if (in_flight_command) |pending| pending.response = null;
+}
+
+pub fn initRuntime() !void {
+    var waited_for_initializer = false;
+    while (true) {
+        const raw_state = runtime.init_state.load(.acquire);
+        switch (@as(runtime.InitState, @enumFromInt(raw_state))) {
             .ready => return,
-            .failed => std.process.exit(1),
-            .initing => while (@as(runtime.InitState, @enumFromInt(runtime.init_state.load(.acquire))) == .initing) std.Thread.yield() catch {},
-            .uninit => {},
+            .initing => {
+                waited_for_initializer = true;
+                std.Thread.yield() catch {};
+                continue;
+            },
+            .uninit, .failed => {
+                if (waited_for_initializer and @as(runtime.InitState, @enumFromInt(raw_state)) == .failed) return error.InitializationFailed;
+                if (runtime.init_state.cmpxchgStrong(raw_state, @intFromEnum(runtime.InitState.initing), .acq_rel, .acquire) == null) break;
+            },
         }
-        return;
+    }
+    errdefer {
+        rollbackPreReadyInit();
+        runtime.init_state.store(@intFromEnum(runtime.InitState.failed), .release);
     }
 
     runtime.loadRuntimeConfig(std.heap.c_allocator);
 
+    // Initialize the fixed array before any allocation so rollback may safely
+    // deinitialize every entry, including entries not yet capacity-reserved.
     for (0..128) |i| {
         worker_epoll.g_worker_states[i] = .{
-            // 预分配事件队列容量，避免高并发 accept/recv_ready 突发下每次
-            // append 触发 realloc（realloc 失败会中断 pumpIpc 事件投递链）。
-            .event_queue = std.ArrayList(SocketEvent).initCapacity(std.heap.c_allocator, 4096) catch unreachable,
+            .event_queue = .empty,
             .mutex = .{},
             .wait_mutex = .{},
         };
+    }
+    for (0..128) |i| {
+        // 预分配事件队列容量，避免高并发 accept/recv_ready 突发下每次
+        // append 触发 realloc；OOM由外层事务回滚并返回给调用方。
+        worker_epoll.g_worker_states[i].event_queue = try std.ArrayList(SocketEvent).initCapacity(std.heap.c_allocator, 4096);
     }
 
     // 创建主 UDS 连接（用于 register_app + 控制面消息）。
     ipc.uds_fd = ipc.connectUnixSeqpacket("/var/run/zlstack.sock") catch |err| {
         std.log.err("initRuntime: connect to zlstackd failed: {any}", .{err});
-        std.process.exit(1);
+        return err;
     };
     ipc.createBackendPoller() catch |err| {
         std.log.err("initRuntime: backend epoll setup failed: {any}", .{err});
-        std.process.exit(1);
+        return err;
     };
     ipc.ipc_connected = true;
     worker_epoll.ensureWorkerEpolls();
@@ -147,13 +197,13 @@ pub fn initRuntime() void {
         defer runtime.control_mutex.unlock();
         break :blk registerAppOnFd(ipc.uds_fd, .register_app, std.os.linux.getpid(), @intCast(runtime.g_worker_count)) catch |err| {
             std.log.err("initRuntime: register app failed: {any}", .{err});
-            std.process.exit(1);
+            return err;
         };
     };
 
     if (resp.status != 0) {
         std.log.err("initRuntime: register app failed, status: {d}", .{resp.status});
-        std.process.exit(1);
+        return error.RegisterAppFailed;
     }
 
     worker_epoll.registerAppRxEventfdInWorkerEpolls();
@@ -164,13 +214,13 @@ pub fn initRuntime() void {
     const path_slice = resp.hugepage_path[0..hugepage_path_len];
 
     var path_buf: [256:0]u8 = undefined;
-    const path_z = std.fmt.bufPrintZ(&path_buf, "{s}", .{path_slice}) catch unreachable;
+    const path_z = try std.fmt.bufPrintZ(&path_buf, "{s}", .{path_slice});
 
     const fd_raw2 = std.os.linux.open(path_z.ptr, @bitCast(@as(u32, 2)), 0o666);
     const errno = std.os.linux.errno(fd_raw2);
     if (errno != .SUCCESS) {
         std.log.err("initRuntime: open pool file failed, path: {s}, errno: {any}", .{ path_slice, errno });
-        std.process.exit(1);
+        return error.PoolOpenFailed;
     }
     const pool_fd: i32 = @intCast(fd_raw2);
 
@@ -184,7 +234,7 @@ pub fn initRuntime() void {
     ) catch |err| {
         _ = std.os.linux.close(pool_fd);
         std.log.err("initRuntime: mmap pool file failed: {any}", .{err});
-        std.process.exit(1);
+        return err;
     };
     _ = std.os.linux.close(pool_fd);
 
@@ -681,7 +731,7 @@ pub fn unregisterWorker(queue_id: u32) void {
 }
 
 pub fn listen(port: u16) !u64 {
-    initRuntime();
+    try initRuntime();
 
     runtime.lockControlMutex("listen");
     defer runtime.control_mutex.unlock();
@@ -766,7 +816,7 @@ const BoundListenerCacheOps = struct {
 
 pub fn listenOnAllShards(port: u16) !u64 {
     std.log.debug("listenOnAllShards ENTRY: port={} uds_fd={}", .{ port, ipc.uds_fd });
-    initRuntime();
+    try initRuntime();
 
     runtime.lockControlMutex("listenOnAllShards");
     defer runtime.control_mutex.unlock();
@@ -791,7 +841,7 @@ pub fn listenOnAllShards(port: u16) !u64 {
 }
 
 pub fn handoffTakeover(old_pid: i32, port: u16) !u32 {
-    initRuntime();
+    try initRuntime();
 
     runtime.lockControlMutex("handoffTakeover");
     defer runtime.control_mutex.unlock();
