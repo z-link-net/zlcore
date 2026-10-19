@@ -57,6 +57,7 @@ pub const testPumpIpc = ipc_client.testPumpIpc;
 pub const testTakeResponse = ipc_client.testTakeResponse;
 pub const testQueueShmEvent = event_queue.testQueueShmEvent;
 pub const testFinishIpcPump = ipc_client.testFinishIpcPump;
+pub const testCacheBoundListener = ipc_client.testCacheBoundListener;
 
 // Data path (transfer)
 pub const send = transfer.send;

@@ -13,6 +13,10 @@ const event_queue = @import("event_queue.zig");
 const ShmDescriptor = zabi.ipc.ShmDescriptor;
 const SendRequest = socket_traits.SendRequest;
 
+fn checkRxTerminal(c: *const conn.Connection) error{ConnectionResetByPeer}!void {
+    if (c.rx_failed) return error.ConnectionResetByPeer;
+}
+
 threadlocal var tl_pending_tx_notifies: usize = 0;
 threadlocal var tl_unique_fds: [16]i32 = [_]i32{-1} ** 16;
 threadlocal var tl_fd_count: usize = 0;
@@ -146,7 +150,17 @@ pub fn sendLent(conn_id: u64, buf: []const u8) !usize {
     return buf.len;
 }
 
+const RingDrain = struct {
+    fn run(_: *conn.Connection) usize {
+        return event_queue.drainRxRingForWorker(null);
+    }
+};
+
 pub fn recv(conn_id: u64, out: []u8) !usize {
+    return recvWithDrain(conn_id, out, RingDrain);
+}
+
+fn recvWithDrain(conn_id: u64, out: []u8, comptime Drain: type) !usize {
     const c = conn.getConnCached(conn_id) orelse return error.BadFd;
 
     c.mutex.lock();
@@ -176,24 +190,28 @@ pub fn recv(conn_id: u64, out: []u8) !usize {
                 // 队列为空，重置 head 和 len
                 c.rx_head = 0;
                 c.rx_descs.clearRetainingCapacity();
+                try checkRxTerminal(c);
                 if (c.state == .closed or c.state == .closing) return 0;
 
                 // 并发优化：若本地未读到且尚未 drain，释放锁主动排空一次 SHM 环，防止小包/握手数据滞留
                 if (!tried_drain) {
                     tried_drain = true;
                     c.mutex.unlock();
-                    const drained = event_queue.drainRxRingForWorker(null);
+                    _ = Drain.run(c);
                     c.mutex.lock();
-                    if (drained > 0 and c.rx_head < c.rx_descs.items.len) {
+                    if (c.rx_head < c.rx_descs.items.len) {
                         continue;
                     }
                 }
+                try checkRxTerminal(c);
+                if (c.state == .closed or c.state == .closing) return 0;
                 return error.WouldBlock;
             }
         }
 
         if (desc.len == 0) {
             if (desc.flags & ShmDescriptor.FLAG_FIN != 0) {
+                try checkRxTerminal(c);
                 c.state = .closed;
                 return 0;
             }
@@ -223,6 +241,10 @@ pub fn recv(conn_id: u64, out: []u8) !usize {
 }
 
 pub fn recvZcTcp(conn_id: u64) !conn.ZcBuffer {
+    return recvZcWithDrain(conn_id, RingDrain);
+}
+
+fn recvZcWithDrain(conn_id: u64, comptime Drain: type) !conn.ZcBuffer {
     const c = conn.getConnCached(conn_id) orelse return error.BadFd;
 
     c.mutex.lock();
@@ -234,18 +256,21 @@ pub fn recvZcTcp(conn_id: u64) !conn.ZcBuffer {
         if (c.rx_head >= c.rx_descs.items.len) {
             c.rx_head = 0;
             c.rx_descs.clearRetainingCapacity();
+            try checkRxTerminal(c);
             if (c.state == .closed or c.state == .closing) {
                 return conn.ZcBuffer{ .data = &.{}, .handle = @ptrFromInt(1) };
             }
             if (!tried_drain) {
                 tried_drain = true;
                 c.mutex.unlock();
-                const drained = event_queue.drainRxRingForWorker(null);
+                _ = Drain.run(c);
                 c.mutex.lock();
-                if (drained > 0 and c.rx_head < c.rx_descs.items.len) {
+                if (c.rx_head < c.rx_descs.items.len) {
                     continue;
                 }
             }
+            try checkRxTerminal(c);
+            if (c.state == .closed or c.state == .closing) return .{ .data = &.{}, .handle = @ptrFromInt(1) };
             return error.WouldBlock;
         }
         const desc = c.rx_descs.items[c.rx_head];
@@ -261,6 +286,7 @@ pub fn recvZcTcp(conn_id: u64) !conn.ZcBuffer {
 
         if (desc.len == 0) {
             if (desc.flags & ShmDescriptor.FLAG_FIN != 0) {
+                try checkRxTerminal(c);
                 c.state = .closed;
                 return conn.ZcBuffer{ .data = &.{}, .handle = @ptrFromInt(1) };
             } else if (desc.flags & (ShmDescriptor.FLAG_RST | ShmDescriptor.FLAG_ERR) != 0) {
@@ -279,6 +305,22 @@ pub fn recvZcTcp(conn_id: u64) !conn.ZcBuffer {
             .handle = @ptrFromInt(@as(usize, desc.buf_index) + 2),
         };
     }
+}
+
+test "terminal RX allocation failure maps to reset after queue drains" {
+    var c = conn.Connection{
+        .conn_id = 99,
+        .state = .closed,
+        .rx_failed = true,
+        .rx_eventfd = -1,
+        .tx_eventfd = -1,
+        .rx_descs = .empty,
+        .mutex = .{},
+    };
+    defer c.rx_descs.deinit(std.testing.allocator);
+    try std.testing.expectError(error.ConnectionResetByPeer, checkRxTerminal(&c));
+    c.rx_failed = false;
+    try checkRxTerminal(&c);
 }
 
 pub fn releaseZcBuffer(handle: *anyopaque) void {
@@ -485,4 +527,28 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
     flushPendingTxNotify();
 
     return pushed;
+}
+
+test "recv reports terminal RX failure raised by its own drain immediately" {
+    const OomDrain = struct {
+        fn run(c: *conn.Connection) usize {
+            c.rx_failed = true;
+            c.state = .closed;
+            return 1;
+        }
+    };
+    const id: u64 = 0xA771_0042;
+    const c = try conn.allocConn();
+    c.conn_id = id;
+    c.state = .connected;
+    try conn.putConnCached(id, c);
+    defer {
+        _ = conn.removeConnCached(id);
+        conn.releaseConn(c);
+    }
+    var out: [1]u8 = undefined;
+    try std.testing.expectError(error.ConnectionResetByPeer, recvWithDrain(id, &out, OomDrain));
+    c.rx_failed = false;
+    c.state = .connected;
+    try std.testing.expectError(error.ConnectionResetByPeer, recvZcWithDrain(id, OomDrain));
 }

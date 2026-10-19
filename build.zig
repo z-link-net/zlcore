@@ -85,23 +85,16 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run library tests");
     test_step.dependOn(&run_main_tests.step);
 
-    if (backend == .zlstack) {
-        const backend_test_lib_mod = b.createModule(.{
-            .root_source_file = b.path("src/lib.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        });
-        backend_test_lib_mod.addOptions("build_options", options);
-        backend_test_lib_mod.addImport("zlstack_abi", zabi_dep.module("zlstack_abi"));
+    // These transport contract tests use a local fake provider and SHM fixture;
+    // run them for both backends so the default workspace gate discovers them.
+    {
         const backend_test_mod = b.createModule(.{
-            .root_source_file = b.path("src/backends/zlstack/socket_test.zig"),
+            .root_source_file = b.path("src/zlstack_backend_tests.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
         });
         backend_test_mod.addImport("zlstack_abi", zabi_dep.module("zlstack_abi"));
-        backend_test_mod.addImport("zlcore_backend_test", backend_test_lib_mod);
         const backend_tests = b.addTest(.{ .root_module = backend_test_mod });
         backend_tests.filters = test_filters;
         const run_backend_tests = b.addRunArtifact(backend_tests);

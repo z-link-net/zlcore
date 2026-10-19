@@ -1,5 +1,5 @@
 const std = @import("std");
-const socket = @import("zlcore_backend_test").impl.socket;
+const socket = @import("socket.zig");
 const zabi = @import("zlstack_abi");
 
 const CSocketEvent = extern struct {
@@ -16,6 +16,60 @@ pub export fn __zlstack_runtime_ready() bool {
 
 pub export fn zlstack_reap_on(_: u16) CSocketEvent {
     return .{ .typ = .recv_ready, .conn_id = 0, .listener_id = 0, .data_ptr = null, .data_len = 0 };
+}
+
+test "bound listener local cache failures compensate the daemon bind" {
+    const testing = std.testing;
+    const FakeOps = struct {
+        fail_allocate: bool = false,
+        fail_cache: bool = false,
+        allocated: bool = false,
+        released: bool = false,
+        cached: bool = false,
+        rollback_count: usize = 0,
+        local: bool = false,
+
+        pub fn allocate(self: *@This()) !*bool {
+            if (self.fail_allocate) return error.OutOfMemory;
+            self.allocated = true;
+            return &self.local;
+        }
+
+        pub fn initialize(_: *@This(), local: *bool, _: u64) void {
+            local.* = true;
+        }
+
+        pub fn cache(self: *@This(), _: *bool) !void {
+            if (self.fail_cache) return error.OutOfMemory;
+            self.cached = true;
+        }
+
+        pub fn release(self: *@This(), local: *bool) void {
+            self.released = true;
+            local.* = false;
+        }
+
+        pub fn rollback(self: *@This(), _: u64) !void {
+            self.rollback_count += 1;
+        }
+    };
+
+    var allocation_failure = FakeOps{ .fail_allocate = true };
+    try testing.expectError(error.OutOfMemory, socket.testCacheBoundListener(91, &allocation_failure));
+    try testing.expectEqual(@as(usize, 1), allocation_failure.rollback_count);
+    try testing.expect(!allocation_failure.allocated);
+
+    var cache_failure = FakeOps{ .fail_cache = true };
+    try testing.expectError(error.OutOfMemory, socket.testCacheBoundListener(92, &cache_failure));
+    try testing.expectEqual(@as(usize, 1), cache_failure.rollback_count);
+    try testing.expect(cache_failure.allocated);
+    try testing.expect(cache_failure.released);
+    try testing.expect(!cache_failure.local);
+
+    var success = FakeOps{};
+    try testing.expectEqual(@as(u64, 93), try socket.testCacheBoundListener(93, &success));
+    try testing.expect(success.cached);
+    try testing.expectEqual(@as(usize, 0), success.rollback_count);
 }
 
 const UdsPair = struct {

@@ -3,67 +3,9 @@ const zabi = @import("zlstack_abi");
 
 const ShmDescriptor = zabi.ipc.ShmDescriptor;
 
-pub const ShmPoolHeader = extern struct {
-    magic: u32 = 0x5A4C5350,
-    version: u32 = 1,
-    pool_size: u64,
-    buffer_count: u32,
-    buffer_size: u32,
-    rx_write_index: std.atomic.Value(u64) align(64),
-    rx_read_index: std.atomic.Value(u64) align(64),
-    tx_write_index: std.atomic.Value(u64) align(64),
-    tx_read_index: std.atomic.Value(u64) align(64),
-    ring_capacity: u32 align(64),
-    ring_mask: u32,
-    alloc_lock: std.atomic.Value(bool) align(64),
-    free_stack_top: u32,
-    // 必须与 zlstack-abi ShmPoolHeader 布局完全一致（append-only ABI）。
-    flags: std.atomic.Value(u32) align(64),
-    /// Task4: 睡眠 worker 计数（fetchAdd/fetchSub 语义），多 worker 共享
-    /// app SHM pool 时用计数保证任何睡眠 worker 都不会遗漏 eventfd 唤醒。
-    app_sleeping_count: std.atomic.Value(u32) align(64),
-    // P0-TASK15: 直接 UMEM 借出（与 zlstack-abi ShmPoolHeader 追加字段一致）。
-    lend_free_head: std.atomic.Value(u64) align(64),
-    lend_chunk_base: u64 align(64),
-    lend_chunk_count: u32,
-    umem_chunk_size: u32,
-    umem_size: u64 align(64),
-    lend_queues: [zabi.shm_pool.MAX_AF_XDP_QUEUES]zabi.shm_pool.LendQueueGeometry align(64),
-    lend_queue_count: u32,
-    // P0-TASK17: 连接生命周期无锁环 (Accept & Close Rings)
-    accept_write_index: std.atomic.Value(u64) align(64),
-    accept_read_index: std.atomic.Value(u64) align(64),
-    close_write_index: std.atomic.Value(u64) align(64),
-    close_read_index: std.atomic.Value(u64) align(64),
-    lifecycle_ring_capacity: u32 align(64),
-    lifecycle_ring_mask: u32,
-    // P0-TASK18: Per-Shard RX SPSC Sub-Rings (Daemon Shard i -> App)
-    rx_sub_rings: [zabi.shm_pool.MAX_SHM_SHARDS]zabi.shm_pool.ShmSubRing align(64),
-    sub_ring_capacity: u32 align(64),
-    sub_ring_mask: u32,
-    // P1: Per-Shard UDP RX SPSC Sub-Rings (Daemon Shard i -> App UDP)
-    udp_rx_sub_rings: [zabi.shm_pool.MAX_SHM_SHARDS]zabi.shm_pool.ShmUdpSubRing align(64),
-    udp_sub_ring_capacity: u32 align(64),
-    udp_sub_ring_mask: u32,
-    /// Phase 8 / Task 12.2: TX 零拷贝水位仲裁快照（与 zlstack-abi ShmPoolHeader
-    /// append-only 追加字段一致）。daemon Lend Arbiter 单写、app 读；
-    /// 值域 zabi.shm_pool.LendTxMode，初始 copy（旧 app 恒走拷贝路径 = 版本守卫）。
-    lend_tx_mode: std.atomic.Value(u8) align(64),
-
-    /// Phase 2 / Task 2.3: Session 统计 SHM 暴露（append-only ABI，追加于头部末尾）。
-    /// daemon 每秒将 SessionTable 原子计数器快照写入此处，app 侧只读。
-    /// 版本守卫：旧版 app 不感知此字段，忽略即可。
-    session_lookup_hits: std.atomic.Value(u64) align(64),
-    session_lookup_misses: std.atomic.Value(u64) align(64),
-    session_inserts: std.atomic.Value(u64) align(64),
-    session_evictions: std.atomic.Value(u64) align(64),
-};
-
-// 编译期强制：本地副本必须与 zlstack-abi 的 ShmPoolHeader 尺寸一致，
-// 否则 mmap 后 ring 偏移错位导致跨进程投递损坏。
-comptime {
-    std.debug.assert(@sizeOf(ShmPoolHeader) == @sizeOf(zabi.shm_pool.ShmPoolHeader));
-}
+// Use the shared ABI types directly: size equality alone does not prove field
+// offsets match the daemon's mapped header and descriptors.
+pub const ShmPoolHeader = zabi.shm_pool.ShmPoolHeader;
 
 pub const SHM_FLAG_APP_SLEEPING: u32 = 1 << 0;
 pub const SHM_FLAG_DAEMON_SLEEPING: u32 = 1 << 1;
@@ -108,10 +50,7 @@ pub fn rxRingHasPending() bool {
     return w != r;
 }
 
-pub const ShmSlot = extern struct {
-    sequence: std.atomic.Value(u64) align(64),
-    desc: ShmDescriptor,
-};
+pub const ShmSlot = zabi.shm_pool.ShmSlot;
 
 pub var g_pool_header: ?*ShmPoolHeader = null;
 pub var g_rx_ring: ?[*]ShmSlot = null;
@@ -566,6 +505,37 @@ pub fn txPushBatch(descs: []const ShmDescriptor) usize {
 
 pub fn poolRxPopBatch(out_descs: []ShmDescriptor) usize {
     return poolRxPopBatchForWorker(null, out_descs);
+}
+
+/// Keep ownership in the ring until consume accepts the descriptor. Holding
+/// drain_lock through the callback also preserves processing order per shard.
+/// A blocked shard does not prevent trying the remaining shards.
+pub fn poolRxConsumeForWorker(caller_worker_id: ?u16, context: anytype, comptime consume: anytype) usize {
+    const ring = g_rx_ring orelse return 0;
+    const header = g_pool_header orelse return 0;
+    const start_shard = if (caller_worker_id) |wid| wid % zabi.shm_pool.MAX_SHM_SHARDS else 0;
+    var total: usize = 0;
+    for (0..zabi.shm_pool.MAX_SHM_SHARDS) |step| {
+        const s = (start_shard + step) % zabi.shm_pool.MAX_SHM_SHARDS;
+        const sub_ring = &header.rx_sub_rings[s];
+        if (sub_ring.drain_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null) continue;
+        defer sub_ring.drain_lock.store(false, .release);
+        const r = sub_ring.read_index.load(.monotonic);
+        const w = sub_ring.write_index.load(.acquire);
+        const available = w -% r;
+        // Corrupt geometry cannot authorize reading or consuming a slot.
+        if (available > header.sub_ring_capacity) continue;
+        var accepted: usize = 0;
+        const limit = @min(available, 64);
+        while (accepted < limit) : (accepted += 1) {
+            const slot_idx = s * header.sub_ring_capacity + ((r +% accepted) & header.sub_ring_mask);
+            const desc = ring[slot_idx].desc;
+            if (!consume(context, desc)) break;
+        }
+        sub_ring.read_index.store(r +% accepted, .release);
+        total += accepted;
+    }
+    return total;
 }
 
 pub fn poolRxPopBatchForWorker(caller_worker_id: ?u16, out_descs: []ShmDescriptor) usize {

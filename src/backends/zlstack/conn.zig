@@ -31,6 +31,12 @@ pub const Connection = struct {
     free_next: ?*Connection = null,
     conn_id: u64,
     state: ConnState,
+    /// Terminal RX allocation failure: queued prefix remains readable, but no
+    /// later descriptors may be accepted and an empty queue reports reset.
+    rx_failed: bool = false,
+    /// Allocation-free terminal notification, protected by the owning map shard.
+    rx_error_pending: bool = false,
+    rx_error_worker_id: u16 = 0,
     rx_eventfd: i32,
     tx_eventfd: i32,
     partial_desc: ?ShmDescriptor = null,
@@ -64,6 +70,7 @@ const ConnShard = struct {
 };
 
 var conn_shards = [_]ConnShard{.{}} ** CONN_SHARD_COUNT;
+var pending_rx_errors = std.atomic.Value(usize).init(0);
 
 // ============================================================================
 // P0-TASK9 2026-09-09: 线程本地 Local Conn Cache + 连接对象池
@@ -122,6 +129,8 @@ pub inline fn allocConn() !*Connection {
         c.rx_descs.clearRetainingCapacity();
         c.rx_head = 0;
         c.partial_desc = null;
+        c.rx_failed = false;
+        c.rx_error_pending = false;
         c.last_tx_notify_ns.store(0, .monotonic);
         c.mutex = .{};
         return c;
@@ -130,6 +139,7 @@ pub inline fn allocConn() !*Connection {
     c.* = .{
         .conn_id = 0,
         .state = .init,
+        .rx_failed = false,
         .rx_eventfd = -1,
         .tx_eventfd = -1,
         .partial_desc = null,
@@ -228,7 +238,14 @@ pub inline fn putConn(conn_id: u64, conn: *Connection) !void {
     const shard = &conn_shards[connShardIdx(conn_id)];
     shard.mutex.lock();
     defer shard.mutex.unlock();
+    const previous = shard.map.get(conn_id);
     try shard.map.put(conn_id, conn);
+    if (previous) |old| {
+        if (old != conn and old.rx_error_pending) {
+            old.rx_error_pending = false;
+            _ = pending_rx_errors.fetchSub(1, .monotonic);
+        }
+    }
 }
 
 /// 移除连接（线程安全）。返回被移除的连接指针，不存在则返回 null。
@@ -237,7 +254,47 @@ pub inline fn removeConn(conn_id: u64) ?*Connection {
     shard.mutex.lock();
     defer shard.mutex.unlock();
     if (shard.map.fetchRemove(conn_id)) |kv| {
+        if (kv.value.rx_error_pending) {
+            kv.value.rx_error_pending = false;
+            _ = pending_rx_errors.fetchSub(1, .monotonic);
+        }
         return kv.value;
+    }
+    return null;
+}
+
+/// Mark under the map lock so removal cannot leave a marker on a pooled object.
+pub fn markPendingRxError(conn_id: u64, worker_id: u16) bool {
+    const shard = &conn_shards[connShardIdx(conn_id)];
+    shard.mutex.lock();
+    defer shard.mutex.unlock();
+    const c = shard.map.get(conn_id) orelse return false;
+    if (c.rx_error_pending) return false;
+    c.rx_error_worker_id = worker_id;
+    c.rx_error_pending = true;
+    _ = pending_rx_errors.fetchAdd(1, .monotonic);
+    return true;
+}
+
+pub fn takePendingRxError(actual_worker: u16) ?u64 {
+    if (pending_rx_errors.load(.monotonic) == 0) return null;
+    for (&conn_shards) |*shard| {
+        shard.mutex.lock();
+        var it = shard.map.iterator();
+        while (it.next()) |entry| {
+            const c = entry.value_ptr.*;
+            if (!c.rx_error_pending) continue;
+            // Preserve the enqueue-time destination just like a normal FIFO
+            // event, without introducing a map-lock -> connection-lock edge.
+            const owns = runtime.getActualWorkerId(c.rx_error_worker_id) % worker_epoll.g_worker_states.len == actual_worker % worker_epoll.g_worker_states.len;
+            if (!owns) continue;
+            c.rx_error_pending = false;
+            _ = pending_rx_errors.fetchSub(1, .monotonic);
+            const id = entry.key_ptr.*;
+            shard.mutex.unlock();
+            return id;
+        }
+        shard.mutex.unlock();
     }
     return null;
 }

@@ -709,6 +709,61 @@ pub fn listen(port: u16) !u64 {
     return resp.listener_id;
 }
 
+/// Finish the local half of a daemon-side listener bind. If local allocation
+/// or cache publication fails, close the daemon listener while the caller
+/// still owns control_mutex.
+fn cacheBoundListener(listener_id: u64, ops: anytype) !u64 {
+    const local = ops.allocate() catch |err| {
+        ops.rollback(listener_id) catch |rollback_err| {
+            std.log.err("listenOnAllShards: rollback listener {} after allocation error failed: {any}", .{ listener_id, rollback_err });
+        };
+        return err;
+    };
+    ops.initialize(local, listener_id);
+    ops.cache(local) catch |err| {
+        ops.release(local);
+        ops.rollback(listener_id) catch |rollback_err| {
+            std.log.err("listenOnAllShards: rollback listener {} after cache error failed: {any}", .{ listener_id, rollback_err });
+        };
+        return err;
+    };
+    return listener_id;
+}
+
+const BoundListenerCacheOps = struct {
+    fn allocate(_: *const @This()) !*conn.Connection {
+        const local = std.heap.c_allocator.create(conn.Connection) catch return error.OutOfMemory;
+        local.* = .{
+            .conn_id = 0,
+            .state = .listening,
+            .rx_eventfd = -1,
+            .tx_eventfd = -1,
+            .rx_descs = .empty,
+            .mutex = .{},
+            .ipc_owned = true,
+        };
+        return local;
+    }
+
+    fn initialize(_: *const @This(), local: *conn.Connection, listener_id: u64) void {
+        local.conn_id = listener_id;
+    }
+
+    fn cache(_: *const @This(), local: *conn.Connection) !void {
+        try conn.putConnCached(local.conn_id, local);
+    }
+
+    fn release(_: *const @This(), local: *conn.Connection) void {
+        conn.releaseConn(local);
+    }
+
+    fn rollback(_: *const @This(), listener_id: u64) !void {
+        const req = zabi.ipc.CloseConnReq{ .conn_id = listener_id };
+        const resp = try issueIpcCommand(ipc.uds_fd, zabi.ipc.CloseConnResp, .close_conn, req, null, null);
+        if (resp.status != 0) return error.ListenerRollbackFailed;
+    }
+};
+
 pub fn listenOnAllShards(port: u16) !u64 {
     std.log.debug("listenOnAllShards ENTRY: port={} uds_fd={}", .{ port, ipc.uds_fd });
     initRuntime();
@@ -726,24 +781,13 @@ pub fn listenOnAllShards(port: u16) !u64 {
         return mapIpcError(resp.status);
     }
 
-    const c = std.heap.c_allocator.create(conn.Connection) catch unreachable;
-    c.* = .{
-        .conn_id = resp.listener_id,
-        .state = .listening,
-        .rx_eventfd = -1,
-        .tx_eventfd = -1,
-        .partial_desc = null,
-        .rx_descs = std.ArrayList(ShmDescriptor).initCapacity(std.heap.c_allocator, 0) catch unreachable,
-        .mutex = .{},
-        .ipc_owned = true,
-    };
-    try conn.putConnCached(resp.listener_id, c);
+    const listener_id = try cacheBoundListener(resp.listener_id, &BoundListenerCacheOps{});
 
     std.log.info("listenOnAllShards SUCCESS: port={} listener_id={}", .{ port, resp.listener_id });
     enableZeroCopyTxLocked() catch |err| {
         std.log.warn("listenOnAllShards: enableZeroCopyTx auto-init warning: {any}", .{err});
     };
-    return resp.listener_id;
+    return listener_id;
 }
 
 pub fn handoffTakeover(old_pid: i32, port: u16) !u32 {
@@ -1110,3 +1154,7 @@ fn issueAcceptBatchMain(req: AcceptBatchReq) !ipc.IpcRecord {
 // Task 7.2: connect / resolveHost / mapIpcError moved to ipc_client_conn.zig
 pub const connect = __ipc_client_conn.connect;
 pub const mapIpcError = __ipc_client_conn.mapIpcError;
+
+pub fn testCacheBoundListener(listener_id: u64, ops: anytype) !u64 {
+    return cacheBoundListener(listener_id, ops);
+}

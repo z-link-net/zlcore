@@ -14,12 +14,40 @@ const EventType = zabi.EventType;
 const AsyncEvent = zabi.ipc.AsyncEvent;
 const ShmDescriptor = zabi.ipc.ShmDescriptor;
 
+pub var g_rx_queue_oom_count = std.atomic.Value(u64).init(0);
+pub var g_rx_error_fallback_count = std.atomic.Value(u64).init(0);
+
+/// Append one descriptor or terminalize the connection on OOM. The caller
+/// retains ownership and must release `desc` when this returns false.
+fn appendRxDescriptor(c: *conn.Connection, desc: ShmDescriptor, allocator: std.mem.Allocator) bool {
+    if (c.rx_failed) return false;
+    c.rx_descs.append(allocator, desc) catch {
+        _ = g_rx_queue_oom_count.fetchAdd(1, .monotonic);
+        c.rx_failed = true;
+        c.state = .closed;
+        return false;
+    };
+    return true;
+}
+
+fn releaseRejectedRxDescriptor(desc: ShmDescriptor, ctx: ?*anyopaque, release_buffer: *const fn (?*anyopaque, u32) void) void {
+    if (desc.len > 0) release_buffer(ctx, desc.buf_index);
+}
+
+fn releaseShmBuffer(_: ?*anyopaque, buf_index: u32) void {
+    shm.shmReleaseBuffer(buf_index);
+}
+
 pub fn enqueueLocalEventNoWake(worker_id: u16, event: SocketEvent) !void {
+    return enqueueLocalEventNoWakeWithAllocator(worker_id, event, std.heap.c_allocator);
+}
+
+fn enqueueLocalEventNoWakeWithAllocator(worker_id: u16, event: SocketEvent, allocator: std.mem.Allocator) !void {
     const actual_id = runtime.getActualWorkerId(worker_id);
     const ws = &worker_epoll.g_worker_states[actual_id % worker_epoll.g_worker_states.len];
     ws.mutex.lock();
     defer ws.mutex.unlock();
-    try ws.event_queue.append(std.heap.c_allocator, event);
+    try ws.event_queue.append(allocator, event);
 }
 
 pub fn wakeWorkerDirect(worker_id: u16) void {
@@ -46,13 +74,16 @@ pub fn dequeueLocalEvent(worker_id: u16) ?SocketEvent {
     const actual_id = runtime.getActualWorkerId(worker_id);
     const ws = &worker_epoll.g_worker_states[actual_id % worker_epoll.g_worker_states.len];
     ws.mutex.lock();
-    defer ws.mutex.unlock();
-    // P0-PERF: 使用 head 索引替代 orderedRemove(0)。
+    // Drain already queued events first. Error fallback is stored on each live
+    // connection and needs no additional queue allocation or overflow buffer.
     if (ws.event_head >= ws.event_queue.items.len) {
         ws.event_head = 0;
         ws.event_queue.clearRetainingCapacity();
-        return null;
+        ws.mutex.unlock();
+        const failed_id = conn.takePendingRxError(actual_id) orelse return null;
+        return .{ .typ = .err, .conn_id = failed_id };
     }
+    defer ws.mutex.unlock();
     const ev = ws.event_queue.items[ws.event_head];
     ws.event_head += 1;
     // Compact: 当已消费超过一半时，将剩余元素移到前面
@@ -98,97 +129,255 @@ pub fn drainRxRing() usize {
 }
 
 pub fn drainRxRingForWorker(caller_worker_id: ?u16) usize {
-    if (@as(runtime.InitState, @enumFromInt(runtime.init_state.load(.acquire))) != .ready) return 0;
+    return drainRxRingForWorkerWithAllocators(caller_worker_id, std.heap.c_allocator, std.heap.c_allocator);
+}
 
-    const FLAG_CONNECTED = ShmDescriptor.FLAG_CONNECTED;
-    const FLAG_SEND_READY = ShmDescriptor.FLAG_SEND_READY;
+/// RX delivery must remain observable even if allocating the event also fails.
+/// Preserve queued data, then report the failure with a per-connection marker.
+pub fn publishRxEvent(worker_id: u16, event: SocketEvent, allocator: std.mem.Allocator) bool {
+    const queued = enqueueRxEventNoWake(worker_id, event, allocator);
+    wakeWorkerDirect(worker_id);
+    return queued;
+}
 
-    var count: usize = 0;
-    var pop_buf: [64]ShmDescriptor = undefined;
-    var wake_mask: u128 = 0;
-
-    while (true) {
-        const popped = shm.poolRxPopBatchForWorker(caller_worker_id, &pop_buf);
-        if (popped == 0) break;
-        _ = stats.ipc_rx_pop_count.fetchAdd(popped, .monotonic);
-        count += popped;
-
-        for (pop_buf[0..popped]) |desc| {
-            if (desc.len == 0 and (desc.flags & FLAG_CONNECTED != 0 or desc.flags & FLAG_SEND_READY != 0)) {
-                const event_type: EventType = if (desc.flags & FLAG_CONNECTED != 0) .connected else .send_ready;
-                const target_worker = conn.eventQueueProjection(desc.conn_id);
-                enqueueLocalEventNoWake(target_worker, .{
-                    .typ = event_type,
-                    .conn_id = desc.conn_id,
-                    .listener_id = null,
-                    .data = null,
-                    .data_len = 0,
-                }) catch {};
-                if (caller_worker_id == null or target_worker != caller_worker_id.?) {
-                    wake_mask |= (@as(u128, 1) << @intCast(target_worker % 128));
-                }
-                continue;
-            }
-
-            // P0-PERF: 线程本地无锁缓存查找（0 全局分片锁，0 哈希竞争）
-            const conn_opt = conn.getConnCached(desc.conn_id);
-
-            if (conn_opt) |c| {
+fn enqueueRxEventNoWake(worker_id: u16, event: SocketEvent, allocator: std.mem.Allocator) bool {
+    enqueueLocalEventNoWakeWithAllocator(worker_id, event, allocator) catch {
+        if (event.conn_id) |id| {
+            if (conn.getConn(id)) |c| {
                 c.mutex.lock();
-
-                var event_type: EventType = .recv_ready;
-                var is_close_event = false;
-                if (desc.len == 0) {
-                    if (desc.flags & ShmDescriptor.FLAG_FIN != 0) {
-                        event_type = .closed;
-                        c.state = .closing;
-                        is_close_event = true;
-                    } else if (desc.flags & ShmDescriptor.FLAG_RST != 0) {
-                        event_type = .reset;
-                        c.state = .closed;
-                        is_close_event = true;
-                    } else if (desc.flags & ShmDescriptor.FLAG_ERR != 0) {
-                        event_type = .err;
-                        c.state = .closed;
-                        is_close_event = true;
-                    }
-                }
-
-                if (!is_close_event) {
-                    c.rx_descs.ensureTotalCapacity(std.heap.c_allocator, c.rx_descs.items.len + 1) catch {};
-                    c.rx_descs.appendAssumeCapacity(desc);
-                }
-                const owner_worker = c.owner_worker_id;
+                c.rx_failed = true;
+                c.state = .closed;
                 c.mutex.unlock();
-
-                enqueueLocalEventNoWake(owner_worker, .{
-                    .typ = event_type,
-                    .conn_id = desc.conn_id,
-                    .listener_id = null,
-                    .data = null,
-                    .data_len = 0,
-                }) catch {};
-
-                if (caller_worker_id == null or owner_worker != caller_worker_id.?) {
-                    wake_mask |= (@as(u128, 1) << @intCast(owner_worker % 128));
-                }
-            } else {
-                pending_rx.appendPendingRx(desc.conn_id, desc);
             }
+            if (conn.markPendingRxError(id, worker_id))
+                _ = g_rx_error_fallback_count.fetchAdd(1, .monotonic);
+        }
+        wakeWorkerDirect(worker_id);
+        return false;
+    };
+    return true;
+}
+
+const RxConsumer = struct {
+    caller_worker_id: ?u16,
+    rx_allocator: std.mem.Allocator,
+    event_allocator: std.mem.Allocator,
+    wake_mask: u128 = 0,
+
+    fn consume(self: *@This(), desc: ShmDescriptor) bool {
+        if (desc.len == 0 and (desc.flags & (ShmDescriptor.FLAG_CONNECTED | ShmDescriptor.FLAG_SEND_READY) != 0)) {
+            const event_type: EventType = if (desc.flags & ShmDescriptor.FLAG_CONNECTED != 0) .connected else .send_ready;
+            const target_worker = conn.eventQueueProjection(desc.conn_id);
+            enqueueLocalEventNoWake(target_worker, .{ .typ = event_type, .conn_id = desc.conn_id }) catch {};
+            self.noteWake(target_worker);
+            return true;
         }
 
-        // P1-PERF: 批次去重定向唤醒：单次 batch 结束后立即唤醒外部目标 Worker，
-        // 杜绝连续多 batch 抽环时的外部 Worker 饥饿延迟抖动
-        if (wake_mask != 0) {
-            var bit_idx: usize = 0;
-            while (bit_idx < 128) : (bit_idx += 1) {
-                if ((wake_mask & (@as(u128, 1) << @intCast(bit_idx))) != 0) {
-                    wakeWorkerDirect(@intCast(bit_idx));
-                }
+        var c = conn.getConnCached(desc.conn_id);
+        if (c == null) {
+            switch (pending_rx.tryAppendPendingRx(desc.conn_id, desc)) {
+                .queued => return true,
+                .blocked => return false,
+                // Registration may have completed after the first lookup.
+                .registered => c = conn.getConnCached(desc.conn_id),
             }
-            wake_mask = 0;
+            if (c == null) return false;
         }
+        // Finish the pre-registration prefix before appending newer RX data.
+        pending_rx.replayPendingRxForConn(desc.conn_id);
+        const current = c.?;
+        current.mutex.lock();
+        if (current.rx_failed) {
+            current.mutex.unlock();
+            releaseRejectedRxDescriptor(desc, null, releaseShmBuffer);
+            return true;
+        }
+        var event_type: EventType = .recv_ready;
+        var is_close_event = false;
+        var release_desc = false;
+        if (desc.len == 0) {
+            if (desc.flags & ShmDescriptor.FLAG_FIN != 0) {
+                event_type = .closed;
+                current.state = .closing;
+                is_close_event = true;
+            } else if (desc.flags & ShmDescriptor.FLAG_RST != 0) {
+                event_type = .reset;
+                current.state = .closed;
+                is_close_event = true;
+            } else if (desc.flags & ShmDescriptor.FLAG_ERR != 0) {
+                event_type = .err;
+                current.state = .closed;
+                is_close_event = true;
+            }
+        }
+        if (!is_close_event and !appendRxDescriptor(current, desc, self.rx_allocator)) {
+            event_type = .err;
+            release_desc = desc.len > 0;
+            std.log.warn("RX descriptor queue OOM; terminating conn_id={} and preserving queued prefix", .{desc.conn_id});
+        }
+        const owner_worker = current.owner_worker_id;
+        current.mutex.unlock();
+        if (release_desc) releaseRejectedRxDescriptor(desc, null, releaseShmBuffer);
+        _ = enqueueRxEventNoWake(owner_worker, .{ .typ = event_type, .conn_id = desc.conn_id }, self.event_allocator);
+        self.noteWake(owner_worker);
+        return true;
     }
 
+    fn noteWake(self: *@This(), worker: u16) void {
+        if (self.caller_worker_id == null or worker != self.caller_worker_id.?)
+            self.wake_mask |= @as(u128, 1) << @intCast(worker % 128);
+    }
+};
+
+fn drainRxRingForWorkerWithAllocators(caller_worker_id: ?u16, rx_allocator: std.mem.Allocator, event_allocator: std.mem.Allocator) usize {
+    if (@as(runtime.InitState, @enumFromInt(runtime.init_state.load(.acquire))) != .ready) return 0;
+    var consumer = RxConsumer{ .caller_worker_id = caller_worker_id, .rx_allocator = rx_allocator, .event_allocator = event_allocator };
+    var count: usize = 0;
+    while (true) {
+        const consumed = shm.poolRxConsumeForWorker(caller_worker_id, &consumer, RxConsumer.consume);
+        if (consumed == 0) break;
+        _ = stats.ipc_rx_pop_count.fetchAdd(consumed, .monotonic);
+        count += consumed;
+        for (0..128) |bit| {
+            if (consumer.wake_mask & (@as(u128, 1) << @intCast(bit)) != 0)
+                wakeWorkerDirect(@intCast(bit));
+        }
+        consumer.wake_mask = 0;
+    }
     return count;
+}
+
+test "RX queue OOM preserves prefix and rejects later descriptors" {
+    const testing = std.testing;
+    var c = conn.Connection{
+        .conn_id = 12,
+        .state = .connected,
+        .rx_eventfd = -1,
+        .tx_eventfd = -1,
+        .rx_descs = .empty,
+        .mutex = .{},
+    };
+    defer c.rx_descs.deinit(testing.allocator);
+
+    const prefix = ShmDescriptor{ .conn_id = 12, .buf_index = 4, .offset = 0, .len = 32, .flags = 0 };
+    const single_capacity = try testing.allocator.alloc(ShmDescriptor, 1);
+    single_capacity[0] = prefix;
+    c.rx_descs = std.ArrayList(ShmDescriptor).fromOwnedSlice(single_capacity);
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+    const incoming = ShmDescriptor{ .conn_id = 12, .buf_index = 5, .offset = 0, .len = 48, .flags = 0 };
+    try testing.expect(!appendRxDescriptor(&c, incoming, failing.allocator()));
+    try testing.expect(c.rx_failed);
+    try testing.expectEqual(conn.ConnState.closed, c.state);
+    try testing.expectEqual(@as(usize, 1), c.rx_descs.items.len);
+    try testing.expectEqual(prefix.buf_index, c.rx_descs.items[0].buf_index);
+    var release_count: usize = 0;
+    const spy = struct {
+        fn release(ctx: ?*anyopaque, _: u32) void {
+            const count: *usize = @ptrCast(@alignCast(ctx.?));
+            count.* += 1;
+        }
+    };
+    releaseRejectedRxDescriptor(incoming, @ptrCast(&release_count), spy.release);
+
+    const later = ShmDescriptor{ .conn_id = 12, .buf_index = 6, .offset = 0, .len = 64, .flags = 0 };
+    try testing.expect(!appendRxDescriptor(&c, later, testing.allocator));
+    releaseRejectedRxDescriptor(later, @ptrCast(&release_count), spy.release);
+    try testing.expectEqual(@as(usize, 1), c.rx_descs.items.len);
+    try testing.expectEqual(@as(usize, 2), release_count);
+    releaseRejectedRxDescriptor(.{ .conn_id = 12, .buf_index = 7, .offset = 0, .len = 0, .flags = 0 }, @ptrCast(&release_count), spy.release);
+    try testing.expectEqual(@as(usize, 2), release_count);
+}
+
+test "ERR allocation fallback has one slot per live connection without a fixed queue limit" {
+    worker_epoll.initTestWorkers();
+    var connections: [130]conn.Connection = undefined;
+    var inserted: usize = 0;
+    defer for (connections[0..inserted]) |*c| {
+        _ = conn.removeConn(c.conn_id);
+    };
+    var failing = std.testing.FailingAllocator.init(std.heap.c_allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+    for (&connections, 0..) |*c, index| {
+        const id: u64 = 0x10000 + index;
+        c.* = .{ .conn_id = id, .state = .closed, .rx_failed = true, .rx_eventfd = -1, .tx_eventfd = -1, .rx_descs = .empty, .mutex = .{} };
+        try conn.putConn(id, c);
+        inserted += 1;
+        try std.testing.expectError(error.OutOfMemory, enqueueLocalEventNoWakeWithAllocator(0, .{ .typ = .err, .conn_id = id }, failing.allocator()));
+        try std.testing.expect(conn.markPendingRxError(id, 0));
+        try std.testing.expect(!conn.markPendingRxError(id, 0));
+    }
+    var seen = [_]bool{false} ** connections.len;
+    for (0..connections.len) |_| {
+        const event = dequeueLocalEvent(0) orelse return error.ExpectedErrorEvent;
+        try std.testing.expectEqual(EventType.err, event.typ);
+        const index = event.conn_id.? - 0x10000;
+        try std.testing.expect(index < seen.len);
+        try std.testing.expect(!seen[index]);
+        seen[index] = true;
+    }
+    try std.testing.expect(dequeueLocalEvent(0) == null);
+    // Closing an undelivered failure clears its marker before pool reuse.
+    try std.testing.expect(conn.markPendingRxError(connections[0].conn_id, 0));
+    _ = conn.removeConn(connections[0].conn_id);
+    try std.testing.expect(dequeueLocalEvent(0) == null);
+}
+
+test "real SHM ring drain returns rejected OOM descriptors exactly once" {
+    const testing = std.testing;
+    const path = "/dev/shm/zlcore_rx_oom_ring_test";
+    var pool = try zabi.shm_pool.ShmPool.createOrOpen(path, 8, 64, 16, true);
+    defer {
+        pool.unlink();
+        pool.close();
+    }
+    const saved = .{ shm.g_pool_header, shm.g_rx_ring, shm.g_ref_counts, shm.g_free_stack };
+    const saved_state = runtime.init_state.load(.acquire);
+    defer {
+        shm.g_pool_header = saved[0];
+        shm.g_rx_ring = saved[1];
+        shm.g_ref_counts = saved[2];
+        shm.g_free_stack = saved[3];
+        runtime.init_state.store(saved_state, .release);
+    }
+    shm.g_pool_header = pool.header;
+    shm.g_rx_ring = pool.rx_ring.ptr;
+    shm.g_ref_counts = pool.ref_counts.ptr;
+    shm.g_free_stack = pool.free_stack.ptr;
+    runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
+    worker_epoll.initTestWorkers();
+    const id: u64 = 0xAABB;
+    var c = conn.Connection{ .conn_id = id, .state = .connected, .rx_eventfd = -1, .tx_eventfd = -1, .rx_descs = .empty, .mutex = .{} };
+    const storage = try std.heap.c_allocator.alloc(ShmDescriptor, 1);
+    storage[0] = .{ .conn_id = id, .buf_index = 1, .offset = 0, .len = 8, .flags = 0 };
+    c.rx_descs = .fromOwnedSlice(storage);
+    defer c.rx_descs.deinit(std.heap.c_allocator);
+    try conn.putConnCached(id, &c);
+    defer _ = conn.removeConnCached(id);
+    // A second retained reference keeps returns out of the client's local
+    // magazine, so the actual shared refcounts prove one release per record.
+    for (1..4) |index| pool.ref_counts[index].store(2, .release);
+    for (2..4) |index| try testing.expect(pool.rxPushShard(0, .{
+        .conn_id = id,
+        .buf_index = @intCast(index),
+        .offset = 0,
+        .len = 8,
+        .flags = 0,
+    }));
+    var failing = testing.FailingAllocator.init(std.heap.c_allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+    const before = g_rx_queue_oom_count.load(.monotonic);
+    try testing.expectEqual(@as(usize, 2), drainRxRingForWorkerWithAllocators(0, failing.allocator(), failing.allocator()));
+    try testing.expectEqual(before + 1, g_rx_queue_oom_count.load(.monotonic));
+    try testing.expect(c.rx_failed);
+    try testing.expectEqual(@as(usize, 1), c.rx_descs.items.len);
+    try testing.expectEqual(@as(u32, 2), pool.ref_counts[1].load(.acquire));
+    try testing.expectEqual(@as(u32, 1), pool.ref_counts[2].load(.acquire));
+    try testing.expectEqual(@as(u32, 1), pool.ref_counts[3].load(.acquire));
+    const event = dequeueLocalEvent(0) orelse return error.ExpectedErrorEvent;
+    try testing.expectEqual(EventType.err, event.typ);
+    try testing.expectEqual(@as(?u64, id), event.conn_id);
+    try testing.expect(dequeueLocalEvent(0) == null);
+    try testing.expectEqual(@as(usize, 0), drainRxRingForWorkerWithAllocators(0, failing.allocator(), failing.allocator()));
+    try testing.expectEqual(@as(u32, 1), pool.ref_counts[2].load(.acquire));
+    try testing.expectEqual(@as(u32, 1), pool.ref_counts[3].load(.acquire));
+    releaseShmBuffer(null, c.rx_descs.items[0].buf_index);
+    try testing.expectEqual(@as(u32, 1), pool.ref_counts[1].load(.acquire));
 }
