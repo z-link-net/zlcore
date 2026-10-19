@@ -81,25 +81,8 @@ fn decodeBase64Pem(allocator: std.mem.Allocator, pem: []const u8, begin_marker: 
 }
 
 fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
-    var path_z_buf: [512:0]u8 = undefined;
-    if (path.len >= path_z_buf.len) return error.PathTooLong;
-    @memcpy(path_z_buf[0..path.len], path);
-    path_z_buf[path.len] = 0;
-
-    const fd = std.os.linux.open(&path_z_buf, .{ .ACCMODE = .RDONLY }, 0);
-    if (std.os.linux.errno(fd) != .SUCCESS) return error.FileNotFound;
-    defer _ = std.os.linux.close(@intCast(fd));
-
-    var list = std.ArrayList(u8).empty;
-    errdefer list.deinit(allocator);
-    var buf: [4096]u8 = undefined;
-    while (true) {
-        const n = std.os.linux.read(@intCast(fd), &buf, buf.len);
-        if (std.os.linux.errno(n) != .SUCCESS) return error.ReadError;
-        if (n == 0) break;
-        try list.appendSlice(allocator, buf[0..@intCast(n)]);
-    }
-    return list.toOwnedSlice(allocator);
+    // 使用 std.fs 标准库替代原始 Linux 系统调用
+    return std.fs.cwd().readFileAlloc(allocator, path, 1024 * 1024);
 }
 
 pub const DEFAULT_KEY_SCALAR: [32]u8 = .{

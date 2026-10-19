@@ -65,12 +65,14 @@ pub const Event = struct {
     data: ?[]const u8,
 };
 
-/// 事件类型枚举，定义事件循环中可能发生的各类事件
-pub const EventType = enum {
-    accept_ready,
-    connected,
-    recv_ready,
-    send_ready,
-    closed,
-    err,
+/// 事件类型枚举，与 zlstack-abi/src/event.zig EventType 保持一致
+pub const EventType = enum(c_int) {
+    accept_ready = 1,
+    recv_ready = 2,
+    send_ready = 3,
+    closed = 4,
+    err = 5,
+    connected = 6,
+    udp_recv_ready = 7,
+    reset = 8,
 };

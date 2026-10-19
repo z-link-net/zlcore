@@ -6,6 +6,11 @@ const std = @import("std");
 const crypto = std.crypto;
 const sm = @import("sm_crypto.zig");
 
+/// RFC 8446 §5.1: 最大记录载荷长度 (2^14 = 16384 字节)
+const MAX_RECORD_PAYLOAD: usize = 16384;
+/// 内部缓冲区大小: MAX_RECORD_PAYLOAD + 1 字节 ContentType
+const INNER_BUF_SIZE: usize = MAX_RECORD_PAYLOAD + 1;
+
 /// TLS 1.3 密码套件
 pub const CipherSuite = enum(u16) {
     aes_128_gcm_sha256 = 0x1301,
@@ -50,7 +55,7 @@ pub fn encryptRecord(
         std.mem.writeInt(u16, out[3..5], @intCast(ct_len), .big);
         const header = out[0..5];
 
-        var inner_buf: [16384 + 1]u8 = undefined;
+        var inner_buf: [INNER_BUF_SIZE]u8 = undefined;
         if (plaintext.len + 1 > inner_buf.len) return error.RecordPayloadTooLarge;
         @memcpy(inner_buf[0..plaintext.len], plaintext);
         inner_buf[plaintext.len] = 0x17; // ContentType: application_data
@@ -160,11 +165,9 @@ pub fn decryptRecord(
         header[2] = 0x03;
         std.mem.writeInt(u16, header[3..5], @intCast(ciphertext.len), .big);
 
-        var inner_dec: [16384 + 1]u8 = undefined;
-        var pt_slice: ?[]u8 = decryptRecordWithAad(suite, key, iv, seq, ciphertext, &header, &inner_dec) catch null;
-        if (pt_slice == null and seq > 0) {
-            pt_slice = decryptRecordWithAad(suite, key, iv, seq - 1, ciphertext, &header, &inner_dec) catch null;
-        }
+        var inner_dec: [INNER_BUF_SIZE]u8 = undefined;
+        // RFC 8446 §5.5: 不允许 seq-1 回退解密（反重放保护）
+        const pt_slice: ?[]u8 = decryptRecordWithAad(suite, key, iv, seq, ciphertext, &header, &inner_dec) catch null;
 
         if (pt_slice) |slice| {
             if (slice.len > 0) {
@@ -318,7 +321,7 @@ pub fn encryptTls13Record(
     std.mem.writeInt(u16, out[3..5], @intCast(ct_len), .big);
     const header = out[0..5];
 
-    var inner_buf: [4096 + 1]u8 = undefined;
+    var inner_buf: [INNER_BUF_SIZE]u8 = undefined;
     if (plaintext.len + 1 > inner_buf.len) return error.RecordPayloadTooLarge;
     @memcpy(inner_buf[0..plaintext.len], plaintext);
     inner_buf[plaintext.len] = content_type;
@@ -347,7 +350,7 @@ pub fn decryptTls13Record(
     const header = record_data[0..5];
     const ciphertext = record_data[5 .. 5 + rec_len];
 
-    var inner_dec: [4096 + 1]u8 = undefined;
+    var inner_dec: [INNER_BUF_SIZE]u8 = undefined;
     const pt_slice = try decryptRecordWithAad(suite, key, iv, seq, ciphertext, header, &inner_dec);
     if (pt_slice.len == 0) return error.RecordEmpty;
 

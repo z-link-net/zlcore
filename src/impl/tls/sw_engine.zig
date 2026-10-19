@@ -158,7 +158,12 @@ pub const SoftwareServerConn = struct {
                 } else |_| {}
             }
 
-            // 测试桩与开发兼容路径：支持简易握手输入（如 "CLIENT_HELLO"）
+            // 测试桩与开发兼容路径：仅在 Debug 构建中可用
+            // Release 模式下不应走此路径，防止生产环境误用简化握手
+            if (comptime @import("builtin").mode != .Debug) {
+                return error.InvalidHandshake;
+            }
+
             // 生成服务端 X25519 密钥对
             var server_seed: [32]u8 = undefined;
             const gr = std.os.linux.getrandom(&server_seed, server_seed.len, 0);

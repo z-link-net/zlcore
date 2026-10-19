@@ -123,6 +123,8 @@ pub const utils = struct {
     pub const mutex = @import("utils/mutex.zig");
     // Prometheus 文本格式导出器
     pub const prometheus = @import("utils/prometheus.zig");
+    // 密码学安全随机字节生成
+    pub const secure_random = @import("utils/secure_random.zig");
 };
 
 // v1 平台协议（zlcore 自身的协议抽象层，与 impl 解耦）
@@ -156,5 +158,6 @@ test {
     _ = @import("impl/tls/tls_record.zig");
     _ = @import("impl/tls/tls_handshake.zig");
     _ = @import("impl/quic/quic_crypto.zig");
+    _ = @import("utils/secure_random.zig");
 }
 

@@ -1,6 +1,7 @@
 // 默认加密实现：使用 Zig 标准库提供的 AEAD、哈希、HMAC、HKDF 和密钥交换算法
 const std = @import("std");
 const traits = @import("../../traits/crypto.zig");
+const secure_random = @import("../../utils/secure_random.zig");
 
 // 兼容层：Zig 0.16 标准库提供了 HkdfSha256/HkdfSha512 别名但未提供 HkdfSha384。
 // 此处统一封装，跟踪 Zig 标准库演进；若未来版本补充了 HkdfSha384 别名则可直接替换。
@@ -315,7 +316,7 @@ const struct_impls = struct {
         switch (algo) {
             .x25519 => {
                 if (public_key.len < 32 or private_key.len < 32) return error.BufferTooSmall;
-                getRandomBytes(private_key[0..32]);
+                try secure_random.getRandomBytes(private_key[0..32]);
                 // generateDeterministic 在 Zig 0.16 中可用；跟踪标准库是否改名为 generate 来自动更新。
                 const pair = try std.crypto.dh.X25519.KeyPair.generateDeterministic(private_key[0..32].*);
                 @memcpy(public_key[0..32], &pair.public_key);
@@ -340,30 +341,9 @@ const struct_impls = struct {
 
     fn randomBytes(ptr: *anyopaque, out: []u8) void {
         _ = ptr;
-        getRandomBytes(out);
+        secure_random.getRandomBytes(out) catch {};
     }
 };
-
-// 安全随机字节生成（Linux getrandom 系统调用）
-fn getRandomBytes(buf: []u8) void {
-    if (comptime @import("builtin").os.tag == .linux) {
-        var i: usize = 0;
-        while (i < buf.len) {
-            const rc = std.os.linux.getrandom(buf[i..].ptr, buf.len - i, 0);
-            const signed_rc = @as(isize, @bitCast(rc));
-            if (signed_rc < 0) {
-                const err = -signed_rc;
-                if (err == 4) { // EINTR
-                    continue;
-                }
-                @panic("getrandom failed");
-            }
-            i += @intCast(signed_rc);
-        }
-    } else {
-        @compileError("Unsupported OS for secure random bytes");
-    }
-}
 
 // 单元测试：验证 DefaultCrypto 的各项加密操作
 test "DefaultCrypto basic operations" {

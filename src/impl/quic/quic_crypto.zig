@@ -13,6 +13,11 @@
 
 const std = @import("std");
 const traits = @import("../../traits/crypto.zig");
+const secure_random = @import("../../utils/secure_random.zig");
+
+// 兼容层：Zig 0.16 标准库提供了 HkdfSha256/HkdfSha512 别名但未提供 HkdfSha384。
+// 使用 HmacSha384 构造 HKDF，与 default_crypto.zig 保持一致。
+const HkdfSha384 = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384);
 
 // 导入 zlquic 的 CryptoProvider 接口定义
 const zlquic = @import("zlquic");
@@ -271,8 +276,10 @@ pub const QuicCryptoProvider = struct {
                 return 32;
             },
             .sha384 => {
-                // Zig 0.16 标准库未提供 HkdfSha384，使用 SHA-384 HMAC 手动实现
-                return error.UnsupportedAlgorithm;
+                // Zig 0.16 标准库未提供 HkdfSha384 别名，使用 HmacSha384 构造
+                const prk = HkdfSha384.extract(salt, ikm);
+                @memcpy(out[0..48], &prk);
+                return 48;
             },
             .sha512 => {
                 const prk = std.crypto.kdf.hkdf.HkdfSha512.extract(salt, ikm);
@@ -295,7 +302,8 @@ pub const QuicCryptoProvider = struct {
                 return len;
             },
             .sha384 => {
-                return error.UnsupportedAlgorithm;
+                HkdfSha384.expand(out[0..len], info, prk[0..48].*);
+                return len;
             },
             .sha512 => {
                 std.crypto.kdf.hkdf.HkdfSha512.expand(out[0..len], info, prk[0..64].*);
@@ -339,29 +347,9 @@ pub const QuicCryptoProvider = struct {
 
     fn randomBytes(ptr: *anyopaque, out: []u8) void {
         _ = ptr;
-        getRandomBytes(out);
+        secure_random.getRandomBytes(out) catch {};
     }
 };
-
-fn getRandomBytes(buf: []u8) void {
-    if (comptime @import("builtin").os.tag == .linux) {
-        var i: usize = 0;
-        while (i < buf.len) {
-            const rc = std.os.linux.getrandom(buf[i..].ptr, buf.len - i, 0);
-            const signed_rc = @as(isize, @bitCast(rc));
-            if (signed_rc < 0) {
-                const err = -signed_rc;
-                if (err == 4) { // EINTR
-                    continue;
-                }
-                @panic("getrandom failed");
-            }
-            i += @intCast(signed_rc);
-        }
-    } else {
-        @compileError("Unsupported OS for secure random bytes");
-    }
-}
 
 // ============================================================================
 // 单元测试
