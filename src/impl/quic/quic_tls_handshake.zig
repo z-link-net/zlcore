@@ -21,6 +21,7 @@ const X25519 = crypto.dh.X25519;
 const EcdsaP256 = crypto.sign.ecdsa.EcdsaP256Sha256;
 
 const tls_handshake = @import("../tls/tls_handshake.zig");
+const secure_random = @import("../../utils/secure_random.zig");
 
 // 导入 zlquic 的 TlsHandshakeProvider 接口定义
 const zlquic = @import("zlquic");
@@ -104,8 +105,7 @@ pub const QuicTlsHandshakeProvider = struct {
         std.mem.writeInt(u16, sh_buf[tx_p..][0..2], 0x0303, .big); // legacy_version
         tx_p += 2;
 
-        const gr = std.os.linux.getrandom(&state.keys.server_random, 32, 0);
-        if (std.os.linux.errno(gr) != .SUCCESS) return error.RandomFailed;
+        try secure_random.getRandomBytes(&state.keys.server_random);
         @memcpy(sh_buf[tx_p..][0..32], &state.keys.server_random);
         tx_p += 32;
 
@@ -186,23 +186,31 @@ pub const QuicTlsHandshakeProvider = struct {
         flight_buf[fp] = 0x08;
         fp += 4; // reserve 3 bytes len
 
-        // extensions list length = ALPN ext(2+2+2+1+2) + transport_params ext(2+2+len)
+        // extensions list length = ALPN ext(2+2+2+1+proto_len) + transport_params ext(2+2+len)
         const tp_len: u16 = @intCast(transport_params.len);
-        std.mem.writeInt(u16, flight_buf[fp..][0..2], @as(u16, 2 + 2 + 2 + 1 + 2 + 2 + 2) + tp_len, .big);
+        const alpn_proto: []const u8 = switch (state.keys.negotiated_alpn) {
+            .h3 => "h3",
+            .h2 => "h2",
+            .http_1_1 => "http/1.1",
+            .none => "h3", // QUIC 默认使用 h3
+        };
+        const alpn_total: u16 = @intCast(@as(u16, 2 + 2 + 2 + 1) + alpn_proto.len);
+        std.mem.writeInt(u16, flight_buf[fp..][0..2], alpn_total + @as(u16, 2 + 2) + tp_len, .big);
         fp += 2;
 
-        // ALPN (0x0010)
+        // ALPN (0x0010) — 使用 ClientHello 中协商出的 ALPN 协议
         std.mem.writeInt(u16, flight_buf[fp..][0..2], 0x0010, .big);
         fp += 2;
-        std.mem.writeInt(u16, flight_buf[fp..][0..2], 2 + 1 + 2, .big); // ext len
+        const alpn_ext_len: u16 = @intCast(2 + 1 + alpn_proto.len);
+        std.mem.writeInt(u16, flight_buf[fp..][0..2], alpn_ext_len, .big); // ext len
         fp += 2;
-        std.mem.writeInt(u16, flight_buf[fp..][0..2], 1 + 2, .big); // list len
+        const alpn_list_len: u16 = @intCast(1 + alpn_proto.len);
+        std.mem.writeInt(u16, flight_buf[fp..][0..2], alpn_list_len, .big); // list len
         fp += 2;
-        flight_buf[fp] = 2; // proto len
+        flight_buf[fp] = @intCast(alpn_proto.len); // proto len
         fp += 1;
-        flight_buf[fp] = 'h';
-        flight_buf[fp + 1] = '3';
-        fp += 2;
+        @memcpy(flight_buf[fp..][0..alpn_proto.len], alpn_proto);
+        fp += alpn_proto.len;
 
         // quic_transport_parameters (0x0039)
         std.mem.writeInt(u16, flight_buf[fp..][0..2], 0x0039, .big);

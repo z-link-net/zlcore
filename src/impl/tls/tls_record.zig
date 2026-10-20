@@ -64,6 +64,11 @@ pub fn encryptRecord(
         const written = try encryptRecordWithAad(suite, key, iv, seq, inner_pt, header, out, 5);
         return written; // 返回密文长度 (含 1 字节真实类型 + 16 字节 tag)
     }
+    // offset != 5: 无记录头的裸密文加密路径（无 AAD）
+    // 此路径仅供单元测试桩使用，Release 模式下禁止以防生产环境误用无 AAD 认证的加密
+    if (comptime @import("builtin").mode != .Debug) {
+        return error.InvalidOffset;
+    }
     return encryptRecordWithAad(suite, key, iv, seq, plaintext, &.{}, out, offset);
 }
 
@@ -178,8 +183,9 @@ pub fn decryptRecord(
                         const inner_ct = slice[idx];
                         const real_pt = slice[0..idx];
                         if (inner_ct == 0x16) {
-                            // 握手报文 (如 Client Finished)，对应用层交付空切片
-                            return out[0..0];
+                            // 握手报文 (如 Client Finished)，非应用层数据
+                            // 返回 HandshakeRecord 错误让调用方区分"暂无数据"与"收到握手报文"
+                            return error.HandshakeRecord;
                         }
                         if (inner_ct == 0x15) {
                             // TLS 1.3 Alert (如 [1, 0] close_notify)
@@ -201,7 +207,11 @@ pub fn decryptRecord(
         }
     }
 
-    // 2. 兼容兜底：原始无 AAD 解密（支持单元测试桩）
+    // 2. 兼容兜底：原始无 AAD 解密（仅 Debug 模式可用，支持单元测试桩）
+    // Release 模式下禁止此路径，防止生产环境误用无 AAD 认证的解密
+    if (comptime @import("builtin").mode != .Debug) {
+        return error.DecryptFailed;
+    }
     return decryptRecordWithAad(suite, key, iv, seq, ciphertext, &.{}, out);
 }
 

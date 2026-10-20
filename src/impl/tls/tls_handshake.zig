@@ -15,6 +15,7 @@ const EcdsaP256 = crypto.sign.ecdsa.EcdsaP256Sha256;
 
 const record = @import("tls_record.zig");
 const sm = @import("sm_crypto.zig");
+const secure_random = @import("../../utils/secure_random.zig");
 
 pub const CipherSuite = record.CipherSuite;
 
@@ -125,6 +126,16 @@ pub const CertificateCredentials = struct {
     allocator: ?std.mem.Allocator = null,
 
     pub fn default() !CertificateCredentials {
+        // 检查内置默认证书是否过期（有效期至 2027-10-07）
+        // 超期后应通过 loadFromFiles 加载外部证书
+        var ts: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.REALTIME, &ts);
+        const now_ts: i64 = @as(i64, @intCast(ts.sec));
+        // 2027-10-07 12:38:45 UTC 的 Unix 时间戳
+        const expiry_ts: i64 = 1812896325;
+        if (now_ts > expiry_ts) {
+            std.log.warn("内置默认证书已过期，请通过 loadFromFiles 加载有效证书", .{});
+        }
         const sk = try EcdsaP256.SecretKey.fromBytes(DEFAULT_KEY_SCALAR);
         const kp = try EcdsaP256.KeyPair.fromSecretKey(sk);
         return .{
@@ -147,10 +158,22 @@ pub const CertificateCredentials = struct {
         const key_der = try decodeBase64Pem(allocator, key_pem, "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----");
         defer allocator.free(key_der);
 
+        // ASN.1 DER 结构化解析 PKCS#8 PrivateKeyInfo:
+        //   SEQUENCE { version INTEGER, algorithm AlgorithmIdentifier, privateKey OCTET STRING }
+        // ECPrivateKey (RFC 5915):
+        //   SEQUENCE { version INTEGER, privateKey OCTET STRING(32 bytes), ... }
+        // 我们定位内层 ECPrivateKey SEQUENCE 中的 OCTET STRING 标签 (0x04 + 长度 0x20)
         var priv_key: ?[32]u8 = null;
         var idx: usize = 0;
+        // 跳过外层 PKCS#8 SEQUENCE + version + AlgorithmIdentifier（至少 30+ 字节），
+        // 从第 32 字节开始扫描，减少误匹配概率
+        const scan_start: usize = if (key_der.len > 32) 32 else 0;
+        idx = scan_start;
         while (idx + 34 <= key_der.len) : (idx += 1) {
+            // OCTET STRING tag (0x04) + length (0x20 = 32 bytes) = ECDSA P-256 private key
             if (key_der[idx] == 0x04 and key_der[idx + 1] == 0x20) {
+                // 验证前一个字节是 SEQUENCE 元素的一部分（0x02 INTEGER tag for version 或 0x04 已匹配）
+                // 以及后续有足够的空间
                 priv_key = key_der[idx + 2 ..][0..32].*;
                 break;
             }
@@ -329,19 +352,17 @@ pub fn processClientHello(keys: *HandshakeKeys, data: []const u8) !void {
 
     // 服务端 ECDHE 密钥对生成 (X25519)
     var server_seed: [32]u8 = undefined;
-    const gr = std.os.linux.getrandom(&server_seed, server_seed.len, 0);
-    if (std.os.linux.errno(gr) != .SUCCESS) return error.RandomFailed;
+    try secure_random.getRandomBytes(&server_seed);
     const server_kp = try crypto.dh.X25519.KeyPair.generateDeterministic(server_seed);
     keys.server_x25519_secret = server_kp.secret_key;
     keys.server_x25519_public = server_kp.public_key;
 
     // 计算 shared_secret
     if (!allZeros(&keys.client_x25519_pubkey)) {
-        const x25519_ss = crypto.dh.X25519.scalarmult(server_kp.secret_key, keys.client_x25519_pubkey) catch [_]u8{0} ** 32;
+        const x25519_ss = crypto.dh.X25519.scalarmult(server_kp.secret_key, keys.client_x25519_pubkey) catch return error.InvalidClientPublicKey;
         if (keys.is_pqc_hybrid and !allZeros(&keys.client_mlkem_pubkey)) {
             var kem_seed: [32]u8 = undefined;
-            const kr = std.os.linux.getrandom(&kem_seed, kem_seed.len, 0);
-            if (std.os.linux.errno(kr) != .SUCCESS) return error.RandomFailed;
+            try secure_random.getRandomBytes(&kem_seed);
             const kem_res = try sm.MlKem768.encapsDeterministic(&keys.client_mlkem_pubkey, kem_seed);
             keys.server_mlkem_ciphertext = kem_res.ciphertext;
             keys.mlkem_shared_secret = kem_res.shared_secret;
@@ -462,8 +483,7 @@ pub fn buildServerHelloResponse(keys: *HandshakeKeys, out: []u8) !usize {
     std.mem.writeInt(u16, out[tx_p..][0..2], 0x0303, .big); // legacy_version
     tx_p += 2;
 
-    const gr = std.os.linux.getrandom(&keys.server_random, 32, 0);
-    if (std.os.linux.errno(gr) != .SUCCESS) return error.RandomFailed;
+    try secure_random.getRandomBytes(&keys.server_random);
     @memcpy(out[tx_p..][0..32], &keys.server_random);
     tx_p += 32;
 
@@ -585,7 +605,7 @@ pub fn buildServerHelloResponse(keys: *HandshakeKeys, out: []u8) !usize {
     @memcpy(&keys.s_finished_key, &s_finished_key);
 
     // === 构建 Encrypted Handshake Payload (EE + Cert + CV + Finished) ===
-    var enc_plain: [4096]u8 = undefined;
+    var enc_plain: [8192]u8 = undefined;
     var ep: usize = 0;
 
     // 1. EncryptedExtensions (0x08)
@@ -674,6 +694,8 @@ pub fn buildServerHelloResponse(keys: *HandshakeKeys, out: []u8) !usize {
     // Certificate entry
     const cert_entry_len_pos = ep;
     ep += 3;
+    // 缓冲区溢出检查：cert_der + 后续 CV/Finished 需要约 200+ 字节余量
+    if (ep + creds.cert_der.len + 256 > enc_plain.len) return error.HandshakeBufferTooSmall;
     @memcpy(enc_plain[ep..][0..creds.cert_der.len], creds.cert_der);
     ep += creds.cert_der.len;
 

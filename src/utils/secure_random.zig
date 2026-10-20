@@ -12,11 +12,12 @@ pub fn getRandomBytes(buf: []u8) error{RandomFailed}!void {
     if (comptime @import("builtin").os.tag == .linux) {
         var i: usize = 0;
         while (i < buf.len) {
-            const rc = std.os.linux.getrandom(buf[i..].ptr, buf.len - i, 0);
+            const remaining = buf[i..];
+            const rc = std.os.linux.getrandom(remaining.ptr, remaining.len, 0);
             const signed_rc = @as(isize, @bitCast(rc));
             if (signed_rc < 0) {
                 const err = -signed_rc;
-                if (err == 4) { // EINTR
+                if (err == @intFromEnum(std.os.linux.E.INTR)) {
                     continue;
                 }
                 return error.RandomFailed;

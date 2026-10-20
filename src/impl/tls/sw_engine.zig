@@ -12,6 +12,7 @@ const zabi = @import("zlstack_abi");
 const sm = @import("sm_crypto.zig");
 const tls_record = @import("tls_record.zig");
 const tls_handshake = @import("tls_handshake.zig");
+const secure_random = @import("../../utils/secure_random.zig");
 
 /// 握手状态机
 pub const HandshakeState = enum {
@@ -166,16 +167,14 @@ pub const SoftwareServerConn = struct {
 
             // 生成服务端 X25519 密钥对
             var server_seed: [32]u8 = undefined;
-            const gr = std.os.linux.getrandom(&server_seed, server_seed.len, 0);
-            if (std.os.linux.errno(gr) != .SUCCESS) return error.RandomFailed;
+            try secure_random.getRandomBytes(&server_seed);
             const server_kp = crypto.dh.X25519.KeyPair.generateDeterministic(server_seed) catch return error.KeyGenFailed;
             @memcpy(self.keys.server_write_key[0..32], &server_kp.public_key);
             @memcpy(self.keys.client_write_key[0..32], &server_kp.secret_key);
 
             // 生成服务器随机数 (salts)
             var server_random: [4]u8 = undefined;
-            const gr2 = std.os.linux.getrandom(&server_random, server_random.len, 0);
-            if (std.os.linux.errno(gr2) != .SUCCESS) return error.RandomFailed;
+            try secure_random.getRandomBytes(&server_random);
             @memcpy(&self.keys.server_salt, &server_random);
 
             // 生成简化握手响应（包含服务端公钥）
@@ -188,14 +187,18 @@ pub const SoftwareServerConn = struct {
             @memcpy(out[resp_header.len..][0..32], &server_kp.public_key);
 
             // 导出对称密钥材料 (使用 HKDF-SHA256)
+            // Debug 桩路径：使用 X25519 公钥的哈希作为伪共享密钥 IKM
+            // （此路径仅用于单元测试桩，非真实 TLS 1.3 握手，生产路径走 processClientHello）
             const Sha256 = crypto.hash.sha2.Sha256;
             const HkdfSha256 = crypto.kdf.hkdf.HkdfSha256;
+            var pseudo_shared: [32]u8 = undefined;
+            Sha256.hash(&server_kp.public_key, &pseudo_shared, .{});
             var zero_32 = [_]u8{0} ** 32;
             const early_secret = HkdfSha256.extract(&zero_32, &zero_32);
             var empty_hash: [Sha256.digest_length]u8 = undefined;
             Sha256.hash(&.{}, &empty_hash, .{});
             const derived_secret = std.crypto.tls.hkdfExpandLabel(HkdfSha256, early_secret, "derived", &empty_hash, Sha256.digest_length);
-            const handshake_secret = HkdfSha256.extract(&derived_secret, &server_kp.secret_key);
+            const handshake_secret = HkdfSha256.extract(&derived_secret, &pseudo_shared);
 
             // 导出 client/server write keys (key_len must be comptime for hkdfExpandLabel)
             if (self.cipher == .tls_aes_128_gcm_sha256) {

@@ -19,7 +19,7 @@ pub const Sm3 = struct {
     pub const block_length: usize = 64;
 
     const IV = [_]u32{
-        0x73801666, 0x4914B2B9, 0x172442D7, 0xDA8A0600,
+        0x7380166F, 0x4914B2B9, 0x172442D7, 0xDA8A0600,
         0xA96F30BC, 0x163138AA, 0xE38DEE4D, 0xB0FB0E4E,
     };
 
@@ -31,13 +31,13 @@ pub const Sm3 = struct {
         return x ^ y ^ z;
     }
     fn FF2(x: u32, y: u32, z: u32) u32 {
-        return (x & y) | (~x & z);
+        return (x & y) | (x & z) | (y & z);
     }
     fn GG1(x: u32, y: u32, z: u32) u32 {
         return x ^ y ^ z;
     }
     fn GG2(x: u32, y: u32, z: u32) u32 {
-        return (x & y) | (x & z) | (y & z);
+        return (x & y) | (~x & z);
     }
 
     fn P0(x: u32) u32 {
@@ -581,36 +581,32 @@ pub const MlKem768 = struct {
 // 单元测试
 // ============================================================================
 
-test "SM3 hash empty string" {
-    var out1: [32]u8 = undefined;
-    var out2: [32]u8 = undefined;
-    Sm3.hash("", &out1);
-    Sm3.hash("", &out2);
-    try std.testing.expectEqualSlices(u8, &out1, &out2);
-    var has_nonzero = false;
-    for (out1) |b| {
-        if (b != 0) {
-            has_nonzero = true;
-            break;
-        }
-    }
-    try std.testing.expect(has_nonzero);
+test "SM3 hash empty string (GB/T 32905-2016)" {
+    // GB/T 32905-2016 标准测试向量
+    // SM3("") = 1ab21d8355cfa17f8e61194831e81a8f22bec8c728fefb747ed035eb5082aa2b
+    const expected_empty = [32]u8{
+        0x1a, 0xb2, 0x1d, 0x83, 0x55, 0xcf, 0xa1, 0x7f,
+        0x8e, 0x61, 0x19, 0x48, 0x31, 0xe8, 0x1a, 0x8f,
+        0x22, 0xbe, 0xc8, 0xc7, 0x28, 0xfe, 0xfb, 0x74,
+        0x7e, 0xd0, 0x35, 0xeb, 0x50, 0x82, 0xaa, 0x2b,
+    };
+    var out: [32]u8 = undefined;
+    Sm3.hash("", &out);
+    try std.testing.expectEqualSlices(u8, &expected_empty, &out);
 }
 
-test "SM3 hash 'abc'" {
-    var out1: [32]u8 = undefined;
-    var out2: [32]u8 = undefined;
-    Sm3.hash("abc", &out1);
-    Sm3.hash("abc", &out2);
-    try std.testing.expectEqualSlices(u8, &out1, &out2);
-    var has_nonzero = false;
-    for (out1) |b| {
-        if (b != 0) {
-            has_nonzero = true;
-            break;
-        }
-    }
-    try std.testing.expect(has_nonzero);
+test "SM3 hash 'abc' (GB/T 32905-2016)" {
+    // GB/T 32905-2016 标准测试向量
+    // SM3("abc") = 66c7f0f462eeedd9d1f2d46bdc10e4e24167c4875cf2f7a2297da02b8f4ba8e0
+    const expected_abc = [32]u8{
+        0x66, 0xc7, 0xf0, 0xf4, 0x62, 0xee, 0xed, 0xd9,
+        0xd1, 0xf2, 0xd4, 0x6b, 0xdc, 0x10, 0xe4, 0xe2,
+        0x41, 0x67, 0xc4, 0x87, 0x5c, 0xf2, 0xf7, 0xa2,
+        0x29, 0x7d, 0xa0, 0x2b, 0x8f, 0x4b, 0xa8, 0xe0,
+    };
+    var out: [32]u8 = undefined;
+    Sm3.hash("abc", &out);
+    try std.testing.expectEqualSlices(u8, &expected_abc, &out);
 }
 
 test "SM4 block encrypt/decrypt roundtrip" {
