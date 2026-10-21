@@ -1,8 +1,8 @@
 # zlcore 后端实现参考
 
-> 文档状态：stable  
+> 文档状态：CURRENT (2026-10)  
 > 适用分支：main  
-> 最近更新时间：2026-07-13
+> 验证门禁：`./scripts/ci_gate.sh`（POSIX + zlstack 双后端 100/100 测试通过）
 
 ## 1. 后端选择
 
@@ -19,45 +19,31 @@ else
     @import("impl/posix/socket.zig");
 ```
 
+无论是 POSIX 还是 zlstack 后端，均在编译期通过 `traits.socket.isSocketApi(T)` 强校验，提供一致的 23 个套接字/事件接口。
+
 ## 2. POSIX Socket 后端
 
 ### 2.1 概述
 
-基于 epoll 的非阻塞 TCP socket 实现，直接使用 Linux 系统调用（无 libc 依赖）。
+基于原生 Linux 系统调用（epoll + non-blocking socket + futex）的高性能内核网络后端，无 libc 依赖，适配 Zig 0.16。
 
-### 2.2 架构
+### 2.2 核心特性与架构
 
-- **线程本地 epoll FD**：每个 Worker 拥有独立的 epoll 实例
-- **全局监听器注册表**：监听器跨 Worker 共享，支持 `SO_REUSEPORT`
-- **futex 同步**：Worker 间通过 futex 进行轻量级同步
+- **线程本地 epoll FD**：每个 Worker 拥有独立的 epoll 实例与 SPSC 待办就绪队列。
+- **全局监听器注册表**：监听器跨 Worker 共享，支持 `SO_REUSEPORT` 多队列均衡。
+- **句柄编解码（HandleCodec）**：64 位 `conn_id` 编码了 `shard_id`、底层 `fd` 与代数 `generation`，支持直接寻址并防护 ABA 句柄重用。
+- **Zig 0.16 原生地址模型**：基于 `PosixAddress`（`sockaddr.in` / `sockaddr.in6`）与零分配 `parseIpv4Opt`/`parseIpv6Opt`。
+- **23 项 Socket 接口全对齐**：完全支持 `recvZcTcp`、`releaseZcBuffer`、`reapOnBatch`、`getStateById`、`getWorkersCount`、`getQueueCount` 以及完整 UDP 句柄操作（`udpOpen`, `udpClose`, `udpSendTo`, `udpRecv`）。
 
-### 2.3 核心方法
+### 2.3 事件类型映射
 
-| 方法 | 说明 |
-|------|------|
-| `registerWorker(config)` | 创建 epoll FD，注册 Worker |
-| `unregisterWorker(queue_id)` | 关闭 epoll FD |
-| `waitForWorkerCount(n)` | 等待指定数量的 Worker 就绪 |
-| `listen(port)` | 创建 TCP socket，bind + listen |
-| `listenOnAllShards(port)` | 在所有 Worker 上监听（SO_REUSEPORT） |
-| `accept(listener_id)` | accept4 非阻塞接受连接 |
-| `connect(host, port)` | 非阻塞 connect |
-| `send(conn_id, buf)` | 非阻塞 send |
-| `recv(conn_id, out)` | 非阻塞 recv |
-| `close(conn_id)` | 关闭连接 |
-| `waitOn(worker_id, timeout_ms)` | epoll_wait |
-| `reapOn(worker_id)` | 从事件队列收割事件 |
-| `sendBatchMulti(reqs)` | 批量发送 |
-
-### 2.4 事件类型映射
-
-| epoll 事件 | SocketEvent 类型 |
-|------------|------------------|
-| `EPOLLIN` + accept 请求 | `accept_ready` |
-| `EPOLLOUT` | `send_ready` |
-| `EPOLLIN` | `recv_ready` |
-| `EPOLLRDHUP` / `EPOLLHUP` | `closed` |
-| `EPOLLERR` | `err` |
+| epoll 事件 | SocketEvent 类型 | 说明 |
+|------------|------------------|------|
+| `EPOLLIN`（监听套接字） | `accept_ready` | 新连接就绪 |
+| `EPOLLOUT` | `send_ready` | 发送缓冲区可写 |
+| `EPOLLIN`（连接套接字） | `recv_ready` | 接收缓冲区有数据 |
+| `EPOLLRDHUP` / `EPOLLHUP` | `closed` | 对端关闭连接 |
+| `EPOLLERR` | `err` | 套接字发生异常 |
 
 ## 3. zlstack 后端
 
@@ -153,3 +139,4 @@ pub const ZcBuffer = struct {
 | DefaultTaskPool | 无锁 MPSC 有界环形队列 |
 | DefaultMetrics | 原子 Counter/Gauge，Histogram 为 no-op |
 | DefaultCrypto | 基于 Zig stdlib 的加密实现 |
+| DefaultRuntime | 默认运行时实现，支持 `buildDefault()` 构建器收敛与生命周期管理 |

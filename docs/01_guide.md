@@ -1,19 +1,19 @@
 # zlcore 使用指南
 
-> 文档状态：stable  
-> 适用分支：main  
-> 最近更新时间：2026-07-13
+> 文档状态：CURRENT  
+> 适用分支：main / dev  
+> 最近更新时间：2026-10-21
 
 ## 概述
 
-zlcore 是 z-link-net 项目的通用运行时基座层，提供一套完整的多态接口抽象（traits）及其默认实现。它位于 zlstack 协议引擎之上，为上层应用（如 HTTP 服务器、QUIC 协议）提供统一的运行时抽象。
+zlcore 是 z-link-net 项目的通用运行时基座层，提供一套完整的编译期单态化与多态接口抽象（traits）及其高性能实现。它作为双后端抽象门面，为上层应用（如 HTTP 服务器 zlwebserver、QUIC 协议 zlquic）提供统一的运行时基座与零开销契约。
 
 ### 定位
 
 - **不是** 协议引擎 — 协议处理由 zlink 负责
-- **不是** 高性能后端 — AF_XDP/DPDK 由 zlstack 负责
-- **是** 接口抽象层 — 定义 Socket、Runtime、EventLoop、Worker、BufferPool、TaskPool、Config、Logger、Crypto、TLS、Metrics、ResourceLimit 等接口
-- **是** 实现集合 — 提供 Default（mock）、Kernel（epoll）、POSIX socket、zlstack backend 四种实现
+- **不是** 底层网卡驱动 — AF_XDP/DPDK 数据面持有由 zlstack 负责
+- **是** 核心抽象层与门面 — 定义 Socket、Runtime、EventLoop、Worker、BufferPool、TaskPool、Config、Logger、Crypto、TLS、Metrics、ResourceLimit 等契约
+- **是** 高性能实现集合 — 提供 POSIX socket、zlstack backend、纯 Zig TLS 1.3 软引擎、QUIC Providers 与 Default mock 实现
 
 ## 快速开始
 
@@ -28,14 +28,16 @@ zlcore 是 z-link-net 项目的通用运行时基座层，提供一套完整的�
 ```bash
 cd zlcore
 zig build                     # 默认 posix 后端
-zig build -Dbackend=zlstack   # 启用 zlstack 后端（需预先编译 zlstack）
+zig build -Dbackend=zlstack   # 启用 zlstack 后端
+zig build -Doptimize=ReleaseFast  # 生产优化构建
 ```
 
-### 运行测试
+### 本地门禁与测试
 
 ```bash
-zig build test                # 运行所有测试
-zig build test -- --test-filter "buffer"  # 过滤测试
+./scripts/ci_gate.sh          # 唯一本地 Fail-Closed 门禁（双后端测试 + ReleaseFast 构建 + 边界审计）
+zig build test                # 运行全量单元测试 (100 项测试全部绿灯)
+zig build test -- --test-filter "buffer"  # 过滤特定测试
 ```
 
 ## 后端选择

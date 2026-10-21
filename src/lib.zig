@@ -159,5 +159,12 @@ test {
     _ = @import("impl/tls/tls_handshake.zig");
     _ = @import("impl/quic/quic_crypto.zig");
     _ = @import("utils/secure_random.zig");
+    _ = @import("utils/prometheus.zig");
+    _ = @import("traits/socket.zig");
+    _ = @import("traits/runtime.zig");
+    _ = @import("impl/posix/socket.zig");
+    _ = @import("impl/default/default_buffer_pool.zig");
+    _ = @import("impl/default/default_crypto.zig");
+    _ = @import("impl/default/default_task_pool.zig");
 }
 

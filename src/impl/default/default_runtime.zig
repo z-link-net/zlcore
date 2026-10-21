@@ -32,7 +32,7 @@ pub const DefaultRuntime = struct {
     }
 
     // RuntimeBuilder.buildFn 实现：根据 builder 配置创建 DefaultRuntime
-    fn buildDefault(b: *traits.RuntimeBuilder) anyerror!traits.Runtime {
+    pub fn buildDefault(b: *traits.RuntimeBuilder) anyerror!traits.Runtime {
         const rt = try DefaultRuntime.init(b.allocator);
 
         // 若 builder 持有外部 Config，读取 worker_count 写入内部 config

@@ -3,6 +3,14 @@ const posix_socket = @import("socket.zig");
 const socket_traits = @import("../../traits/socket.zig");
 const testing = std.testing;
 
+fn sleepMs(ms: u64) void {
+    const ts = std.os.linux.timespec{
+        .sec = @intCast(ms / 1000),
+        .nsec = @intCast((ms % 1000) * 1_000_000),
+    };
+    _ = std.os.linux.nanosleep(&ts, null);
+}
+
 test "POSIX socket conforms to isSocketApi" {
     try testing.expect(socket_traits.isSocketApi(posix_socket));
 }
@@ -48,7 +56,7 @@ test "POSIX UDP loopback send and recv" {
             received = true;
             break;
         } else |err| switch (err) {
-            error.WouldBlock => std.time.sleep(1 * std.time.ns_per_ms),
+            error.WouldBlock => sleepMs(1),
             else => return err,
         }
     }
@@ -67,7 +75,7 @@ test "POSIX UDP loopback send and recv" {
             zc_received = true;
             break;
         } else |err| switch (err) {
-            error.WouldBlock => std.time.sleep(1 * std.time.ns_per_ms),
+            error.WouldBlock => sleepMs(1),
             else => return err,
         }
     }
@@ -101,7 +109,7 @@ test "POSIX TCP loopback sendBatchMulti" {
         if (posix_socket.recv(a_handle, recv_buf[total_recv..])) |n| {
             total_recv += n;
         } else |err| switch (err) {
-            error.WouldBlock => std.time.sleep(1 * std.time.ns_per_ms),
+            error.WouldBlock => sleepMs(1),
             else => return err,
         }
     }
@@ -136,7 +144,7 @@ test "POSIX dual-stack TCP listen accepts both IPv4 and IPv6" {
         if (posix_socket.recv(a_v4, recv_buf[total_recv..])) |n| {
             total_recv += n;
         } else |err| switch (err) {
-            error.WouldBlock => std.time.sleep(1 * std.time.ns_per_ms),
+            error.WouldBlock => sleepMs(1),
             else => return err,
         }
     }
@@ -163,7 +171,7 @@ test "POSIX dual-stack TCP listen accepts both IPv4 and IPv6" {
             if (posix_socket.recv(a_v6, recv_buf[total_recv..])) |n| {
                 total_recv += n;
             } else |err| switch (err) {
-                error.WouldBlock => std.time.sleep(1 * std.time.ns_per_ms),
+                error.WouldBlock => sleepMs(1),
                 else => return err,
             }
         }

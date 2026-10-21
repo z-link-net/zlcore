@@ -26,7 +26,7 @@ pub const Config = struct {
     }
 
     /// 获取指定键的配置值，不存在时返回 null
-    pub fn get(self: *Config, key: []const u8) ?[]const u8 {
+    pub fn get(self: Config, key: []const u8) ?[]const u8 {
         return self.vtable.get(self.ptr, key);
     }
 

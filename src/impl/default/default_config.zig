@@ -21,7 +21,7 @@ pub const DefaultConfig = struct {
         return .{
             .allocator = allocator,
             .values = std.StringHashMap([]const u8).init(allocator),
-            .observers = std.ArrayList(WatchEntry).init(allocator),
+            .observers = .empty,
         };
     }
 
@@ -38,7 +38,7 @@ pub const DefaultConfig = struct {
         for (self.observers.items) |entry| {
             self.allocator.free(entry.key);
         }
-        self.observers.deinit();
+        self.observers.deinit(self.allocator);
     }
 
     // 从文件加载配置（当前为占位实现）
@@ -120,7 +120,7 @@ pub const DefaultConfig = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         const k = self.allocator.dupe(u8, key) catch return;
-        self.observers.append(.{ .key = k, .callback = callback }) catch {
+        self.observers.append(self.allocator, .{ .key = k, .callback = callback }) catch {
             self.allocator.free(k);
         };
     }

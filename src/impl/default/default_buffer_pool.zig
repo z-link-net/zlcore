@@ -225,7 +225,7 @@ test "DefaultBufferPool release ignores external buffers" {
 }
 
 test "DefaultBufferPool getStats reports correct hit rate" {
-    var pool = try DefaultBufferPool.init(testing.allocator, 64, 4);
+    var pool = try DefaultBufferPool.init(testing.allocator, 64, 2);
     defer pool.deinit();
 
     // 3 次 acquire，2 次 hit（第3次池空返回 null）
@@ -235,9 +235,9 @@ test "DefaultBufferPool getStats reports correct hit rate" {
     try testing.expect(miss == null);
 
     const stats = pool.getStats();
-    try testing.expectEqual(@as(usize, 4), stats.total_buffers);
+    try testing.expectEqual(@as(usize, 2), stats.total_buffers);
     try testing.expectEqual(@as(usize, 2), stats.used_buffers);
-    try testing.expectEqual(@as(usize, 2), stats.free_buffers);
+    try testing.expectEqual(@as(usize, 0), stats.free_buffers);
     // 3 次 acquire，2 次 hit
     try testing.expect(stats.hit_rate > 0.0);
 }

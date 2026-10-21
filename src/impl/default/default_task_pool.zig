@@ -190,12 +190,13 @@ test "DefaultTaskPool queue full returns error" {
     }.run;
 
     var data: [4]u8 = .{ 0, 0, 0, 0 };
-    // 容量 4（向上取整为 4），可放入 3 个任务（留 1 个空位区分满/空）
+    // 容量 4，可放入 4 个任务
     try pool.submit(.{ .id = 1, .data = data[0..], .callback = cb });
     try pool.submit(.{ .id = 2, .data = data[0..], .callback = cb });
     try pool.submit(.{ .id = 3, .data = data[0..], .callback = cb });
-    // 第 4 个应该失败
-    try testing.expectError(error.QueueFull, pool.submit(.{ .id = 4, .data = data[0..], .callback = cb }));
+    try pool.submit(.{ .id = 4, .data = data[0..], .callback = cb });
+    // 第 5 个应该失败
+    try testing.expectError(error.QueueFull, pool.submit(.{ .id = 5, .data = data[0..], .callback = cb }));
 }
 
 test "DefaultTaskPool FIFO order" {

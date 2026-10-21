@@ -120,7 +120,7 @@ fn sys_epoll_wait(epfd: i32, events: []std.os.linux.epoll_event, timeout: i32) !
     return rc;
 }
 
-fn sys_getsockopt(fd: i32, level: u32, optname: u32, optval: []u8, optlen: *u32) !void {
+fn sys_getsockopt(fd: i32, level: i32, optname: u32, optval: []u8, optlen: *u32) !void {
     const rc = std.os.linux.getsockopt(fd, level, optname, optval.ptr, optlen);
     const err = std.os.linux.errno(rc);
     if (err != .SUCCESS) return error.SystemResources;
@@ -417,21 +417,150 @@ pub fn acceptBatch(listener_id: u64, max_conns: usize, out_conns: []u64) !usize 
     return count;
 }
 
-// 解析主机地址为 std.net.Address 结构 (支持 IPv4 与 IPv6)
-fn resolveAddress(host: []const u8, port: u16) !std.net.Address {
-    if (std.mem.eql(u8, host, "localhost")) {
-        return try std.net.Address.parseIp("127.0.0.1", port);
+const PosixAddress = union(enum) {
+    ipv4: std.posix.sockaddr.in,
+    ipv6: std.posix.sockaddr.in6,
+
+    pub fn family(self: PosixAddress) u32 {
+        return switch (self) {
+            .ipv4 => std.posix.AF.INET,
+            .ipv6 => std.posix.AF.INET6,
+        };
     }
-    return std.net.Address.parseIp(host, port) catch error.UnknownHost;
+
+    pub fn ptr(self: *const PosixAddress) *const anyopaque {
+        return switch (self.*) {
+            .ipv4 => |*s| @ptrCast(s),
+            .ipv6 => |*s| @ptrCast(s),
+        };
+    }
+
+    pub fn len(self: PosixAddress) u32 {
+        return switch (self) {
+            .ipv4 => @sizeOf(std.posix.sockaddr.in),
+            .ipv6 => @sizeOf(std.posix.sockaddr.in6),
+        };
+    }
+};
+
+fn parseIpv4Opt(text: []const u8) ?u32 {
+    var parts_it = std.mem.splitScalar(u8, text, '.');
+    var parts: [4]u8 = undefined;
+    var count: usize = 0;
+    while (parts_it.next()) |part| {
+        if (count >= parts.len) return null;
+        parts[count] = std.fmt.parseUnsigned(u8, part, 10) catch return null;
+        count += 1;
+    }
+    if (count != parts.len) return null;
+    return (@as(u32, parts[0]) << 24) |
+        (@as(u32, parts[1]) << 16) |
+        (@as(u32, parts[2]) << 8) |
+        @as(u32, parts[3]);
+}
+
+fn parseIpv6Opt(text: []const u8) ?[16]u8 {
+    var result: [16]u8 = [_]u8{0} ** 16;
+    const double_colon = std.mem.indexOf(u8, text, "::");
+    if (double_colon) |idx| {
+        const left = text[0..idx];
+        const right = text[idx + 2 ..];
+
+        var left_groups: usize = 0;
+        if (left.len > 0) {
+            var left_it = std.mem.splitScalar(u8, left, ':');
+            while (left_it.next()) |part| {
+                if (part.len == 0) return null;
+                if (left_groups >= 8) return null;
+                const group = std.fmt.parseUnsigned(u16, part, 16) catch return null;
+                result[left_groups * 2] = @intCast(group >> 8);
+                result[left_groups * 2 + 1] = @intCast(group & 0xFF);
+                left_groups += 1;
+            }
+        }
+
+        var right_groups: usize = 0;
+        var right_buf: [8]u16 = undefined;
+        if (right.len > 0) {
+            var right_it = std.mem.splitScalar(u8, right, ':');
+            while (right_it.next()) |part| {
+                if (part.len == 0) return null;
+                if (right_groups >= 8) return null;
+                right_buf[right_groups] = std.fmt.parseUnsigned(u16, part, 16) catch return null;
+                right_groups += 1;
+            }
+        }
+
+        if (left_groups + right_groups > 7) return null;
+        var i: usize = 0;
+        while (i < right_groups) : (i += 1) {
+            const pos = 8 - right_groups + i;
+            result[pos * 2] = @intCast(right_buf[i] >> 8);
+            result[pos * 2 + 1] = @intCast(right_buf[i] & 0xFF);
+        }
+        return result;
+    }
+
+    var groups: usize = 0;
+    var it = std.mem.splitScalar(u8, text, ':');
+    while (it.next()) |part| {
+        if (part.len == 0) return null;
+        if (groups >= 8) return null;
+        const group = std.fmt.parseUnsigned(u16, part, 16) catch return null;
+        result[groups * 2] = @intCast(group >> 8);
+        result[groups * 2 + 1] = @intCast(group & 0xFF);
+        groups += 1;
+    }
+    if (groups != 8) return null;
+    return result;
+}
+
+// 解析主机地址为 PosixAddress 结构 (支持 IPv4 与 IPv6，脱离已废弃的 std.net.Address)
+fn resolveAddress(host: []const u8, port: u16) !PosixAddress {
+    if (std.mem.eql(u8, host, "localhost") or std.mem.eql(u8, host, "127.0.0.1")) {
+        return PosixAddress{
+            .ipv4 = .{
+                .family = std.posix.AF.INET,
+                .port = std.mem.nativeToBig(u16, port),
+                .addr = std.mem.nativeToBig(u32, 0x7F000001),
+                .zero = [_]u8{0} ** 8,
+            },
+        };
+    }
+    if (std.mem.indexOfScalar(u8, host, ':') != null) {
+        if (parseIpv6Opt(host)) |addr6| {
+            return PosixAddress{
+                .ipv6 = .{
+                    .family = std.posix.AF.INET6,
+                    .port = std.mem.nativeToBig(u16, port),
+                    .flowinfo = 0,
+                    .addr = addr6,
+                    .scope_id = 0,
+                },
+            };
+        }
+        return error.UnknownHost;
+    }
+    if (parseIpv4Opt(host)) |addr4| {
+        return PosixAddress{
+            .ipv4 = .{
+                .family = std.posix.AF.INET,
+                .port = std.mem.nativeToBig(u16, port),
+                .addr = std.mem.nativeToBig(u32, addr4),
+                .zero = [_]u8{0} ** 8,
+            },
+        };
+    }
+    return error.UnknownHost;
 }
 
 // 建立非阻塞连接，等待连接完成并检查错误 (支持 IPv4/IPv6)
 pub fn connect(host: []const u8, port: u16) !u64 {
     const addr = try resolveAddress(host, port);
-    const fd = try sys_socket(addr.any.family, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC, 0);
+    const fd = try sys_socket(addr.family(), std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC, 0);
     errdefer sys_close(fd);
 
-    sys_connect(fd, @ptrCast(&addr.any), addr.getOsSockLen()) catch |err| switch (err) {
+    sys_connect(fd, addr.ptr(), addr.len()) catch |err| switch (err) {
         error.WouldBlock => {
             var fds = [1]std.posix.pollfd{.{
                 .fd = fd,

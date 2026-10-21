@@ -99,9 +99,20 @@ pub const RuntimeBuilder = struct {
         return self;
     }
 
-    /// 构建运行时实例
+    /// 构建运行时实例，默认回退至 DefaultRuntime 实现
     pub fn build(self: *RuntimeBuilder) !Runtime {
         if (self.buildFn) |f| return f(self);
-        return error.NoBuildFunctionSet;
+        return @import("../impl/default/default_runtime.zig").DefaultRuntime.buildDefault(self);
     }
 };
+
+test "RuntimeBuilder defaults to DefaultRuntime" {
+    const allocator = std.testing.allocator;
+    var builder = RuntimeBuilder.init(allocator);
+    _ = builder.withStackType(.kernel);
+    var rt = try builder.build();
+    defer rt.deinit();
+    try rt.start();
+    try std.testing.expectEqual(@as(usize, 1), rt.getWorkerCount());
+    rt.stop();
+}

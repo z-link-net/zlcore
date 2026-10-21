@@ -17,23 +17,38 @@ const MetricFamily = traits.MetricFamily;
 const MetricSample = traits.MetricSample;
 const Label = traits.Label;
 
+const BufferWriter = struct {
+    list: std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+
+    pub fn writeAll(self: *BufferWriter, bytes: []const u8) !void {
+        try self.list.appendSlice(self.allocator, bytes);
+    }
+
+    pub fn print(self: *BufferWriter, comptime fmt: []const u8, args: anytype) !void {
+        const formatted = try std.fmt.allocPrint(self.allocator, fmt, args);
+        defer self.allocator.free(formatted);
+        try self.list.appendSlice(self.allocator, formatted);
+    }
+};
+
 /// 转义标签值（参照 Prometheus 规范）
 /// 规则：
 ///   - 反斜杠 → \\
 ///   - 换行符 → \n
 ///   - 双引号 → \"
 fn escapeLabelValue(allocator: std.mem.Allocator, value: []const u8) ![]u8 {
-    var result = std.ArrayList(u8).init(allocator);
-    errdefer result.deinit();
+    var result: std.ArrayList(u8) = .empty;
+    errdefer result.deinit(allocator);
     for (value) |c| {
         switch (c) {
-            '\\' => try result.appendSlice("\\\\"),
-            '"' => try result.appendSlice("\\\""),
-            '\n' => try result.appendSlice("\\n"),
-            else => try result.append(c),
+            '\\' => try result.appendSlice(allocator, "\\\\"),
+            '"' => try result.appendSlice(allocator, "\\\""),
+            '\n' => try result.appendSlice(allocator, "\\n"),
+            else => try result.append(allocator, c),
         }
     }
-    return result.toOwnedSlice();
+    return result.toOwnedSlice(allocator);
 }
 
 /// 渲染单个样本的标签 `{k1="v1",k2="v2"}` 或空字符串（无标签时）
@@ -82,12 +97,15 @@ pub fn renderPrometheus(allocator: std.mem.Allocator, writer: anytype, families:
     }
 }
 
-/// 便捷函数：渲染到 ArrayList
+/// 便捷函数：渲染到字节切片
 pub fn renderToBuffer(allocator: std.mem.Allocator, families: []const MetricFamily) ![]u8 {
-    var buf = std.ArrayList(u8).init(allocator);
-    errdefer buf.deinit();
-    try renderPrometheus(allocator, buf.writer(), families);
-    return buf.toOwnedSlice();
+    var bw = BufferWriter{
+        .list = .empty,
+        .allocator = allocator,
+    };
+    errdefer bw.list.deinit(allocator);
+    try renderPrometheus(allocator, &bw, families);
+    return bw.list.toOwnedSlice(allocator);
 }
 
 // ============================================================================

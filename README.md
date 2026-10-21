@@ -16,12 +16,13 @@
 │  应用层 (zlwebserver / zlquic / 用户自研应用)          │
 └───────────────────────────┬────────────────────────────┘
                             │
-┌───────────────────────────▼────────────────────────────┐
+┌────────────────────────────────────────────────────────┐
 │  zlcore                                                │
-│  ├── traits/    运行时、Worker、事件循环、缓冲池、Socket、TLS 契约 │
-│  ├── impl/      HugePage 缓冲池、任务窃取池、标准 TLS 1.3 软引擎 │
-│  ├── protocols/ HTTP/1.1 零拷贝解析器与高性能路由器      │
-│  └── utils/     SPSC 无锁环形缓冲区、时间轮、硬件哈希工具 │
+│  ├── traits/    Socket (23 API 契约)、Runtime、TLS、Crypto │
+│  ├── impl/      POSIX Socket、纯 Zig TLS 1.3、QUIC Provider│
+│  ├── backends/  zlstack UDS IPC + HugePage SPSC 数据面客户端 │
+│  ├── protocols/ UDP 零拷贝数据报抽象 (UdpDatagramView)    │
+│  └── utils/     SPSC 环形缓冲、CPU 亲和性、Prometheus 导出器 │
 └───────────────────────────┬────────────────────────────┘
                             │
 ┌───────────────────────────▼────────────────────────────┐
@@ -30,19 +31,20 @@
 ```
 
 ### 1. 契约层 (`traits`)
+- **`socket`**：统一网络套接字操作契约（`isSocketApi` 编译期校验 23 个严格方法，零开销静态单态化）。
 - **`runtime` & `worker`**：工作线程生命周期、CPU 亲和性绑核与任务调度抽象。
-- **`event_loop`**：统一事件驱动循环抽象（支持标准 epoll 与用户态轮询引擎）。
 - **`buffer_pool`**：零拷贝内存池抽象，支持预分配与 HugePage 大页管理。
-- **`socket`**：统一网络套接字操作契约（非阻塞 I/O、事件收割、零拷贝借出）。
-- **`tls` & `crypto`**：传输层安全与现代对称/非对称加密原语抽象（AES-GCM、ChaCha20-Poly1305、X25519、HKDF）。
+- **`tls` & `crypto`**：现代传输层安全与密码原语契约（AES-GCM、ChaCha20-Poly1305、国密 SM4/SM3、ML-KEM-768）。
 
 ### 2. 实现层 (`impl`)
-- **`default_buffer_pool`**：支持 2MB/1GB HugePage 的无碎片化定长内存池。
-- **`default_task_pool`**：支持任务提交与高并发并发调度的任务池。
-- **`tls/sw_engine`**：严格遵循 RFC 8446 标准的软件 TLS 1.3 Record 层收发引擎。
+- **`posix`**：基于 epoll 的零依赖 Linux 内核网络后端（支持 IPv4/IPv6 双栈）。
+- **`tls`**：严格遵循 RFC 8446 标准的纯 Zig TLS 1.3 软引擎，结合 Custom Memory BIO 消除堆分配。
+- **`quic`**：为 `zlquic` 注入原生 `CryptoProvider`、`TransportProvider` 与 `TlsHandshakeProvider`。
+- **`default`**：开箱即用的默认运行时、内存池与任务池实现。
 
-### 3. 协议层 (`protocols`)
-- **`http`**：基于状态机与编译期（Comptime）优化的 HTTP/1.1 零拷贝解析与路由引擎。
+### 3. 数据面后端与协议层 (`backends` / `protocols`)
+- **`backends/zlstack`**：与 `zlstackd` 协同的极速客户端运行时（UDS 控制面 + HugePage 共享内存 SPSC 环）。
+- **`protocols/udp`**：双后端透明解耦的 UDP 协议抽象与结构化零拷贝数据报视图。
 
 ---
 
@@ -51,14 +53,21 @@
 ### 环境要求
 - [Zig](https://ziglang.org/) `0.16.0`
 
-### 构建
+### 本地严苛门禁（改动必跑）
 ```bash
-zig build
+./scripts/ci_gate.sh          # 唯一本地 Fail-Closed 门禁（双后端测试 + ReleaseFast 构建 + 边界审计）
+```
+
+### 常规构建
+```bash
+zig build                     # 默认 POSIX 后端
+zig build -Dbackend=zlstack   # 启用 zlstack 后端
+zig build -Doptimize=ReleaseFast  # 生产优化构建
 ```
 
 ### 单元测试
 ```bash
-zig build test
+zig build test                # 运行全量单元与集成测试 (100 项测试全部绿灯)
 ```
 
 ---

@@ -21,8 +21,11 @@ pub const DefaultEventLoop = struct {
     pub fn wait(self: *DefaultEventLoop, timeout: i32) !usize {
         _ = self;
         if (timeout > 0) {
-            const ns: u64 = @intCast(@as(u64, @intCast(timeout)) * std.time.ns_per_ms);
-            std.time.sleep(ns);
+            const ts = std.os.linux.timespec{
+                .sec = @intCast(@divTrunc(timeout, 1000)),
+                .nsec = @intCast(@rem(timeout, 1000) * 1_000_000),
+            };
+            _ = std.os.linux.nanosleep(&ts, null);
         }
         return 0;
     }

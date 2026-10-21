@@ -1,52 +1,29 @@
 # zlcore 架构文档
 
-> 文档状态：stable  
-> 适用分支：main  
-> 最近更新时间：2026-07-13
+> 文档状态：CURRENT  
+> 适用分支：main / dev  
+> 最近更新时间：2026-10-21
 
 ## 1. 概述
 
-zlcore 是 z-link-net 项目的通用运行时基座层，采用双轨制多态设计（动态 vtable + 静态泛型），为上层应用提供统一的接口抽象和多种后端实现。
+zlcore 是 z-link-net 项目的通用运行时基座层，采用静态泛型单态化（Monomorphism）消除抽象税，为上层应用提供统一的双后端接口契约。
 
 ### 核心设计原则
 
-- **依赖倒置**：上层依赖 traits 接口，不依赖具体实现
-- **双轨多态**：运行时通过 vtable 动态分发，编译期通过泛型静态分发
-- **编译期后端选择**：通过 `-Dbackend` 编译选项选择网络后端
-- **零开销抽象**：vtable 间接调用在热点路径中可通过泛型内联消除
-- **缓存行对齐**：热路径数据结构使用 cache line 对齐防止伪共享
+- **依赖倒置**：上层依赖 traits 契约接口，不依赖具体驱动与协议引擎实现
+- **零开销抽象**：弃用运行时 vtable 间接寻址，热路径采用编译期 `comptime if` 内联展开
+- **编译期后端选择**：通过 `-Dbackend` 构建选项选择 POSIX 或 zlstack 网络后端
+- **纯原生密码栈**：纯 Zig 实现 TLS 1.3、国密 SM4/SM3 与后量子 ML-KEM-768，支持零拷贝 BIO
+- **缓存行对齐**：热路径数据结构强制 64 字节对齐，彻底消除多核伪共享
 
-## 2. 双轨多态设计
+## 2. 静态单态化设计（Zero Abstraction Tax）
 
-### 2.1 动态多态（vtable）
-
-所有 traits 接口使用 `ptr + vtable` 模式：
+所有 Socket 交互通过编译期单态化分流：
 
 ```zig
-pub const Runtime = struct {
-    ptr: *anyopaque,
-    vtable: *const VTable,
-    pub const VTable = struct {
-        init: *const fn (*anyopaque, config.Config) anyerror!void,
-        deinit: *const fn (*anyopaque) void,
-        start: *const fn (*anyopaque) anyerror!void,
-        stop: *const fn (*anyopaque) void,
-        getWorker: *const fn (*anyopaque, usize) ?worker.Worker,
-        getWorkerCount: *const fn (*anyopaque) usize,
-        getConfig: *const fn (*anyopaque) config.Config,
-    };
-};
-```
+// traits/socket.zig 定义 isSocketApi 编译期静态鸭子类型契约
+// impl/posix/socket.zig 与 backends/zlstack/socket.zig 提供行为同构实现
 
-### 2.2 静态多态（comptime 泛型）
-
-具体实现通过泛型参数在编译期选择：
-
-```zig
-// socket.zig (trait) 定义了接口契约
-// impl/posix/socket.zig 和 backends/zlstack/socket.zig 提供实现
-
-// 编译期选择：
 pub const socket = if (build_options.enable_zlstack)
     @import("backends/zlstack/socket.zig")
 else
@@ -57,53 +34,63 @@ else
 
 ```
 zlcore
-├── traits/           # 抽象接口定义
-│   ├── socket.zig         # 网络套接字（11 个核心方法）
-│   ├── runtime.zig        # 运行时生命周期（6 个方法 + Builder）
-│   ├── event_loop.zig     # 事件循环（5 个方法）
-│   ├── worker.zig         # Worker 单元（9 个方法）
-│   ├── buffer_pool.zig    # 缓冲区池（6 个方法）
-│   ├── task_pool.zig      # 任务池（6 个方法）
-│   ├── config.zig         # 配置管理（7 个方法 + 观察者）
-│   ├── logger.zig         # 日志（6 个方法）
-│   ├── resource_limit.zig # 资源限制（8 个方法）
+├── traits/           # 核心契约与抽象定义
+│   ├── socket.zig         # 网络套接字（isSocketApi 23 个严格签名）
+│   ├── runtime.zig        # 运行时生命周期（含 RuntimeBuilder 默认工厂）
+│   ├── event_loop.zig     # 事件循环契约
+│   ├── worker.zig         # Worker 单元契约
+│   ├── buffer_pool.zig    # 缓冲区池契约
+│   ├── task_pool.zig      # 任务池契约
+│   ├── config.zig         # 配置管理
+│   ├── logger.zig         # 日志
+│   ├── resource_limit.zig # 资源限制
 │   ├── crypto.zig         # 加密原语（AEAD/哈希/HMAC/HKDF/密钥交换）
-│   ├── tls.zig            # TLS 协议（TLS 1.2/1.3）
+│   ├── tls.zig            # TLS 协议契约
 │   └── metrics.zig        # 指标采集（Counter/Gauge/Histogram）
-├── impl/             # 接口实现
-│   ├── default/           # 默认实现（mock/dummy）
-│   ├── kernel/            # epoll 内核实现
-│   └── posix/             # POSIX socket 实现
-├── backends/         # 后端实现
-│   └── zlstack/           # zlstack 用户态后端
-└── utils/            # 工具模块
+├── impl/             # 核心实现
+│   ├── posix/             # Linux 内核 POSIX socket 实现 (epoll + 零依赖)
+│   ├── tls/               # 纯 Zig 零拷贝 TLS 1.3 软引擎 (RFC 8446 / SM4 / ML-KEM)
+│   ├── quic/              # QUIC Crypto / Transport / TlsHandshake Provider 实现
+│   ├── default/           # 默认实现（mock/dummy，含 DefaultRuntime）
+│   └── kernel/            # epoll 内核包装
+├── backends/         # 用户态数据面客户端
+│   └── zlstack/           # 基于 UDS IPC + HugePage SPSC Sub-Ring 的极速数据面
+└── utils/            # 高性能工具库（CPU亲和性、SPSC环、mmap缓存、Prometheus）
 ```
 
-## 4. Socket 接口
+## 4. Socket 接口规范（isSocketApi 23 个契约方法）
 
-### 4.1 核心方法
-
-| 方法 | 签名 | 说明 |
-|------|------|------|
-| `registerWorker` | `(config: WorkerConfig) !u32` | 注册 Worker，返回队列 ID |
-| `unregisterWorker` | `(queue_id: u32) void` | 注销 Worker |
-| `listen` | `(port: u16) !u64` | 创建 TCP 监听器 |
-| `accept` | `(listener_id: u64) !u64` | 接受连接 |
-| `connect` | `(host: []const u8, port: u16) !u64` | 发起连接 |
-| `send` | `(conn_id: u64, buf: []const u8) !usize` | 发送数据 |
-| `recv` | `(conn_id: u64, out: []u8) !usize` | 接收数据 |
-| `close` | `(conn_id: u64) !void` | 关闭连接 |
-| `waitOn` | `(worker_id: u16, timeout_ms: i32) !usize` | 等待事件 |
-| `driveOnce` | `() !usize` | 轻量驱动 |
-| `driveAndPublish` | `() !usize` | 驱动 + 发布事件 |
-| `reapOn` | `(worker_id: u16) ?SocketEvent` | 收割事件 |
-| `sendBatchMulti` | `(reqs: []const SendRequest) !usize` | 批量发送 |
+| 类别 | 方法 | 签名 | 说明 |
+| :--- | :--- | :--- | :--- |
+| **生命周期** | `initRuntime` | `() void` | 初始化网络运行时状态 |
+| | `registerWorker` | `(config: WorkerConfig) !u32` | 注册 Worker 并获取专属队列/Shard ID |
+| | `unregisterWorker` | `(queue_id: u32) void` | 注销 Worker 并释放关联资源 |
+| | `getWorkersCount` | `(allocator) usize` | 获取当前活跃 Worker 数量 |
+| | `getQueueCount` | `(allocator) usize` | 获取当前队列总数 |
+| **TCP 数据面** | `listen` | `(port: u16) !u64` | 监听 TCP 端口，返回 listener 句柄 |
+| | `accept` | `(listener_id: u64) !u64` | 接受就绪连接，返回 conn_id |
+| | `connect` | `(host: []const u8, port: u16) !u64` | 非阻塞发起连接 (支持 IPv4/IPv6) |
+| | `send` | `(conn_id: u64, buf: []const u8) !usize` | 发送数据 |
+| | `recv` | `(conn_id: u64, out: []u8) !usize` | 接收数据至外部缓冲区 |
+| | `close` | `(conn_id: u64) !void` | 关闭连接并清收状态 |
+| | `sendBatchMulti` | `(reqs: []const SendRequest) !usize` | 多连接批量平铺发送 |
+| **事件驱动** | `waitOn` | `(worker_id: u16, timeout_ms: i32) !usize` | 等待就绪事件 |
+| | `driveOnce` | `() !usize` | 非阻塞轮询并驱动事件循环单步 |
+| | `driveAndPublish` | `() !usize` | 驱动并发布就绪事件 |
+| | `reapOn` | `(worker_id: u16) ?SocketEvent` | 收割单个已就绪事件 |
+| **UDP 数据面** | `udpOpen` | `(port: u16) !UdpHandle` | 绑定并打开 UDP 端口 |
+| | `udpClose` | `(handle: UdpHandle) !void` | 关闭 UDP 端口 |
+| | `udpSendTo` | `(h, dst_ip, dst_port, data) !usize` | 发送 UDP 数据报 |
+| | `udpRecv` | `(handle: UdpHandle, out: []u8) !UdpRecv` | 拷贝接收 UDP 数据报 |
+| **零拷贝租约** | `recvZc` | `(handle: UdpHandle) !ZcBuffer` | 零拷贝接收 UDP 数据载荷 |
+| | `recvUdpZc` | `(handle: UdpHandle) !UdpDatagramView` | 结构化零拷贝接收（含对端 IP/端口/租约/GSO） |
+| | `releaseZcBuffer` | `(zc_handle: *anyopaque) void` | 归还零拷贝租约槽位至底层物理池 |
 
 ### 4.2 事件类型
 
 ```zig
 pub const SocketEvent = struct {
-    typ: zabi.EventType,       // accept_ready | connected | recv_ready | send_ready | closed | err
+    typ: zabi.EventType,       // accept_ready | recv_ready | send_ready | closed | err | connected | udp_recv_ready | reset
     conn_id: ?u64 = null,
     listener_id: ?u64 = null,
     data: ?[]const u8 = null,
