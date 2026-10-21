@@ -75,5 +75,11 @@ pub fn mapIpcError(status: i32) anyerror {
         .NOT_SUPPORTED => error.NotSupported,
         .BACKEND_UNAVAILABLE => error.BackendUnavailable,
         .UNKNOWN => error.Unknown,
+        .CONN_RESET => error.ConnectionReset,
+        .TIMED_OUT => error.TimedOut,
+        .CONN_REFUSED => error.ConnectionRefused,
+        .ADDR_IN_USE => error.AddressInUse,
+        .CLOSED => error.Closed,
+        .BUFFER_TOO_SMALL => error.BufferTooSmall,
     };
 }
