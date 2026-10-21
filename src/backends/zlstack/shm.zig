@@ -711,13 +711,19 @@ pub fn poolUdpRxPopBatch(caller_worker_id: ?u16, out_descs: []zabi.shm_pool.ShmU
     return total_popped;
 }
 
+threadlocal var tl_udp_rx_cache: [32]zabi.shm_pool.ShmUdpDesc = undefined;
+threadlocal var tl_udp_rx_head: usize = 0;
+threadlocal var tl_udp_rx_count: usize = 0;
+
 pub fn poolUdpRxPop(out_desc: *zabi.shm_pool.ShmUdpDesc) bool {
-    var buf: [1]zabi.shm_pool.ShmUdpDesc = undefined;
-    if (poolUdpRxPopBatch(tl_worker_id, &buf) > 0) {
-        out_desc.* = buf[0];
-        return true;
+    if (tl_udp_rx_head >= tl_udp_rx_count) {
+        tl_udp_rx_head = 0;
+        tl_udp_rx_count = poolUdpRxPopBatch(tl_worker_id, &tl_udp_rx_cache);
+        if (tl_udp_rx_count == 0) return false;
     }
-    return false;
+    out_desc.* = tl_udp_rx_cache[tl_udp_rx_head];
+    tl_udp_rx_head += 1;
+    return true;
 }
 
 pub fn poolAcceptPopBatch(out_slots: []ShmAcceptSlot) usize {
