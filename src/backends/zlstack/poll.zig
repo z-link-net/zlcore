@@ -209,12 +209,18 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
                 }) catch {};
             }
             // P0-UDP: 唤醒持有就绪 UDP 数据包的目标 Shard Worker
+            const w_count = if (shm.tl_worker_count > 0) shm.tl_worker_count else (if (runtime.g_worker_count > 0) @as(u16, @intCast(runtime.g_worker_count)) else 1);
             for (0..zabi.shm_pool.MAX_SHM_SHARDS) |s| {
                 if (shm.udpSubRingHasPending(s)) {
-                    if (s == worker_id) {
+                    const target_w: u16 = if (w_count >= zabi.shm_pool.MAX_SHM_SHARDS)
+                        @intCast(s % zabi.shm_pool.MAX_SHM_SHARDS)
+                    else
+                        @intCast(s % w_count);
+
+                    if (target_w == worker_id) {
                         count += 1;
                     } else {
-                        event_queue.wakeWorker(@intCast(s));
+                        event_queue.wakeWorker(target_w);
                     }
                 }
             }
