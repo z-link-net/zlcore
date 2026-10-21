@@ -1,4 +1,4 @@
-// 基于内核分配器的缓冲区池实现：每次分配直接调用 allocator，不预分配内存池
+// @deprecated: 早期内核无预分配分配器包装实现。生产环境使用 default_buffer_pool 或 zlstack 共享内存池。
 const std = @import("std");
 const traits = @import("../../traits/buffer_pool.zig");
 

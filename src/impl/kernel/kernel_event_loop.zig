@@ -1,4 +1,4 @@
-// 基于 epoll 的内核事件循环实现：直接调用 Linux epoll 系统调用处理 I/O 事件
+// @deprecated: 早期内核 epoll 虚表实验实现。生产环境不使用此虚表封装，统一使用 zlcore.impl.socket。
 const std = @import("std");
 const traits = @import("../../traits/event_loop.zig");
 

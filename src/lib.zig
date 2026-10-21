@@ -42,50 +42,42 @@ pub const traits = struct {
     pub const socket = @import("traits/socket.zig");
 };
 
+/// 实现层（统一网络入口与默认实现）
+/// 规范约束：上层业务代码统一通过 `zlcore.impl.socket` 进行网络 I/O，内部私有实现由 traits 或 builder 自动收敛。
 pub const impl = struct {
-    // 默认运行时：管理 Worker 生命周期
-    pub const default_runtime = @import("impl/default/default_runtime.zig");
-    // 默认事件循环：Mock/Dummy 实现
-    pub const default_event_loop = @import("impl/default/default_event_loop.zig");
-    // 默认 Worker：组合事件循环/缓冲池/任务池
-    pub const default_worker = @import("impl/default/default_worker.zig");
-    // 默认缓冲区池：支持 HugePage 的内存池
-    pub const default_buffer_pool = @import("impl/default/default_buffer_pool.zig");
-    // 默认配置：内存 KV 存储
-    pub const default_config = @import("impl/default/default_config.zig");
-    // 默认日志：分级输出到 stderr
-    pub const default_logger = @import("impl/default/default_logger.zig");
-    // 默认资源限制：基于预设阈值
-    pub const default_resource_limit = @import("impl/default/default_resource_limit.zig");
-    // 默认任务池：互斥锁保护的任务队列
-    pub const default_task_pool = @import("impl/default/default_task_pool.zig");
-    // 默认监控指标：Counters/Gauges/Histograms
-    pub const default_metrics = @import("impl/default/default_metrics.zig");
-    // 默认加密：基于 Zig 标准库
-    pub const default_crypto = @import("impl/default/default_crypto.zig");
-    // 默认 TLS 引擎：基于 Custom Memory BIO 的软件零拷贝 TLS（阶段三）
-    pub const default_tls = @import("impl/tls/sw_engine.zig");
-    pub const custom_bio = @import("impl/tls/custom_bio.zig");
-    // TLS 核心加密模块（record 层加解密 + 握手状态机 + 国密/后量子原语）
-    pub const tls_record = @import("impl/tls/tls_record.zig");
-    pub const tls_handshake = @import("impl/tls/tls_handshake.zig");
-    pub const sm_crypto = @import("impl/tls/sm_crypto.zig");
-    // 内核事件循环：基于 epoll
-    pub const kernel_event_loop = @import("impl/kernel/kernel_event_loop.zig");
-    // 内核缓冲区池：基于分配器
-    pub const kernel_buffer_pool = @import("impl/kernel/kernel_buffer_pool.zig");
-    // POSIX Socket：epoll 多路复用的 TCP socket
-    pub const posix_socket = @import("impl/posix/socket.zig");
-    // 选择当前的 Socket 实现
+    /// 统一网络套接字门面（依构建选项自动路由至 POSIX epoll 或 zlstack 用户态栈）
     pub const socket = if (build_options.enable_zlstack)
         @import("backends/zlstack/socket.zig")
     else
         @import("impl/posix/socket.zig");
-    // Direct in-process embedded socket adapter
+
+    /// Direct in-process embedded socket adapter
     pub const direct_socket = if (build_options.enable_zlstack)
         @import("backends/zlstack/direct_socket.zig")
     else
         @import("impl/posix/socket.zig");
+
+    // 默认实现（主要供 RuntimeBuilder、单元测试及原型开发收敛使用）
+    pub const default_runtime = @import("impl/default/default_runtime.zig");
+    pub const default_event_loop = @import("impl/default/default_event_loop.zig");
+    pub const default_worker = @import("impl/default/default_worker.zig");
+    pub const default_buffer_pool = @import("impl/default/default_buffer_pool.zig");
+    pub const default_config = @import("impl/default/default_config.zig");
+    pub const default_logger = @import("impl/default/default_logger.zig");
+    pub const default_resource_limit = @import("impl/default/default_resource_limit.zig");
+    pub const default_task_pool = @import("impl/default/default_task_pool.zig");
+    pub const default_metrics = @import("impl/default/default_metrics.zig");
+    pub const default_crypto = @import("impl/default/default_crypto.zig");
+    pub const default_tls = @import("impl/tls/sw_engine.zig");
+    pub const custom_bio = @import("impl/tls/custom_bio.zig");
+    pub const tls_record = @import("impl/tls/tls_record.zig");
+    pub const tls_handshake = @import("impl/tls/tls_handshake.zig");
+    pub const sm_crypto = @import("impl/tls/sm_crypto.zig");
+    pub const posix_socket = @import("impl/posix/socket.zig");
+
+    // 遗留内核虚表实验实现（已废弃，生产统一使用 zlcore.impl.socket）
+    pub const kernel_event_loop = @import("impl/kernel/kernel_event_loop.zig");
+    pub const kernel_buffer_pool = @import("impl/kernel/kernel_buffer_pool.zig");
 };
 
 pub const SocketTransport = enum {
@@ -162,6 +154,7 @@ test {
     _ = @import("utils/prometheus.zig");
     _ = @import("traits/socket.zig");
     _ = @import("traits/runtime.zig");
+    _ = @import("traits/event_loop.zig");
     _ = @import("impl/posix/socket.zig");
     _ = @import("impl/default/default_buffer_pool.zig");
     _ = @import("impl/default/default_crypto.zig");

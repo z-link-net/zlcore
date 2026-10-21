@@ -1,5 +1,6 @@
 // 事件循环抽象接口 - 定义事件循环的核心操作，包括等待事件、回收事件和投递事件
 const std = @import("std");
+const zabi = @import("zlstack_abi");
 
 /// 事件循环抽象对象，通过虚表（VTable）支持多态实现
 pub const EventLoop = struct {
@@ -65,14 +66,17 @@ pub const Event = struct {
     data: ?[]const u8,
 };
 
-/// 事件类型枚举，与 zlstack-abi/src/event.zig EventType 保持一致
-pub const EventType = enum(c_int) {
-    accept_ready = 1,
-    recv_ready = 2,
-    send_ready = 3,
-    closed = 4,
-    err = 5,
-    connected = 6,
-    udp_recv_ready = 7,
-    reset = 8,
-};
+/// 事件类型直接对齐 zabi.EventType（v1 ABI 唯一真相源）
+pub const EventType = zabi.EventType;
+
+test "EventLoop.EventType aligns with zabi.EventType" {
+    const testing = std.testing;
+    try testing.expectEqual(zabi.EventType.accept_ready, EventType.accept_ready);
+    try testing.expectEqual(zabi.EventType.recv_ready, EventType.recv_ready);
+    try testing.expectEqual(zabi.EventType.send_ready, EventType.send_ready);
+    try testing.expectEqual(zabi.EventType.closed, EventType.closed);
+    try testing.expectEqual(zabi.EventType.err, EventType.err);
+    try testing.expectEqual(zabi.EventType.connected, EventType.connected);
+    try testing.expectEqual(zabi.EventType.udp_recv_ready, EventType.udp_recv_ready);
+    try testing.expectEqual(zabi.EventType.reset, EventType.reset);
+}
