@@ -30,14 +30,17 @@ const tp = zlquic.tls_provider;
 /// QUIC TLS 握手提供者 — 基于 zlcore 的 TLS 1.3 原语实现
 pub const QuicTlsHandshakeProvider = struct {
     allocator: std.mem.Allocator,
+    creds: ?tls_handshake.CertificateCredentials = null,
 
     pub fn create(allocator: std.mem.Allocator) !*QuicTlsHandshakeProvider {
         const self = try allocator.create(QuicTlsHandshakeProvider);
-        self.* = .{ .allocator = allocator };
+        const creds = tls_handshake.getDefaultCredentials() catch null;
+        self.* = .{ .allocator = allocator, .creds = creds };
         return self;
     }
 
     pub fn destroy(self: *QuicTlsHandshakeProvider) void {
+        if (self.creds) |*c| c.deinit();
         self.allocator.destroy(self);
     }
 
@@ -82,7 +85,7 @@ pub const QuicTlsHandshakeProvider = struct {
         ch_data: []const u8,
         transport_params: []const u8,
     ) anyerror!tp.ServerFlight {
-        _ = ptr;
+        const self_provider: *QuicTlsHandshakeProvider = @ptrCast(@alignCast(ptr));
 
         // 分配并初始化握手状态
         const state = try allocator.create(HandshakeState);
@@ -90,8 +93,12 @@ pub const QuicTlsHandshakeProvider = struct {
         state.* = .{};
         try tls_handshake.processClientHello(&state.keys, ch_data);
 
-        var creds = try tls_handshake.getDefaultCredentials();
-        defer creds.deinit();
+        var fallback_creds: ?tls_handshake.CertificateCredentials = null;
+        defer if (fallback_creds) |*fc| fc.deinit();
+        const creds = if (self_provider.creds) |*c| c else blk: {
+            fallback_creds = try tls_handshake.getDefaultCredentials();
+            break :blk &fallback_creds.?;
+        };
 
         var sh_buf: [512]u8 = undefined;
         var tx_p: usize = 0;
