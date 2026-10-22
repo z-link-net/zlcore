@@ -88,8 +88,10 @@ pub const DefaultRuntime = struct {
     }
 
     // vtable：启动运行时，根据配置创建指定数量的 Worker
+    // 幂等：重复 start 直接返回，否则会覆盖 workers 切片并泄漏上一轮 Worker。
     fn vStart(ptr: *anyopaque) anyerror!void {
         const self = @as(*DefaultRuntime, @ptrCast(@alignCast(ptr)));
+        if (self.workers.len > 0) return;
         // 读取 Config 中的 worker_count，默认为 1
         const raw = self.config.get(config_traits.Config.keys.worker_count);
         const count: usize = if (raw) |s|

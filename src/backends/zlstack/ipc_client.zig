@@ -8,6 +8,7 @@ const conn = @import("conn.zig");
 const worker_epoll = @import("worker_epoll.zig");
 const event_queue = @import("event_queue.zig");
 const pending_rx = @import("pending_rx.zig");
+const close_queue = @import("close_queue.zig");
 const socket_traits = @import("../../traits/socket.zig");
 const Mutex = @import("../../utils/mutex.zig").Mutex;
 
@@ -30,12 +31,67 @@ const AcceptConnResp = zabi.ipc.AcceptConnResp;
 const AcceptBatchReq = zabi.ipc.AcceptBatchReq;
 const AcceptBatchResp = zabi.ipc.AcceptBatchResp;
 
+/// 单条在途 IPC 命令。跨线程可见性规则：
+/// - `expected_type` 在占用槽位前写入，发布后只读；
+/// - `response` 只由持有槽位的线程读取，发布/取走通过 `has_response` 的
+///   release/acquire 同步，消除"先写字段、后置标志"的可见性裂缝。
 const PendingCommand = struct {
     expected_type: IpcMsgType,
-    response: ?ipc.IpcRecord = null,
+    response: ipc.IpcRecord = undefined,
+    has_response: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    /// 由 pump 线程写入：先落 response 再 release-store 标志。
+    fn setResponse(self: *PendingCommand, record: ipc.IpcRecord) void {
+        self.response = record;
+        self.has_response.store(true, .release);
+    }
+
+    fn hasResponse(self: *const PendingCommand) bool {
+        return self.has_response.load(.acquire);
+    }
+
+    /// 取走响应并复位标志；未发布时返回 null。
+    fn takeResponse(self: *PendingCommand) ?ipc.IpcRecord {
+        if (!self.has_response.load(.acquire)) return null;
+        const record = self.response;
+        self.response = undefined;
+        self.has_response.store(false, .release);
+        return record;
+    }
+
+    /// 丢弃残留响应并关闭随附 fd，防止错误路径 fd 泄漏。
+    fn discardResponse(self: *PendingCommand) void {
+        if (self.has_response.load(.acquire)) {
+            var record = self.response;
+            self.response = undefined;
+            self.has_response.store(false, .release);
+            record.closeFds();
+        }
+    }
 };
 
-pub var in_flight_command: ?*PendingCommand = null;
+/// 全局唯一在途命令槽位（0 = 空闲）。
+/// 用原子槽替代 `?*PendingCommand` 普通全局变量：原实现的"判空 → 赋值"
+/// 是两个独立读写，多 worker 可同时通过判空后互相覆盖，响应被路由到错误
+/// 栈帧（TOCTOU）。cmpxchg 把"占用"变成单次原子操作。
+var in_flight_slot = std.atomic.Value(usize).init(0);
+
+/// 无锁窥视：仅供 poll/pump 判断当前是否有在途命令，不要据此写 *pending。
+pub inline fn peekInFlight() ?*PendingCommand {
+    const raw = in_flight_slot.load(.acquire);
+    if (raw == 0) return null;
+    return @ptrFromInt(raw);
+}
+
+/// 占用在途槽位；已被占用返回 false，由调用方按 NotConnected/WouldBlock 处理。
+fn claimInFlight(pending: *PendingCommand) bool {
+    return in_flight_slot.cmpxchgStrong(0, @intFromPtr(pending), .acq_rel, .acquire) == null;
+}
+
+fn releaseInFlight() void {
+    in_flight_slot.store(0, .release);
+}
+
 var test_pending_command: PendingCommand = undefined;
 
 fn registerAppOnFd(fd: i32, msg_type: IpcMsgType, pid: i32, worker_count: u32) !RegisterAppResp {
@@ -75,7 +131,7 @@ pub fn closeIpcConnection() void {
     ipc.queue_eventfd = -1;
     ipc.ipc_connected = false;
     ipc.ipc_connection_count = 0;
-    if (in_flight_command) |pending| pending.response = null;
+    if (peekInFlight()) |pending| pending.discardResponse();
 }
 
 fn rollbackPreReadyInit() void {
@@ -112,7 +168,7 @@ fn rollbackPreReadyInit() void {
     ipc.ipc_connected = false;
     ipc.ipc_connection_count = 0;
     ipc.ipc_connections = [_]ipc.IpcConnection{.{}} ** ipc.MAX_IPC_CONNECTIONS;
-    if (in_flight_command) |pending| pending.response = null;
+    if (peekInFlight()) |pending| pending.discardResponse();
 }
 
 pub fn initRuntime() !void {
@@ -320,7 +376,7 @@ pub fn isUdsFd(fd: i32) bool {
 }
 
 /// pumpIpc: drain MAIN UDS connection (connection 0), dispatching async events and routing
-/// sync responses to the global in_flight_command (used by non-accept IPC).
+/// sync responses to the global in-flight command slot (used by non-accept IPC).
 pub fn pumpIpc() !bool {
     if (!ipc.ipc_connected or ipc.uds_fd < 0) return error.NotConnected;
     var read_any = false;
@@ -337,23 +393,25 @@ pub fn pumpIpc() !bool {
             };
             continue;
         }
+        // 每条记录都重新窥视槽位：本轮 pump 期间槽位可能被占用或释放。
+        const maybe_pending = peekInFlight();
         if (record.header.msg_type == .close_conn or record.header.msg_type == .close_conn_batch) {
-            if (in_flight_command == null or (in_flight_command.?.expected_type != .close_conn and in_flight_command.?.expected_type != .close_conn_batch)) {
+            if (maybe_pending == null or (maybe_pending.?.expected_type != .close_conn and maybe_pending.?.expected_type != .close_conn_batch)) {
                 record.closeFds();
                 continue;
             }
         }
-        const pending = in_flight_command orelse {
-            std.log.warn("pumpIpc: in_flight_command is null, discarding msg_type={any}", .{record.header.msg_type});
+        const pending = maybe_pending orelse {
+            std.log.warn("pumpIpc: in-flight slot is empty, discarding msg_type={any}", .{record.header.msg_type});
             record.closeFds();
             continue;
         };
-        if (record.header.msg_type != pending.expected_type or pending.response != null) {
+        if (record.header.msg_type != pending.expected_type or pending.hasResponse()) {
             std.log.warn("pumpIpc: discarding stale/mismatched msg: got={any} expected={any}", .{ record.header.msg_type, pending.expected_type });
             record.closeFds();
             continue;
         }
-        pending.response = record;
+        pending.setResponse(record);
     }
     return read_any;
 }
@@ -381,19 +439,19 @@ fn pumpIpcOnConn(c: *ipc.IpcConnection, pending: *PendingCommand) !bool {
                 continue;
             }
         }
-        if (record.header.msg_type != pending.expected_type or pending.response != null) {
+        if (record.header.msg_type != pending.expected_type or pending.hasResponse()) {
             std.log.warn("pumpIpcOnConn: discarding stale/mismatched msg: got={any} expected={any}", .{ record.header.msg_type, pending.expected_type });
             record.closeFds();
             continue;
         }
-        pending.response = record;
+        pending.setResponse(record);
     }
     return read_any;
 }
 
 fn waitForIpcResponse(pending: *PendingCommand) !void {
     var events: [4]std.os.linux.epoll_event = undefined;
-    while (pending.response == null) {
+    while (!pending.hasResponse()) {
         // Debug builds can spend several seconds creating listeners across all
         // AF_XDP shards. Keep the control socket alive long enough for the
         // synchronous response instead of timing out and closing the UDS.
@@ -416,7 +474,7 @@ fn waitForIpcResponseOnConn(c: *ipc.IpcConnection, pending: *PendingCommand) !vo
         // Fallback: connection has no dedicated epoll, spin on recv.
         return waitForIpcResponse(pending);
     }
-    while (pending.response == null) {
+    while (!pending.hasResponse()) {
         const rc = std.os.linux.syscall4(std.os.linux.SYS.epoll_wait, @intCast(epoll_fd), @intFromPtr(&events), events.len, 30000);
         const err = std.os.linux.errno(rc);
         if (err == .INTR) continue;
@@ -463,8 +521,7 @@ fn issueIpcCommandOnConn(
         }
         return err;
     };
-    var record = pending.response orelse return error.MissingResponse;
-    pending.response = null;
+    var record = pending.takeResponse() orelse return error.MissingResponse;
     defer record.closeFds();
     if (record.payload_len != @sizeOf(Resp)) return error.InvalidResponse;
     if (rx_fd_out) |out| out.* = if (record.fd_count == 2) record.fds[0] else -1;
@@ -528,12 +585,12 @@ fn issueAcceptConn(req: AcceptConnReq, rx_fd_out: *i32, tx_fd_out: *i32) !Accept
 }
 
 pub fn issueIpcCommand(fd: i32, comptime Resp: type, msg_type: IpcMsgType, req: anytype, rx_fd_out: ?*i32, tx_fd_out: ?*i32) !Resp {
-    if (!ipc.ipc_connected or !isUdsFd(fd) or in_flight_command != null) return error.NotConnected;
+    if (!ipc.ipc_connected or !isUdsFd(fd)) return error.NotConnected;
     var pending = PendingCommand{ .expected_type = msg_type };
-    in_flight_command = &pending;
+    if (!claimInFlight(&pending)) return error.NotConnected;
     defer {
-        if (pending.response) |*record| record.closeFds();
-        in_flight_command = null;
+        pending.discardResponse();
+        releaseInFlight();
     }
     ipc.sendIpcRecord(fd, msg_type, std.mem.asBytes(&req)) catch |err| {
         // P0-FIX: 不在瞬态错误时关闭 UDS 连接。
@@ -562,8 +619,7 @@ pub fn issueIpcCommand(fd: i32, comptime Resp: type, msg_type: IpcMsgType, req: 
         }
         return err;
     };
-    var record = pending.response orelse return error.MissingResponse;
-    pending.response = null;
+    var record = pending.takeResponse() orelse return error.MissingResponse;
     defer record.closeFds();
     if (record.payload_len != @sizeOf(Resp)) return error.InvalidResponse;
     if (rx_fd_out) |out| out.* = if (record.fd_count == 2) record.fds[0] else -1;
@@ -579,7 +635,8 @@ pub fn testPrepareIpcPump(fd: i32, expected_type: IpcMsgType) void {
     ipc.ipc_connected = true;
     ipc.queue_eventfd = -1;
     test_pending_command = .{ .expected_type = expected_type };
-    in_flight_command = &test_pending_command;
+    releaseInFlight();
+    _ = claimInFlight(&test_pending_command);
 }
 
 pub fn testPumpIpc() !void {
@@ -587,8 +644,7 @@ pub fn testPumpIpc() !void {
 }
 
 pub fn testTakeResponse(comptime Resp: type) !Resp {
-    var record = test_pending_command.response orelse return error.MissingResponse;
-    test_pending_command.response = null;
+    var record = test_pending_command.takeResponse() orelse return error.MissingResponse;
     defer record.closeFds();
     if (record.payload_len != @sizeOf(Resp)) return error.InvalidResponse;
     const response: *align(1) const Resp = @ptrCast(record.payload[0..@sizeOf(Resp)].ptr);
@@ -596,9 +652,8 @@ pub fn testTakeResponse(comptime Resp: type) !Resp {
 }
 
 pub fn testFinishIpcPump() void {
-    if (test_pending_command.response) |*record| record.closeFds();
-    test_pending_command.response = null;
-    in_flight_command = null;
+    test_pending_command.discardResponse();
+    releaseInFlight();
     ipc.uds_fd = -1;
     ipc.ipc_connected = false;
 }
@@ -652,15 +707,14 @@ pub fn enableZeroCopyTxLocked() !void {
         const msg_type = zabi.ipc.IpcMsgType.share_umem;
         const req = zabi.ipc.ShareUmemReq{ .queue_id = q };
         var pending = PendingCommand{ .expected_type = msg_type };
-        in_flight_command = &pending;
+        if (!claimInFlight(&pending)) return error.WouldBlock;
         defer {
-            if (pending.response) |*record| record.closeFds();
-            in_flight_command = null;
+            pending.discardResponse();
+            releaseInFlight();
         }
         try ipc.sendIpcRecord(ipc.uds_fd, msg_type, std.mem.asBytes(&req));
         try waitForIpcResponse(&pending);
-        var record = pending.response orelse return error.MissingResponse;
-        pending.response = null;
+        var record = pending.takeResponse() orelse return error.MissingResponse;
         defer record.closeFds();
 
         if (record.payload_len != @sizeOf(zabi.ipc.ShareUmemResp)) return error.InvalidResponse;
@@ -744,18 +798,29 @@ pub fn listen(port: u16) !u64 {
         return mapIpcError(resp.status);
     }
 
-    const c = std.heap.c_allocator.create(conn.Connection) catch unreachable;
+    const c = std.heap.c_allocator.create(conn.Connection) catch |err| {
+        // 本地分配失败时回滚 daemon 侧 listener，避免孤儿监听占用端口
+        const rollback = zabi.ipc.CloseConnReq{ .conn_id = resp.listener_id };
+        _ = issueIpcCommand(ipc.uds_fd, zabi.ipc.CloseConnResp, .close_conn, rollback, null, null) catch {};
+        return err;
+    };
+    errdefer conn.releaseConn(c);
     c.* = .{
         .conn_id = resp.listener_id,
         .state = .listening,
         .rx_eventfd = -1,
         .tx_eventfd = -1,
         .partial_desc = null,
-        .rx_descs = std.ArrayList(ShmDescriptor).initCapacity(std.heap.c_allocator, 0) catch unreachable,
+        .rx_descs = .empty,
         .mutex = .{},
         .ipc_owned = true,
     };
-    try conn.putConnCached(resp.listener_id, c);
+    conn.putConnCached(resp.listener_id, c) catch |err| {
+        // putConnCached 失败（shard map OOM）同样回滚 daemon 侧 listener
+        const rollback = zabi.ipc.CloseConnReq{ .conn_id = resp.listener_id };
+        _ = issueIpcCommand(ipc.uds_fd, zabi.ipc.CloseConnResp, .close_conn, rollback, null, null) catch {};
+        return err;
+    };
     return resp.listener_id;
 }
 
@@ -897,7 +962,7 @@ pub fn acceptOn(listener_id: u64, _worker_id: u16) !u64 {
     const total_workers = @max(runtime.registered_worker_count.load(.acquire), @max(runtime.g_worker_count, 1));
     const conn_owner: u16 = @intCast(mixed % @as(u64, @intCast(total_workers)));
 
-    const c = std.heap.c_allocator.create(conn.Connection) catch unreachable;
+    const c = std.heap.c_allocator.create(conn.Connection) catch return error.OutOfMemory;
     var conn_installed = false;
     errdefer if (!conn_installed) {
         c.rx_descs.deinit(std.heap.c_allocator);
@@ -909,7 +974,7 @@ pub fn acceptOn(listener_id: u64, _worker_id: u16) !u64 {
         .rx_eventfd = rx_fd,
         .tx_eventfd = tx_fd,
         .partial_desc = null,
-        .rx_descs = std.ArrayList(ShmDescriptor).initCapacity(std.heap.c_allocator, 0) catch unreachable,
+        .rx_descs = .empty,
         .mutex = .{},
         .ipc_owned = true,
         .owner_worker_id = conn_owner,
@@ -976,9 +1041,14 @@ pub fn acceptBatch(listener_id: u64, max_count: usize, out_conns: []u64) !usize 
                 mixed ^= mixed >> 31;
                 const conn_owner: u16 = @intCast(mixed % @as(u64, @intCast(@max(runtime.g_worker_count, 1))));
 
-                const c = conn.allocConn() catch unreachable;
+                const c = conn.allocConn() catch {
+                    // OOM: 环上已弹出的 daemon 侧连接无法本地承载，异步 close
+                    // 回收，保持 fail-closed 语义（不产生孤儿连接）。
+                    close_queue.enqueuePendingClose(conn_id);
+                    continue;
+                };
                 c.conn_id = conn_id;
-                c.state = .connected;
+                c.setState(.connected);
                 c.rx_eventfd = -1;
                 c.tx_eventfd = ipc.app_tx_eventfd;
                 c.partial_desc = null;
@@ -1013,9 +1083,14 @@ pub fn acceptBatch(listener_id: u64, max_count: usize, out_conns: []u64) !usize 
                 mixed ^= mixed >> 31;
                 const conn_owner: u16 = @intCast(mixed % @as(u64, @intCast(@max(runtime.g_worker_count, 1))));
 
-                const c = conn.allocConn() catch unreachable;
+                const c = conn.allocConn() catch {
+                    // OOM: 环上已弹出的 daemon 侧连接无法本地承载，异步 close
+                    // 回收，保持 fail-closed 语义（不产生孤儿连接）。
+                    close_queue.enqueuePendingClose(conn_id);
+                    continue;
+                };
                 c.conn_id = conn_id;
-                c.state = .connected;
+                c.setState(.connected);
                 c.rx_eventfd = -1;
                 c.tx_eventfd = ipc.app_tx_eventfd;
                 c.partial_desc = null;
@@ -1081,13 +1156,19 @@ pub fn acceptBatch(listener_id: u64, max_count: usize, out_conns: []u64) !usize 
         mixed ^= mixed >> 31;
         const conn_owner: u16 = @intCast(mixed % @as(u64, @intCast(@max(runtime.g_worker_count, 1))));
 
-        const c = conn.allocConn() catch unreachable;
+        const c = conn.allocConn() catch |err| {
+            // OOM: daemon 侧该连接已建立（eventfds 已送达本进程），通过 close
+            // 队列异步回收（record.closeFds() 由 defer 兜底清理未安装的 fd）。
+            // 保持失败前缀语义：返回错误后调用方下轮重试。
+            close_queue.enqueuePendingClose(conn_id);
+            return err;
+        };
         var conn_installed = false;
         errdefer if (!conn_installed) {
             conn.releaseConn(c);
         };
         c.conn_id = conn_id;
-        c.state = .connected;
+        c.setState(.connected);
         c.rx_eventfd = rx_fd;
         c.tx_eventfd = tx_fd;
         c.partial_desc = null;
@@ -1168,19 +1249,18 @@ fn issueAcceptBatchOnConn(c: *ipc.IpcConnection, req: AcceptBatchReq) !ipc.IpcRe
         }
         return err;
     };
-    const record = pending.response orelse return error.MissingResponse;
-    pending.response = null;
+    const record = pending.takeResponse() orelse return error.MissingResponse;
     return record;
 }
 
 /// 主 UDS 连接上的批量 accept（并发 accept 池不可用时的兜底路径）。
 fn issueAcceptBatchMain(req: AcceptBatchReq) !ipc.IpcRecord {
-    if (!ipc.ipc_connected or !isUdsFd(ipc.uds_fd) or in_flight_command != null) return error.NotConnected;
+    if (!ipc.ipc_connected or !isUdsFd(ipc.uds_fd)) return error.NotConnected;
     var pending = PendingCommand{ .expected_type = .accept_conn_batch };
-    in_flight_command = &pending;
+    if (!claimInFlight(&pending)) return error.NotConnected;
     defer {
-        if (pending.response) |*record| record.closeFds();
-        in_flight_command = null;
+        pending.discardResponse();
+        releaseInFlight();
     }
     ipc.sendIpcRecord(ipc.uds_fd, .accept_conn_batch, std.mem.asBytes(&req)) catch |err| {
         if (err == error.SendFailed) {
@@ -1196,8 +1276,7 @@ fn issueAcceptBatchMain(req: AcceptBatchReq) !ipc.IpcRecord {
         }
         return err;
     };
-    const record = pending.response orelse return error.MissingResponse;
-    pending.response = null;
+    const record = pending.takeResponse() orelse return error.MissingResponse;
     return record;
 }
 
@@ -1207,4 +1286,21 @@ pub const mapIpcError = __ipc_client_conn.mapIpcError;
 
 pub fn testCacheBoundListener(listener_id: u64, ops: anytype) !u64 {
     return cacheBoundListener(listener_id, ops);
+}
+
+test "in-flight command slot enforces single-owner acquisition" {
+    releaseInFlight();
+    var pending = PendingCommand{ .expected_type = .close_conn };
+    try std.testing.expect(peekInFlight() == null);
+    try std.testing.expect(claimInFlight(&pending));
+    try std.testing.expect(peekInFlight().? == &pending);
+
+    // 第二个占用者必须失败：修复前 "判空 → 赋值" 会让它静默覆盖栈帧指针。
+    var other = PendingCommand{ .expected_type = .close_conn };
+    try std.testing.expect(!claimInFlight(&other));
+
+    releaseInFlight();
+    try std.testing.expect(peekInFlight() == null);
+    try std.testing.expect(claimInFlight(&other));
+    releaseInFlight();
 }

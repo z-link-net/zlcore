@@ -35,6 +35,7 @@ pub const LoggerManager = struct {
         return self;
     }
 
+
     // 释放日志管理器，回收队列和自身内存
     pub fn deinit(self: *LoggerManager) void {
         self.allocator.free(self.queues);
@@ -62,33 +63,55 @@ pub const LoggerManager = struct {
     }
 
     // 日志线程的主循环，轮询所有 Worker 队列并输出日志，调用 stop() 后退出
+    //
+    // Zig 0.16 已移除 std.io.getStdOut()：统一改走 std.Io 的 File.writer。
+    // global_single_threaded 提供同步 File IO，不需要额外调度器线程。
     pub fn run(self: *LoggerManager) void {
-        const stdout = std.io.getStdOut().writer();
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var out_buf: [4096]u8 = undefined;
+        var file_writer = std.Io.File.stdout().writer(io, &out_buf);
+        const out = &file_writer.interface;
+
         while (!self.stop_flag.load(.acquire)) {
             var had_work = false;
             for (self.queues) |*q| {
                 while (q.pop()) |log| {
-                    const valid_len = @min(log.len, log.msg.len);
-                    stdout.print("[CPU {}] {s}: {s}\n", .{
-                        log.cpu_id,
-                        @tagName(log.level),
-                        log.msg[0..valid_len],
-                    }) catch {};
+                    // 日志写入失败无法恢复（stdout 关闭/EPIPE），保持吞错避免
+                    // 日志线程自身崩溃；调用方可通过 stop_flag 判定存活。
+                    emit(out, log) catch {};
                     had_work = true;
                 }
             }
-            if (!had_work) std.time.sleep(1 * std.time.ns_per_ms);
+            if (!had_work) io.sleep(.fromMilliseconds(1), .awake) catch {};
         }
         // 退出前把剩余日志清空
         for (self.queues) |*q| {
             while (q.pop()) |log| {
-                const valid_len = @min(log.len, log.msg.len);
-                stdout.print("[CPU {}] {s}: {s}\n", .{
-                    log.cpu_id,
-                    @tagName(log.level),
-                    log.msg[0..valid_len],
-                }) catch {};
+                emit(out, log) catch {};
             }
         }
+        out.flush() catch {};
+    }
+
+    fn emit(out: *std.Io.Writer, log: LogMessage) !void {
+        const valid_len = @min(log.len, log.msg.len);
+        try out.print("[CPU {}] {s}: {s}\n", .{
+            log.cpu_id,
+            @tagName(log.level),
+            log.msg[0..valid_len],
+        });
     }
 };
+
+test "LoggerManager push is bounds-safe and run() stays semantically analyzable" {
+    const allocator = std.testing.allocator;
+    const mgr = try LoggerManager.init(allocator, 2);
+    defer mgr.deinit();
+
+    mgr.push(0, .info, "hello");
+    mgr.push(9, .warn, "out-of-range worker id must be dropped");
+    try std.testing.expect(mgr.queues[0].pop() != null);
+
+    // Zig 惰性分析：不取地址则 run() 永不编译，API 漂移会被测试门禁漏掉。
+    _ = &LoggerManager.run;
+}

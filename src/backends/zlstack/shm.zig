@@ -380,9 +380,24 @@ pub fn lendGetSlice(queue_id: u32, chunk_idx: u64, payload_len: usize) ?[]u8 {
 
     const chunk_size: usize = @intCast(header.umem_chunk_size);
     const headroom: usize = @as(usize, @intCast(zabi.ipc.UMEM_HEADROOM));
-    if (payload_len > chunk_size - headroom) return null;
+    const capacity = lendPayloadCapacity(chunk_size, headroom) orelse return null;
+    if (payload_len > capacity) return null;
     const start: usize = @as(usize, @intCast(chunk_idx)) * chunk_size + headroom;
     return umem[start .. start + payload_len];
+}
+
+/// 借出 chunk 扣除 headroom 后的有效载荷容量。
+/// chunk_size <= headroom 时返回 null：直接相减会无符号下溢，
+/// 使调用方的边界判断恒为假并返回越界切片（共享内存头损坏/版本不匹配可触发）。
+pub fn lendPayloadCapacity(chunk_size: usize, headroom: usize) ?usize {
+    if (chunk_size <= headroom) return null;
+    return chunk_size - headroom;
+}
+
+test "lendPayloadCapacity rejects headroom underflow" {
+    try std.testing.expectEqual(@as(?usize, null), lendPayloadCapacity(256, 256));
+    try std.testing.expectEqual(@as(?usize, null), lendPayloadCapacity(128, 256));
+    try std.testing.expectEqual(@as(?usize, 3840), lendPayloadCapacity(4096, 256));
 }
 
 /// 以 FLAG_LENT 描述符把已直写 chunk 投递给 daemon（buf_index = chunk 序号）。

@@ -2,6 +2,7 @@
 const std = @import("std");
 const traits = @import("../../traits/crypto.zig");
 const secure_random = @import("../../utils/secure_random.zig");
+const swallowed = @import("../../utils/swallowed.zig");
 
 // 兼容层：Zig 0.16 标准库提供了 HkdfSha256/HkdfSha512 别名但未提供 HkdfSha384。
 // 此处统一封装，跟踪 Zig 标准库演进；若未来版本补充了 HkdfSha384 别名则可直接替换。
@@ -341,7 +342,14 @@ const struct_impls = struct {
 
     fn randomBytes(ptr: *anyopaque, out: []u8) void {
         _ = ptr;
-        secure_random.getRandomBytes(out) catch {};
+        secure_random.getRandomBytes(out) catch {
+            // 接口是 void，无法向上返回；CSPRNG 失败时绝不能把未初始化内存
+            // 当密钥/nonce 用：清零（确定性失败）并留痕+首条告警。
+            @memset(out, 0);
+            if (swallowed.notePrev(.crypto_random) == 0) {
+                std.log.err("default_crypto: CSPRNG failed, zero-filled {d} bytes", .{out.len});
+            }
+        };
     }
 };
 

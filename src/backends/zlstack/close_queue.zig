@@ -107,7 +107,41 @@ pub fn flushPendingCloses() void {
 
 pub fn enqueuePendingClose(conn_id: u64) void {
     pending_closes_mutex.lock();
-    pending_closes.append(std.heap.c_allocator, conn_id) catch {};
+    const appended = blk: {
+        pending_closes.append(std.heap.c_allocator, conn_id) catch break :blk false;
+        break :blk true;
+    };
     pending_closes_mutex.unlock();
+
+    if (!appended) {
+        // 队列 OOM：绝不能静默丢弃 close，否则 daemon 侧连接/fd 永久泄漏。
+        // 退化到单条 UDS close_conn（慢路径，但保证最终一致）。
+        const req = CloseConnReq{ .conn_id = conn_id };
+        ipc.sendIpcRecord(ipc.uds_fd, .close_conn, std.mem.asBytes(&req)) catch {
+            // UDS 也不可用（daemon 失联）：只能计数，等待 daemon 重启后的
+            // 全量清理。此处不增加 g_pending_close_count，保持"计数 == 队列长度"
+            // 的不变式，避免 hasControlPlaneWork() 永久假阳性空转。
+            _ = stats.g_ipc_close_lost.fetchAdd(1, .monotonic);
+        };
+        return;
+    }
+
+    // 只有真正入队才计数：g_pending_close_count 必须与 items.len 一一对应。
     _ = g_pending_close_count.fetchAdd(1, .release);
+}
+
+test "enqueuePendingClose keeps count and queue length in sync" {
+    // 该测试只验证不变式（计数 == 队列长度），不触发 OOM 分支。
+    flushPendingCloses();
+    const before = pending_closes.items.len;
+    enqueuePendingClose(0xDEAD_BEEF);
+    try std.testing.expectEqual(before + 1, pending_closes.items.len);
+    try std.testing.expectEqual(before + 1, g_pending_close_count.load(.acquire));
+
+    // 清理本次测试入队的条目，避免污染同进程内其他测试（flush 会尝试走 UDS，
+    // 在单测环境不可用，这里直接回滚队列与计数）。
+    pending_closes_mutex.lock();
+    pending_closes.items.len = before;
+    pending_closes_mutex.unlock();
+    g_pending_close_count.store(before, .release);
 }

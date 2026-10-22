@@ -54,7 +54,7 @@ pub const QuicTransportProvider = struct {
     fn close(ptr: *anyopaque, handle: tp.UdpHandle) void {
         _ = ptr;
         udp_api.close(handle) catch |err| {
-            std.debug.print("QuicTransportProvider close: {any}\n", .{err});
+            std.log.warn("QuicTransportProvider close: {any}", .{err});
         };
     }
 
@@ -66,10 +66,15 @@ pub const QuicTransportProvider = struct {
     fn recv(ptr: *anyopaque, handle: tp.UdpHandle, out: []u8) anyerror!tp.UdpDatagram {
         _ = ptr;
         const result = try udp_api.recv(handle, out);
+        // P3-13: 能把源地址透传就透传。zlstack 后端的 UdpRecv 不携带地址
+        // （数据面在 daemon 侧解析），posix 后端携带；用 comptime 分流，
+        // 避免把 0.0.0.0:0 当成真实对端上报给 QUIC 引擎。
+        const remote_ip: u32 = comptime if (@hasField(udp_api.RecvResult, "remote_ip")) result.remote_ip else 0;
+        const remote_port: u16 = comptime if (@hasField(udp_api.RecvResult, "remote_port")) result.remote_port else 0;
         return .{
             .data = out[0..result.n],
-            .remote_ip = 0,
-            .remote_port = 0,
+            .remote_ip = remote_ip,
+            .remote_port = remote_port,
         };
     }
 

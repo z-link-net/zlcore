@@ -31,6 +31,8 @@ else
 
 - **线程本地 epoll FD**：每个 Worker 拥有独立的 epoll 实例与 SPSC 待办就绪队列。
 - **全局监听器注册表**：监听器跨 Worker 共享，支持 `SO_REUSEPORT` 多队列均衡。
+- **无锁事件判定**：`epoll_event.data` 最高位标记 listener、低 32 位存 fd；`reapOn` 不再持注册表锁扫描。
+- **原子连接状态**：`Connection.state` 统一走 `getState()`/`setState()`（`@atomicLoad`/`@atomicStore`），跨线程查询无数据竞争。
 - **句柄编解码（HandleCodec）**：64 位 `conn_id` 编码了 `shard_id`、底层 `fd` 与代数 `generation`，支持直接寻址并防护 ABA 句柄重用。
 - **Zig 0.16 原生地址模型**：基于 `PosixAddress`（`sockaddr.in` / `sockaddr.in6`）与零分配 `parseIpv4Opt`/`parseIpv6Opt`。
 - **23 项 Socket 接口全对齐**：完全支持 `recvZcTcp`、`releaseZcBuffer`、`reapOnBatch`、`getStateById`、`getWorkersCount`、`getQueueCount` 以及完整 UDP 句柄操作（`udpOpen`, `udpClose`, `udpSendTo`, `udpRecv`）。
@@ -77,11 +79,28 @@ Unix Domain Socket (SOCK_SEQPACKET) 序包协议，用于控制面通信：
 | `zlstack_ipc_connect_req(remote_ip, remote_port)` | 发起连接 |
 | `zlstack_ipc_close_conn(conn_id)` | 关闭连接 |
 
+**在途命令槽位**：进程内同一时刻只允许一条同步 IPC 在途。槽位用
+`std.atomic.Value(usize)` + `cmpxchgStrong` 占用（0 表示空闲），响应通过
+`has_response` 的 release/acquire 标志发布，取走响应同时复位标志。旧实现用
+`?*PendingCommand` 普通全局变量做“判空 → 赋值”，多 Worker 可同时通过判空后
+互相覆盖，响应被路由到错误栈帧；现在后到者直接得到 `NotConnected`（fail-closed）。
+
+**关闭请求兜底**：本地 close 队列 OOM 时退化为单条 UDS `close_conn`；两者都失败
+才计入 `ipc_close_lost`，保证计数与队列长度不变式一致。
+
 ### 3.4 数据面（共享内存 Ring）
 
 - **RX ring**：SPMC（单生产者多消费者），从 zlstack 到应用
 - **TX ring**：MPSC（多生产者单消费者），从应用到 zlstack
 - **大页内存**：使用 HugePage 减少 TLB 缺失
+- **单条 send 部分写**：遵循 POSIX 契约返回"已写字节数"；消息超过 SHM 单 buffer
+  （默认 2048B）时只写前缀并累加 `tx_partial_writes`，调用方（pipeline/tls_engine/
+  decouple_adapter）按 `sent += n` 续发，禁止把未写部分当成已发送。
+- **批量发送 fail-closed**：`sendBatchMulti` 按"成功条数"返回，无法表达部分写；
+  超过 buffer 的请求返回 `error.MessageTooBig` 并累加 `tx_truncated`。调用方需用
+  `maxSendPayload()` 切片，保证每条请求不超过后端单次容量。
+- **零拷贝借出安全**：`lendGetSlice` 先校验 `chunk_size > headroom`，避免无符号下溢
+  产生超大切片；容量不足时回退 SHM 拷贝路径。
 
 ### 3.5 零拷贝接收
 
@@ -95,13 +114,17 @@ pub const ZcBuffer = struct {
 };
 ```
 
+**生命周期契约**：`ZcBuffer.data` 只在“下一次同线程 `recvZc`/`recvUdpZc` 之前”有效
+（POSIX 后端复用 threadlocal 接收缓冲，zlstack 后端由 SHM 借出 chunk 承载）；
+跨调用或跨线程保留数据必须显式拷贝。`releaseZcBuffer` 对 POSIX 后端是空操作。
+
 ### 3.6 特有功能
 
 | 功能 | 方法 | 说明 |
 |------|------|------|
 | 零拷贝接收 | `recvZcTcp` / `recvZc` | 直接映射内核缓冲区 |
 | 批量收割 | `reapOnBatch` | 一次 Mutex 操作收割所有事件 |
-| 连接状态查询 | `getStateById` | 查询连接当前状态 |
+| 连接状态查询 | `getStateById` | 查询连接当前状态（原子快照） |
 | Worker 数量 | `getWorkersCount` | 从配置读取 Worker 数 |
 | 队列数量 | `getQueueCount` | 从配置读取队列数 |
 | UDP 操作 | `udpOpen` / `udpSendTo` / `udpRecv` | UDP 套接字操作 |

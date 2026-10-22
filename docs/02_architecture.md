@@ -13,7 +13,7 @@ zlcore 是 z-link-net 项目的通用运行时基座层，采用静态泛型单�
 - **依赖倒置**：上层依赖 traits 契约接口，不依赖具体驱动与协议引擎实现
 - **零开销抽象**：弃用运行时 vtable 间接寻址，热路径采用编译期 `comptime if` 内联展开
 - **编译期后端选择**：通过 `-Dbackend` 构建选项选择 POSIX 或 zlstack 网络后端
-- **纯原生密码栈**：纯 Zig 实现 TLS 1.3、国密 SM4/SM3 与后量子 ML-KEM-768，支持零拷贝 BIO
+- **纯原生密码栈**：纯 Zig 实现 TLS 1.3 服务端软引擎、国密 SM4/SM3 与后量子 ML-KEM-768，支持零拷贝 BIO（不提供 TLS 客户端与会话票据）
 - **缓存行对齐**：热路径数据结构强制 64 字节对齐，彻底消除多核伪共享
 
 ## 2. 静态单态化设计（Zero Abstraction Tax）
@@ -49,7 +49,7 @@ zlcore
 │   └── metrics.zig        # 指标采集（Counter/Gauge/Histogram）
 ├── impl/             # 核心实现
 │   ├── posix/             # Linux 内核 POSIX socket 实现 (epoll + 零依赖)
-│   ├── tls/               # 纯 Zig 零拷贝 TLS 1.3 软引擎 (RFC 8446 / SM4 / ML-KEM)
+│   ├── tls/               # 纯 Zig 零拷贝 TLS 1.3 服务端软引擎 (RFC 8446 / SM4 / ML-KEM)
 │   ├── quic/              # QUIC Crypto / Transport / TlsHandshake Provider 实现
 │   ├── default/           # 默认实现（mock/dummy，含 DefaultRuntime）
 │   └── kernel/            # epoll 内核包装
@@ -200,6 +200,19 @@ pub fn CacheAligned(comptime T: type) type {
 }
 ```
 
+### 7.4 跨线程可见性约定
+
+| 数据 | 约定 |
+|------|------|
+| `Connection.state` | 统一 `getState()`/`setState()`（`@atomicLoad`/`@atomicStore`，monotonic）；直接字段访问仅限对象未发布时 |
+| IPC 在途命令槽位 | `std.atomic.Value(usize)` + `cmpxchgStrong` 独占；响应经 `has_response` release/acquire 发布 |
+| SHM TX/RX 环 | Vyukov SPSC/MPSC + 显式 acquire/release，索引为原子值 |
+| 吞错计数 | `utils/swallowed.zig` 的 `std.atomic.Value(u64)`，热路径只做 `fetchAdd` |
+
+**禁则**：跨线程读普通字段（即便 x86 上对齐访问无撕裂）在 Zig 内存模型下属 data race；
+确需无锁读取时必须使用原子类型并在注释中说明内存序。
+
+## 8. 协议抽象
 ## 8. 协议抽象
 
 ### UDP 协议

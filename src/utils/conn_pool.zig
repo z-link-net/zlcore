@@ -61,9 +61,39 @@ pub fn TcpConnPool(comptime T: type) type {
             
             const idx = bytes_offset / @sizeOf(C);
             if (self.free_top >= self.free_stack.len) return;
+
+            // 重复归还保护：同一对象二次入栈会让 free_stack 出现重复索引，
+            // 之后两次 acquire 会返回同一对象（别名），导致两个连接共享上下文。
+            // release 不在热路径，线性扫描的 O(n) 成本可接受。
+            for (self.free_stack[0..self.free_top]) |existing| {
+                if (existing == idx) return;
+            }
             
             self.free_stack[self.free_top] = idx;
             self.free_top += 1;
         }
     };
+}
+
+test "TcpConnPool acquire/release round-trip rejects duplicate release" {
+    const allocator = std.testing.allocator;
+    var pool = try TcpConnPool(u32).init(allocator, 2);
+    defer pool.deinit(allocator);
+
+    const a = pool.acquire().?;
+    const b = pool.acquire().?;
+    try std.testing.expect(a != b);
+    try std.testing.expect(pool.acquire() == null);
+
+    pool.release(a);
+    pool.release(a); // 重复归还必须被忽略
+
+    const c = pool.acquire().?;
+    try std.testing.expect(c == a);
+    // 若重复归还生效，这里会再次拿到 a，造成两个持有者指向同一对象
+    try std.testing.expect(pool.acquire() == null);
+
+    pool.release(c);
+    pool.release(b);
+    try std.testing.expect(pool.acquire() != null);
 }

@@ -2,6 +2,7 @@ const std = @import("std");
 const zabi = @import("zlstack_abi");
 const ipc = @import("ipc.zig");
 const stats = @import("stats.zig");
+const swallowed = @import("../../utils/swallowed.zig");
 const runtime = @import("runtime.zig");
 const conn = @import("conn.zig");
 const worker_epoll = @import("worker_epoll.zig");
@@ -17,6 +18,16 @@ const pending_rx = @import("pending_rx.zig");
 const SocketEvent = socket_traits.SocketEvent;
 
 var v6_last_log_ms: i64 = 0;
+
+/// busy-poll 跳过配额的前置门控：存在任何控制面/环上待办时不得跳过系统调用。
+inline fn hasControlPlaneWork() bool {
+    if (close_queue.g_pending_close_count.load(.acquire) > 0) return true;
+    if (pending_rx.g_pending_rx_count.load(.acquire) > 0) return true;
+    if (ipc_client.hasPendingAccepts()) return true;
+    if (shm.rxRingHasPending()) return true;
+    if (shm.udpAnySubRingHasPending()) return true;
+    return false;
+}
 
 pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     try ipc_client.initRuntime();
@@ -67,6 +78,13 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
         if (timeout_ms != 0) break :blk true;
         if (!is_steady_state) {
             ws.busy_empty_streak = 0;
+            ws.busy_skip_quota = 0;
+            break :blk true;
+        }
+        // 控制面门控：close 队列 / pending RX 回放 / accept 待取 / RX 环有数据时
+        // 必须进一次 epoll_wait（含 0 超时），否则稳态下最多连跳 7 轮会把
+        // UDS 控制事件（断连、握手、accept）整体推迟一个轮次。
+        if (hasControlPlaneWork()) {
             ws.busy_skip_quota = 0;
             break :blk true;
         }
@@ -188,9 +206,11 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
         } else if (ipc_client.isUdsFd(fd)) {
             _ = stats.g_poll_wake_uds.fetchAdd(1, .monotonic);
             // P0-PERF: 移除 control_mutex — pumpIpc 只在 ipc.uds_fd 上做非阻塞
-            // recvmsg，in_flight_command 是原子指针读取，不需要 mutex 保护。
+            // recvmsg；在途命令槽位是 std.atomic.Value + CAS 占用，这里的
+            // acquire-load 窥视不需要 mutex 保护。
             // 原 double-checked locking 导致 avg=604us max=2.97s 的 mutex 争用。
-            if (ipc_client.in_flight_command == null) {
+            // 槽位被占用时跳过本轮 pump：响应归属由持有者线程自行收敛。
+            if (ipc_client.peekInFlight() == null) {
                 _ = ipc_client.pumpIpc() catch |err| {
                     if (err == error.Eof or err == error.ReceiveFailed) {
                         std.log.warn("pumpIpc: connection lost (err={any}), closing UDS", .{err});
@@ -206,7 +226,9 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
                 event_queue.enqueueLocalEvent(worker_id, .{
                     .typ = .accept_ready,
                     .listener_id = ipc_client.peekPendingAcceptListenerId(),
-                }) catch {};
+                }) catch {
+                    swallowed.note(.event_enqueue);
+                };
             }
             // P0-UDP: 唤醒持有就绪 UDP 数据包的目标 Shard Worker
             const w_count = if (shm.tl_worker_count > 0) shm.tl_worker_count else (if (runtime.g_worker_count > 0) @as(u16, @intCast(runtime.g_worker_count)) else 1);
@@ -326,4 +348,15 @@ pub fn reapOnBatch(worker_id: u16, out: []SocketEvent) usize {
         count += 1;
     }
     return count;
+}
+
+test "poll public entry points keep their signatures" {
+    // 仅做类型层校验：函数体引用了 daemon 侧导出的符号，测试二进制不链接
+    // 这些符号，取地址会在链接期失败，因此这里只用 @TypeOf 守卫声明漂移。
+    _ = @TypeOf(waitOn);
+    _ = @TypeOf(driveOnce);
+    _ = @TypeOf(driveAndPublish);
+    _ = @TypeOf(driveAndPublishOn);
+    _ = @TypeOf(reapOn);
+    _ = @TypeOf(reapOnBatch);
 }

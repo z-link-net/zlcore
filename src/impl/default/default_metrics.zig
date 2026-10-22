@@ -23,7 +23,7 @@ pub const DefaultMetrics = struct {
             .allocator = allocator,
             .counters = std.StringHashMap(*std.atomic.Value(u64)).init(allocator),
             .gauges = std.StringHashMap(*std.atomic.Value(i64)).init(allocator),
-            .sources = std.ArrayList(SourceEntry).init(allocator),
+            .sources = .empty,
         };
     }
 
@@ -46,7 +46,7 @@ pub const DefaultMetrics = struct {
         }
         self.counters.deinit();
         self.gauges.deinit();
-        self.sources.deinit();
+        self.sources.deinit(self.allocator);
     }
 
     // 计数器自增：如果不存在则创建新计数器
@@ -118,40 +118,68 @@ pub const DefaultMetrics = struct {
         _ = ptr; _ = name; _ = value;
     }
 
+    // 追加一个单样本指标族；失败时只回收本次自己的分配，
+    // 成功追加后所有权移交 families（由调用方的 errdefer 统一回收）。
+    fn appendFamily(
+        allocator: std.mem.Allocator,
+        families: *std.ArrayList(traits.MetricFamily),
+        name: []const u8,
+        kind: traits.MetricType,
+        value: f64,
+    ) !void {
+        const owned_name = try allocator.dupe(u8, name);
+        errdefer allocator.free(owned_name);
+        const samples = try allocator.alloc(traits.MetricSample, 1);
+        errdefer allocator.free(samples);
+        samples[0] = .{ .value = value };
+        try families.append(allocator, .{
+            .name = owned_name,
+            .help = "",
+            .type = kind,
+            .metrics = samples,
+        });
+    }
+
     // vtable：获取所有指标快照
+    // 返回的每个 MetricFamily 的 name/metrics 以及外层切片都由 allocator 分配，
+    // 调用方需自行释放（参见 default_traits_test.zig 的 freeFamilies）。
     fn vGetSnapshot(ptr: *anyopaque, allocator: std.mem.Allocator) anyerror![]const traits.MetricFamily {
         const self = @as(*DefaultMetrics, @ptrCast(@alignCast(ptr)));
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        var families = std.ArrayList(traits.MetricFamily).init(allocator);
-        errdefer families.deinit();
-        
+        var families: std.ArrayList(traits.MetricFamily) = .empty;
+        errdefer {
+            for (families.items) |fam| {
+                allocator.free(fam.name);
+                allocator.free(fam.metrics);
+            }
+            families.deinit(allocator);
+        }
+
         var c_it = self.counters.iterator();
         while (c_it.next()) |entry| {
-            const samples = try allocator.alloc(traits.MetricSample, 1);
-            samples[0] = .{ .value = @floatFromInt(entry.value_ptr.*.load(.monotonic)) };
-            try families.append(.{
-                .name = try allocator.dupe(u8, entry.key_ptr.*),
-                .help = "",
-                .type = .counter,
-                .metrics = samples,
-            });
+            try appendFamily(
+                allocator,
+                &families,
+                entry.key_ptr.*,
+                .counter,
+                @floatFromInt(entry.value_ptr.*.load(.monotonic)),
+            );
         }
 
         var g_it = self.gauges.iterator();
         while (g_it.next()) |entry| {
-            const samples = try allocator.alloc(traits.MetricSample, 1);
-            samples[0] = .{ .value = @floatFromInt(entry.value_ptr.*.load(.monotonic)) };
-            try families.append(.{
-                .name = try allocator.dupe(u8, entry.key_ptr.*),
-                .help = "",
-                .type = .gauge,
-                .metrics = samples,
-            });
+            try appendFamily(
+                allocator,
+                &families,
+                entry.key_ptr.*,
+                .gauge,
+                @floatFromInt(entry.value_ptr.*.load(.monotonic)),
+            );
         }
 
-        return families.toOwnedSlice();
+        return families.toOwnedSlice(allocator);
     }
 
     // vtable：注册数据源
@@ -160,22 +188,28 @@ pub const DefaultMetrics = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         const k = try self.allocator.dupe(u8, name);
-        try self.sources.append(.{ .name = k, .source = source });
+        errdefer self.allocator.free(k);
+        try self.sources.append(self.allocator, .{ .name = k, .source = source });
     }
 
     // vtable：采集所有注册数据源的指标并返回快照
     fn vCollectAll(ptr: *anyopaque, allocator: std.mem.Allocator) anyerror![]const traits.MetricFamily {
         const self = @as(*DefaultMetrics, @ptrCast(@alignCast(ptr)));
 
-        // 先让所有 source 把数据写入 self（通过 Metrics 接口）
-        var m = self.metrics();
+        // 先快照数据源列表，再在锁外采集：collect 期间若 register() 触发扩容，
+        // 直接沿用内部 items 切片会得到悬垂引用（UAF）。
+        var sources: std.ArrayList(SourceEntry) = .empty;
+        defer sources.deinit(self.allocator);
         {
             self.mutex.lock();
-            const sources_copy = self.sources.items;
-            self.mutex.unlock();
-            for (sources_copy) |entry| {
-                entry.source.collect(&m);
-            }
+            defer self.mutex.unlock();
+            try sources.appendSlice(self.allocator, self.sources.items);
+        }
+
+        // 让所有 source 把数据写入 self（通过 Metrics 接口）
+        var m = self.metrics();
+        for (sources.items) |entry| {
+            entry.source.collect(&m);
         }
 
         // 再收集快照（包含 source 刚写入的数据）

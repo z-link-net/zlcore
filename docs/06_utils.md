@@ -37,15 +37,17 @@ pub fn SpscRing(comptime T: type, comptime capacity: u32) type;
 
 ## 5. conn_pool
 
-泛型 TCP 连接池。`TcpConnPool(T)`。
+泛型 TCP 连接池。`TcpConnPool(T)`；`release` 线性检测重复归还，避免同一槽位被重复压栈。
 
 ## 6. file_cache
 
-mmap 文件缓存。`FileCache`: StringHashMap，懒加载。
+mmap 文件缓存。`FileCache`: StringHashMap，懒加载；内容按不可变语义使用（文件变更需重建实例），
+提供 `deinit()` 释放映射与键。
 
 ## 7. logger_thread
 
-专用日志线程，每 Worker 独立 SPSC 队列。`LogQueue = SpscRing(LogMessage, 4096)`。
+专用日志线程，每 Worker 独立 SPSC 队列。`LogQueue = SpscRing(LogMessage, 4096)`；
+输出基于 Zig 0.16 `std.Io`（`File.stdout().writer(io, buf)` + `io.sleep`），空闲时 1ms 轮询。
 
 ## 8. mutex
 
@@ -58,6 +60,22 @@ Prometheus 文本格式规范导出工具，适配 Zig 0.16 泛型 I/O：
 - `renderToBuffer(families: []const MetricFamily, allocator: Allocator) ![]u8`: 格式化到连续内存切片。
 - 支持 `counter`, `gauge`, `histogram`（自动渲染 `+Inf`、`_sum`、`_count` 与桶标签）。
 
+## 10. swallowed
+
+“不得不吞掉的错误”统一计数点（`utils/swallowed.zig`）。
+
+```zig
+pub const Site = enum(u8) { event_enqueue, ipc_best_effort, zc_enable, sockopt, crypto_random };
+pub fn note(site: Site) void;          // 累加
+pub fn notePrev(site: Site) u64;       // 累加并返回旧值（配合“只打首条日志”）
+pub fn count(site: Site) u64;
+pub fn total() u64;
+```
+
+规范：热路径禁止 `catch {}` 静默吞错；确实没有返回通道时至少累加计数。
+CSPRNG 失败额外清零输出（避免把未初始化内存当密钥/nonce），并打首条 `std.log.error`。
+
+## 11. 配置键
 ## 10. 配置键
 
 | 键 | 说明 |

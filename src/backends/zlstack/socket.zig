@@ -1,6 +1,7 @@
 const std = @import("std");
 const zabi = @import("zlstack_abi");
 const stats = @import("stats.zig");
+const swallowed = @import("../../utils/swallowed.zig");
 const socket_traits = @import("../../traits/socket.zig");
 
 pub const ffi = @import("ffi.zig");
@@ -24,9 +25,9 @@ pub const SocketStageSnapshot = stats.SocketStageSnapshot;
 pub const globalStageStats = stats.globalStageStats;
 pub const getXdpDebugInfo = stats.getXdpDebugInfo;
 
-// Direct in-process transport adapter
-pub const direct = @import("direct_socket.zig");
-pub const SocketTransport = enum { daemon_ipc, embedded_direct };
+// @deprecated direct in-process 传输已停用：历史实现 accept 恒 WouldBlock、UDP 全 stub，
+// 且从未被真实执行路径使用。需要兼容时用 zlcore.impl.direct_socket
+// （-Denable_deprecated_direct=true 才会编译）。此处不再导出，避免误用面。
 
 // Shared types
 pub const SHARD_SHIFT = zabi.Handle.SHARD_SHIFT;
@@ -61,6 +62,11 @@ pub const testCacheBoundListener = ipc_client.testCacheBoundListener;
 
 // Data path (transfer)
 pub const send = transfer.send;
+
+/// 单条 send 的最大载荷；批量接口调用方可据此切片，保证每条不超过 SHM buffer。
+pub inline fn maxSendPayload() usize {
+    return shm.g_buffer_size;
+}
 pub const flushPendingTxNotify = transfer.flushPendingTxNotify;
 /// P0-TASK15: 直接 UMEM 借出零拷贝发送（借出池不可用时回退 send）
 pub const sendLent = transfer.sendLent;
@@ -101,7 +107,10 @@ pub const eventQueueProjection = conn.eventQueueProjection;
 pub const wakeWorker = event_queue.wakeWorker;
 
 pub fn pushIncomingEvent(worker_id: usize, event: socket_traits.SocketEvent) void {
-    event_queue.enqueueLocalEvent(@intCast(worker_id), event) catch {};
+    event_queue.enqueueLocalEvent(@intCast(worker_id), event) catch {
+        // 入队失败（OOM）意味着该 worker 收不到这条事件，必须留痕。
+        swallowed.note(.event_enqueue);
+    };
 }
 
 comptime {

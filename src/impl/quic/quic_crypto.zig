@@ -14,6 +14,7 @@
 const std = @import("std");
 const traits = @import("../../traits/crypto.zig");
 const secure_random = @import("../../utils/secure_random.zig");
+const swallowed = @import("../../utils/swallowed.zig");
 
 // 兼容层：Zig 0.16 标准库提供了 HkdfSha256/HkdfSha512 别名但未提供 HkdfSha384。
 // 使用 HmacSha384 构造 HKDF，与 default_crypto.zig 保持一致。
@@ -347,7 +348,12 @@ pub const QuicCryptoProvider = struct {
 
     fn randomBytes(ptr: *anyopaque, out: []u8) void {
         _ = ptr;
-        secure_random.getRandomBytes(out) catch {};
+        secure_random.getRandomBytes(out) catch {
+            @memset(out, 0);
+            if (swallowed.notePrev(.crypto_random) == 0) {
+                std.log.err("quic_crypto: CSPRNG failed, zero-filled {d} bytes", .{out.len});
+            }
+        };
     }
 };
 

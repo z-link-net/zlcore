@@ -126,17 +126,43 @@ fn sys_getsockopt(fd: i32, level: i32, optname: u32, optval: []u8, optlen: *u32)
     if (err != .SUCCESS) return error.SystemResources;
 }
 
+// ==========================================================================
+// P2-9: epoll data 自描述标记
+// epoll_event.data 是 64 位联合体。把"该 fd 是否为 listener"编码进最高位、
+// 低 32 位存 fd，reapOn 便不再需要持全局 Registry 锁线性扫描 listener 表
+// （原实现每个就绪事件一次全局锁，多 Worker 下是明确的锁热点）。
+// 所有注册点必须走 listenerEventData()/connEventData() 写入完整 64 位：
+// 只写 .fd 字段时高 32 位是未定义残留，可能被误判为 listener。
+// ==========================================================================
+const EPOLL_FD_MASK: u64 = 0xffff_ffff;
+const EPOLL_LISTENER_TAG: u64 = 1 << 63;
+
+inline fn listenerEventData(fd: std.posix.fd_t) std.os.linux.epoll_data {
+    return .{ .u64 = EPOLL_LISTENER_TAG | (@as(u64, @as(u32, @intCast(fd))) & EPOLL_FD_MASK) };
+}
+
+inline fn connEventData(fd: std.posix.fd_t) std.os.linux.epoll_data {
+    return .{ .u64 = @as(u64, @as(u32, @intCast(fd))) & EPOLL_FD_MASK };
+}
+
+inline fn eventFd(ev: *const std.os.linux.epoll_event) std.posix.fd_t {
+    return @intCast(ev.data.u64 & EPOLL_FD_MASK);
+}
+
+inline fn eventIsListener(ev: *const std.os.linux.epoll_event) bool {
+    return (ev.data.u64 & EPOLL_LISTENER_TAG) != 0;
+}
+
 // 全局注册表，用于在 Worker 之间同步 listener 文件描述符
 const Registry = struct {
     mutex: Mutex = .{},
-    worker_epfds: std.array_list.Managed(std.posix.fd_t),
-    listeners: std.array_list.Managed(std.posix.fd_t),
+    allocator: std.mem.Allocator,
+    // 0.16 起 std.ArrayList 为 unmanaged，显式保存 allocator，不再使用已废弃的 Managed 包装。
+    worker_epfds: std.ArrayList(std.posix.fd_t) = .empty,
+    listeners: std.ArrayList(std.posix.fd_t) = .empty,
 
     fn init(allocator: std.mem.Allocator) Registry {
-        return .{
-            .worker_epfds = std.array_list.Managed(std.posix.fd_t).init(allocator),
-            .listeners = std.array_list.Managed(std.posix.fd_t).init(allocator),
-        };
+        return .{ .allocator = allocator };
     }
 };
 
@@ -213,13 +239,13 @@ pub fn registerWorker(config: WorkerConfig) !u32 {
     reg.mutex.lock();
     defer reg.mutex.unlock();
 
-    try reg.worker_epfds.append(epfd);
+    try reg.worker_epfds.append(reg.allocator, epfd);
 
     // 将当前已有的 listener fd 全部注册到这个新的 epoll 实例中
     for (reg.listeners.items) |l_fd| {
         var ev = std.os.linux.epoll_event{
             .events = std.os.linux.EPOLL.IN | std.os.linux.EPOLL.PRI,
-            .data = .{ .fd = @intCast(l_fd) },
+            .data = listenerEventData(l_fd),
         };
         try sys_epoll_ctl(epfd, std.os.linux.EPOLL.CTL_ADD, l_fd, &ev);
     }
@@ -332,12 +358,12 @@ pub fn listen(port: u16) !u64 {
     reg.mutex.lock();
     defer reg.mutex.unlock();
 
-    try reg.listeners.append(fd);
+    try reg.listeners.append(reg.allocator, fd);
 
     for (reg.worker_epfds.items) |epfd| {
         var ev = std.os.linux.epoll_event{
             .events = std.os.linux.EPOLL.IN | std.os.linux.EPOLL.PRI,
-            .data = .{ .fd = @intCast(fd) },
+            .data = listenerEventData(fd),
         };
         sys_epoll_ctl(epfd, std.os.linux.EPOLL.CTL_ADD, fd, &ev) catch |err| {
             std.log.warn("Failed to add listener fd {} to epoll {}: {any}", .{ fd, epfd, err });
@@ -364,12 +390,12 @@ pub fn listenOnAllShards(port: u16) !u64 {
         const fd = try createListenerSocket(port, true);
         errdefer sys_close(fd);
 
-        try reg.listeners.append(fd);
+        try reg.listeners.append(reg.allocator, fd);
         if (first_fd == null) first_fd = fd;
 
         var ev = std.os.linux.epoll_event{
             .events = std.os.linux.EPOLL.IN | std.os.linux.EPOLL.PRI,
-            .data = .{ .fd = @intCast(fd) },
+            .data = listenerEventData(fd),
         };
         sys_epoll_ctl(epfd, std.os.linux.EPOLL.CTL_ADD, fd, &ev) catch |err| {
             std.log.warn("Failed to add listener fd {} to epoll {}: {any}", .{ fd, epfd, err });
@@ -391,7 +417,7 @@ pub fn accept(listener_id: u64) !u64 {
     if (tl_epoll_fd != -1) {
         var ev = std.os.linux.epoll_event{
             .events = std.os.linux.EPOLL.IN | std.os.linux.EPOLL.OUT | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.ET,
-            .data = .{ .fd = @intCast(conn_fd) },
+            .data = connEventData(conn_fd),
         };
         try sys_epoll_ctl(tl_epoll_fd, std.os.linux.EPOLL.CTL_ADD, conn_fd, &ev);
     }
@@ -585,7 +611,7 @@ pub fn connect(host: []const u8, port: u16) !u64 {
     if (tl_epoll_fd != -1) {
         var ev = std.os.linux.epoll_event{
             .events = std.os.linux.EPOLL.IN | std.os.linux.EPOLL.OUT | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.ET,
-            .data = .{ .fd = @intCast(fd) },
+            .data = connEventData(fd),
         };
         try sys_epoll_ctl(tl_epoll_fd, std.os.linux.EPOLL.CTL_ADD, fd, &ev);
     }
@@ -641,23 +667,10 @@ pub fn reapOn(worker_id: u16) ?SocketEvent {
     const ev = tl_events[tl_ev_idx];
     tl_ev_idx += 1;
 
-    const fd = ev.data.fd;
+    const fd = eventFd(&ev);
 
-    const is_listener = blk: {
-        const reg = getRegistry();
-        reg.mutex.lock();
-        defer reg.mutex.unlock();
-        var found = false;
-        for (reg.listeners.items) |l_fd| {
-            if (l_fd == fd) {
-                found = true;
-                break;
-            }
-        }
-        break :blk found;
-    };
-
-    if (is_listener) {
+    // P2-9: listener 身份由 epoll data 最高位携带，避免每事件持全局注册表锁扫描。
+    if (eventIsListener(&ev)) {
         return SocketEvent{
             .typ = .accept_ready,
             .listener_id = HandleCodec.encodePosixFd(fd),
@@ -690,6 +703,12 @@ pub fn reapOn(worker_id: u16) ?SocketEvent {
         .data = null,
         .data_len = 0,
     };
+}
+
+/// POSIX 后端没有单次发送硬上限：内核在 sndbuf 满时返回部分写，
+/// 调用方按返回值续发即可。
+pub inline fn maxSendPayload() usize {
+    return std.math.maxInt(usize);
 }
 
 // 批量发送多个请求
@@ -728,7 +747,7 @@ pub fn udpOpen(local_port: u16) !UdpHandle {
     if (tl_epoll_fd != -1) {
         var ev = std.os.linux.epoll_event{
             .events = std.os.linux.EPOLL.IN | std.os.linux.EPOLL.PRI,
-            .data = .{ .fd = @intCast(fd) },
+            .data = connEventData(fd),
         };
         sys_epoll_ctl(tl_epoll_fd, std.os.linux.EPOLL.CTL_ADD, fd, &ev) catch {};
     }
@@ -779,6 +798,11 @@ pub fn udpRecv(handle: UdpHandle, out: []u8) !UdpRecv {
     };
 }
 
+// P2-10: 零拷贝接收缓冲的生命周期契约（threadlocal，单线程复用）。
+// - recvZc()/recvUdpZc() 返回的切片指向本线程唯一缓冲，不复制；
+// - 有效期到"本线程下一次 recvZc/recvUdpZc"为止，跨调用持有即悬垂；
+// - releaseZcBuffer() 是空操作（缓冲不归调用方所有），仅为对齐 trait 接口；
+// - 需要跨调用或跨线程保留数据，必须显式拷贝。
 threadlocal var tl_udp_zc_buf: [65536]u8 = undefined;
 
 pub fn recvZc(handle: UdpHandle) !ZcBuffer {
@@ -850,4 +874,17 @@ test {
     _ = @import("socket_test.zig");
 }
 
+test "epoll data tag round-trips fd and listener identity" {
+    const l_ev = std.os.linux.epoll_event{ .events = 0, .data = listenerEventData(42) };
+    try std.testing.expect(eventIsListener(&l_ev));
+    try std.testing.expectEqual(@as(std.posix.fd_t, 42), eventFd(&l_ev));
 
+    const c_ev = std.os.linux.epoll_event{ .events = 0, .data = connEventData(43) };
+    try std.testing.expect(!eventIsListener(&c_ev));
+    try std.testing.expectEqual(@as(std.posix.fd_t, 43), eventFd(&c_ev));
+
+    // 低 32 位全 1 也不能与 tag 位混淆
+    const hi = std.os.linux.epoll_event{ .events = 0, .data = connEventData(0x7fffffff) };
+    try std.testing.expect(!eventIsListener(&hi));
+    try std.testing.expectEqual(@as(std.posix.fd_t, 0x7fffffff), eventFd(&hi));
+}

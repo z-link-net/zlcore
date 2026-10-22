@@ -8,6 +8,7 @@ const ipc = @import("ipc.zig");
 const ipc_client = @import("ipc_client.zig");
 const transfer = @import("transfer.zig");
 const stats = @import("stats.zig");
+const swallowed = @import("../../utils/swallowed.zig");
 
 const ShmDescriptor = zabi.ipc.ShmDescriptor;
 const BindPortReq = zabi.ipc.BindPortReq;
@@ -19,22 +20,49 @@ pub const UdpRecv = struct {
     conn_id: UdpHandle,
 };
 
+// ============================================================================
+// UDP 热路径日志限流
+// ============================================================================
+// lib.zig 故意把日志级别设为 err，err 日志不会被过滤；池耗尽（WouldBlock）
+// 属于饱和场景下的常态，逐条打印 stderr 会反过来加重瓶颈。这里统一采用
+// 「首条 + 每 1024 条一次」的采样策略，保留可观测性但不产生洪泛。
+const LOG_SAMPLE_MASK: u64 = 1023;
+
+fn sampleHotLog(counter: *std.atomic.Value(u64)) bool {
+    const n = counter.fetchAdd(1, .monotonic);
+    return n == 0 or (n & LOG_SAMPLE_MASK) == 0;
+}
+
+var udp_not_found_logs = std.atomic.Value(u64).init(0);
+var udp_closed_logs = std.atomic.Value(u64).init(0);
+var udp_pool_exhausted_logs = std.atomic.Value(u64).init(0);
+var udp_buffers_null_logs = std.atomic.Value(u64).init(0);
+var udp_tx_full_logs = std.atomic.Value(u64).init(0);
+
 const UdpSocket = struct {
     handle: UdpHandle,
     local_port: u16,
-    state: conn.ConnState,
+    /// 原子状态：udpSendTo 快路径无锁读，udpClose 并发写。
+    /// std.atomic.Value 不接受 enum，用 u8 承载 ConnState。
+    state: std.atomic.Value(u8),
     rx_eventfd: i32,
-    tx_eventfd: i32,
+    /// 原子：udpClose 并发置 -1，udpSendTo 无锁读。
+    tx_eventfd: std.atomic.Value(i32),
+    /// 引用计数：map 持有一份，热路径使用方 acquire/release。
+    /// udpClose 先从 map 摘除再 drop map 引用，最后一个释放者 destroy，
+    /// 消除「get() 返回裸指针 + 另一线程 destroy」的 UAF 窗口。
+    refs: std.atomic.Value(u32),
     mutex: Mutex,
 
-    pub fn create(handle: UdpHandle, port: u16) *UdpSocket {
-        const sock = std.heap.c_allocator.create(UdpSocket) catch unreachable;
+    pub fn create(handle: UdpHandle, port: u16) !*UdpSocket {
+        const sock = try std.heap.c_allocator.create(UdpSocket);
         sock.* = .{
             .handle = handle,
             .local_port = port,
-            .state = .bound,
+            .state = std.atomic.Value(u8).init(@intFromEnum(conn.ConnState.bound)),
             .rx_eventfd = -1,
-            .tx_eventfd = -1,
+            .tx_eventfd = std.atomic.Value(i32).init(-1),
+            .refs = std.atomic.Value(u32).init(1), // map 持有的那份引用
             .mutex = .{},
         };
         return sock;
@@ -43,6 +71,36 @@ const UdpSocket = struct {
 
 var udp_sockets = std.AutoHashMap(UdpHandle, *UdpSocket).init(std.heap.c_allocator);
 var udp_mutex = Mutex{};
+
+inline fn sockState(sock: *const UdpSocket) conn.ConnState {
+    return @enumFromInt(sock.state.load(.acquire));
+}
+
+/// 取引用：+1 与 map 查找在同一把锁内完成，避免与 udpClose 的 fetchRemove
+/// 竞争后拿到即将销毁的指针。
+fn acquireSock(handle: UdpHandle) ?*UdpSocket {
+    udp_mutex.lock();
+    defer udp_mutex.unlock();
+    const sock = udp_sockets.get(handle) orelse return null;
+    _ = sock.refs.fetchAdd(1, .monotonic);
+    return sock;
+}
+
+fn releaseSock(sock: *UdpSocket) void {
+    if (sock.refs.fetchSub(1, .acq_rel) == 1) {
+        std.heap.c_allocator.destroy(sock);
+    }
+}
+
+/// 回滚 daemon 侧 listener：本地承载失败时不能留下孤儿端口。
+/// 调用方需持有 control_mutex（udpOpen 已持有）。
+fn rollbackDaemonListener(listener_id: u64) void {
+    const req = zabi.ipc.CloseConnReq{ .conn_id = listener_id };
+    _ = ipc_client.issueIpcCommand(ipc.uds_fd, zabi.ipc.CloseConnResp, .close_conn, req, null, null) catch {
+        // 回滚失败会留下 daemon 侧孤儿端口，必须留痕。
+        swallowed.note(.ipc_best_effort);
+    };
+}
 
 pub fn udpOpen(local_port: u16) !UdpHandle {
     try ipc_client.initRuntime();
@@ -66,24 +124,52 @@ pub fn udpOpen(local_port: u16) !UdpHandle {
 
     if (resp.status != 0) return ipc_client.mapIpcError(resp.status);
 
-    const sock = UdpSocket.create(resp.listener_id, local_port);
+    const listener_id = resp.listener_id;
+
+    // 失败路径必须成对回收 {本地 sock, map 条目, daemon listener, conn 对象}，
+    // 否则会出现孤儿端口 / 泄漏 / 半初始化状态。
+    const sock = UdpSocket.create(listener_id, local_port) catch |err| {
+        rollbackDaemonListener(listener_id);
+        return err;
+    };
+
     {
         udp_mutex.lock();
-        defer udp_mutex.unlock();
-        try udp_sockets.put(resp.listener_id, sock);
+        const put_result = udp_sockets.put(listener_id, sock);
+        udp_mutex.unlock();
+        if (put_result) |_| {} else |err| {
+            releaseSock(sock);
+            rollbackDaemonListener(listener_id);
+            return err;
+        }
     }
 
-    const c = try conn.allocConn();
-    c.conn_id = resp.listener_id;
-    c.state = .bound;
+    const c = conn.allocConn() catch |err| {
+        udp_mutex.lock();
+        _ = udp_sockets.remove(listener_id);
+        udp_mutex.unlock();
+        releaseSock(sock);
+        rollbackDaemonListener(listener_id);
+        return err;
+    };
+    c.conn_id = listener_id;
+    c.setState(.bound);
     c.rx_eventfd = -1;
     c.tx_eventfd = -1;
     c.partial_desc = null;
     c.mutex = .{};
     c.ipc_owned = true;
-    try conn.putConnCached(resp.listener_id, c);
+    conn.putConnCached(listener_id, c) catch |err| {
+        conn.releaseConn(c);
+        udp_mutex.lock();
+        _ = udp_sockets.remove(listener_id);
+        udp_mutex.unlock();
+        releaseSock(sock);
+        rollbackDaemonListener(listener_id);
+        return err;
+    };
 
-    return resp.listener_id;
+    return listener_id;
 }
 
 pub fn udpClose(handle: UdpHandle) !void {
@@ -95,15 +181,18 @@ pub fn udpClose(handle: UdpHandle) !void {
     udp_mutex.unlock();
 
     const sock = kv.value;
-    defer std.heap.c_allocator.destroy(sock);
+    // 先从 map 摘除（新使用者拿不到指针），再把状态置终态阻断存量使用者的快路径。
+    sock.state.store(@intFromEnum(conn.ConnState.closed), .release);
 
     sock.mutex.lock();
-    sock.state = .closed;
     const rx_fd = sock.rx_eventfd;
-    const tx_fd = sock.tx_eventfd;
+    const tx_fd = sock.tx_eventfd.swap(-1, .acq_rel);
     sock.rx_eventfd = -1;
-    sock.tx_eventfd = -1;
     sock.mutex.unlock();
+
+    // 关闭 fd 前先落盘本线程挂起的 TX 通知：避免 fd 号被复用后，
+    // 延迟 flush 把 eventfd 计数写到无关 fd 上。
+    transfer.flushPendingTxNotify();
 
     if (rx_fd >= 0) {
         _ = std.os.linux.close(rx_fd);
@@ -112,30 +201,50 @@ pub fn udpClose(handle: UdpHandle) !void {
         _ = std.os.linux.close(tx_fd);
     }
 
-    transfer.close(handle) catch {};
+    transfer.close(handle) catch {
+        swallowed.note(.ipc_best_effort);
+    };
+
+    // drop map 引用；并发中的 send/recv 仍持有引用，最后一个释放者负责 destroy。
+    releaseSock(sock);
 }
 
 pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8) !usize {
-    const sock = udp_sockets.get(handle) orelse {
-        std.log.err("[UDP_SENDTO_ERR] handle=0x{x} not found in udp_sockets! map_count={}", .{ handle, udp_sockets.count() });
+    const sock = acquireSock(handle) orelse {
+        if (sampleHotLog(&udp_not_found_logs)) {
+            // 不读 udp_sockets.count()：该字段受 udp_mutex 保护，采样日志在锁外，
+            // 无同步读取是 data race（仅诊断价值，不值得为它加锁）。
+            std.log.err("[UDP_SENDTO_ERR] handle=0x{x} not found in udp_sockets (sampled 1/1024)", .{handle});
+        }
         return error.BadFd;
     };
+    defer releaseSock(sock);
 
-    if (sock.state != .bound) {
-        std.log.err("[UDP_SENDTO_ERR] handle=0x{x} state not bound: {any}", .{ handle, sock.state });
+    const state = sockState(sock);
+    if (state != .bound) {
+        if (sampleHotLog(&udp_closed_logs)) {
+            std.log.err("[UDP_SENDTO_ERR] handle=0x{x} state not bound: {any} (sampled 1/1024)", .{ handle, state });
+        }
         return error.ConnectionClosed;
     }
 
     const encoded_conn_id: u64 = @as(u64, dst_ip) << 32 | @as(u64, dst_port) << 16 | (@as(u64, sock.local_port) & 0xFFFF);
 
     const buf_ptr_idx = shm.shmAllocBufferWithWatermark(false) orelse {
-        std.log.err("[UDP_SENDTO_ERR] shmAllocBufferWithWatermark failed (WouldBlock)", .{});
+        if (sampleHotLog(&udp_pool_exhausted_logs)) {
+            std.log.err("[UDP_SENDTO_ERR] shmAllocBufferWithWatermark failed (WouldBlock, sampled 1/1024)", .{});
+        }
         return error.WouldBlock;
     };
-    const slice = if (shm.g_buffers) |buffers| buffers[buf_ptr_idx * shm.g_buffer_size .. buf_ptr_idx * shm.g_buffer_size + shm.g_buffer_size] else {
-        std.log.err("[UDP_SENDTO_ERR] g_buffers is null!", .{});
+    const buffers = shm.g_buffers orelse {
+        // 已分配的 buffer 必须归还，否则池会单调泄漏至彻底耗尽。
+        shm.shmReleaseBuffer(buf_ptr_idx);
+        if (sampleHotLog(&udp_buffers_null_logs)) {
+            std.log.err("[UDP_SENDTO_ERR] g_buffers is null! (sampled 1/1024)", .{});
+        }
         return error.WouldBlock;
     };
+    const slice = buffers[buf_ptr_idx * shm.g_buffer_size .. buf_ptr_idx * shm.g_buffer_size + shm.g_buffer_size];
     const write_len = @min(slice.len, buf.len);
     @memcpy(slice[0..write_len], buf[0..write_len]);
 
@@ -149,12 +258,17 @@ pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8)
 
     const push_res = shm.txPushWithStatus(desc);
     if (!push_res.ok) {
-        std.log.err("[UDP_SENDTO_ERR] txPush returned false!", .{});
         shm.shmReleaseBuffer(buf_ptr_idx);
+        if (sampleHotLog(&udp_tx_full_logs)) {
+            std.log.err("[UDP_SENDTO_ERR] txPush returned false (WouldBlock, sampled 1/1024)", .{});
+        }
         return error.WouldBlock;
     }
 
-    const tx_fd = if (sock.tx_eventfd >= 0) sock.tx_eventfd else ipc.app_tx_eventfd;
+    // 原子读取 tx_eventfd：并发 close 已置 -1 时退回 app 级共享 eventfd，
+    // 保证 daemon 仍能被唤醒消费本描述符（daemon 负责丢弃已关闭连接的数据）。
+    const sock_tx_fd = sock.tx_eventfd.load(.acquire);
+    const tx_fd = if (sock_tx_fd >= 0) sock_tx_fd else ipc.app_tx_eventfd;
     if (tx_fd >= 0) {
         transfer.notifyTxFd(tx_fd);
     }
@@ -163,7 +277,8 @@ pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8)
 }
 
 pub fn udpRecv(handle: UdpHandle, out: []u8) !UdpRecv {
-    const sock = udp_sockets.get(handle) orelse return error.BadFd;
+    const sock = acquireSock(handle) orelse return error.BadFd;
+    defer releaseSock(sock);
 
     sock.mutex.lock();
     defer sock.mutex.unlock();
@@ -191,7 +306,8 @@ pub fn udpRecv(handle: UdpHandle, out: []u8) !UdpRecv {
 }
 
 pub fn recvZc(handle: UdpHandle) !conn.ZcBuffer {
-    const sock = udp_sockets.get(handle) orelse return error.BadFd;
+    const sock = acquireSock(handle) orelse return error.BadFd;
+    defer releaseSock(sock);
 
     sock.mutex.lock();
     defer sock.mutex.unlock();
@@ -210,7 +326,8 @@ pub fn recvZc(handle: UdpHandle) !conn.ZcBuffer {
 }
 
 pub fn recvUdpZc(handle: UdpHandle) !@import("../../traits/socket.zig").UdpDatagramView {
-    _ = udp_sockets.get(handle) orelse return error.BadFd;
+    const sock = acquireSock(handle) orelse return error.BadFd;
+    defer releaseSock(sock);
 
     var udp_desc: zabi.shm_pool.ShmUdpDesc = undefined;
     if (shm.poolUdpRxPop(&udp_desc)) {

@@ -7,6 +7,7 @@ const ipc = @import("ipc.zig");
 const runtime = @import("runtime.zig");
 const conn = @import("conn.zig");
 const worker_epoll = @import("worker_epoll.zig");
+const close_queue = @import("close_queue.zig");
 const parent = @import("ipc_client.zig");
 
 const ShmDescriptor = zabi.ipc.ShmDescriptor;
@@ -24,34 +25,52 @@ pub fn connect(host: []const u8, port: u16) !u64 {
     var rx_fd: i32 = -1;
     var tx_fd: i32 = -1;
     const resp = try parent.issueIpcCommand(ipc.uds_fd, ConnectResp, .connect_req, req, &rx_fd, &tx_fd);
-    errdefer {
-        worker_epoll.connEpollDelOwner(0, rx_fd);
-        if (rx_fd >= 0) _ = std.os.linux.close(rx_fd);
-        if (tx_fd >= 0) _ = std.os.linux.close(tx_fd);
-    }
 
     if (resp.status != 0) {
+        if (rx_fd >= 0) _ = std.os.linux.close(rx_fd);
+        if (tx_fd >= 0) _ = std.os.linux.close(tx_fd);
         return mapIpcError(resp.status);
     }
 
-    const c = std.heap.c_allocator.create(conn.Connection) catch unreachable;
-    var conn_installed = false;
-    errdefer if (!conn_installed) {
-        c.rx_descs.deinit(std.heap.c_allocator);
-        conn.releaseConn(c);
+    // 本地资源失败：daemon 侧连接已建立（eventfds 已送达），必须异步回收，
+    // 否则会留下永远无法关闭的孤儿连接。热路径禁止 catch unreachable。
+    const rollback = struct {
+        fn run(conn_id: u64, rfd: i32, tfd: i32) void {
+            close_queue.enqueuePendingClose(conn_id);
+            if (rfd >= 0) {
+                worker_epoll.connEpollDelOwner(0, rfd);
+                _ = std.os.linux.close(rfd);
+            }
+            if (tfd >= 0) _ = std.os.linux.close(tfd);
+        }
     };
+
+    const c = conn.allocConn() catch |err| {
+        rollback.run(resp.conn_id, rx_fd, tx_fd);
+        return err;
+    };
+    var conn_installed = false;
+    errdefer if (!conn_installed) conn.releaseConn(c);
     c.* = .{
         .conn_id = resp.conn_id,
         .state = .connecting,
         .rx_eventfd = rx_fd,
         .tx_eventfd = tx_fd,
         .partial_desc = null,
-        .rx_descs = std.ArrayList(ShmDescriptor).initCapacity(std.heap.c_allocator, 0) catch unreachable,
+        .rx_descs = .empty,
         .mutex = .{},
         .ipc_owned = true,
     };
-    if (rx_fd >= 0) try worker_epoll.connEpollAddOwner(0, rx_fd, std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP);
-    try conn.putConnCached(resp.conn_id, c);
+    if (rx_fd >= 0) {
+        worker_epoll.connEpollAddOwner(0, rx_fd, std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP) catch |err| {
+            rollback.run(resp.conn_id, rx_fd, tx_fd);
+            return err;
+        };
+    }
+    conn.putConnCached(resp.conn_id, c) catch |err| {
+        rollback.run(resp.conn_id, rx_fd, tx_fd);
+        return err;
+    };
     conn_installed = true;
     rx_fd = -1;
     tx_fd = -1;

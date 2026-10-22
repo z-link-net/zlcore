@@ -92,6 +92,12 @@ pub const QuicTlsHandshakeProvider = struct {
         errdefer allocator.destroy(state);
         state.* = .{};
         try tls_handshake.processClientHello(&state.keys, ch_data);
+        // 本文件的全套 KDF/Finished 固定为 SHA-256 + 16B 密钥；
+        // 若协商出 0x1302(AES-256-GCM-SHA384) 会派生出错误密钥，必须 fail-closed。
+        switch (state.keys.cipher_suite) {
+            .aes_128_gcm_sha256, .mlkem768_x25519_sha256 => {},
+            else => return error.UnsupportedCipherSuite,
+        }
 
         var fallback_creds: ?tls_handshake.CertificateCredentials = null;
         defer if (fallback_creds) |*fc| fc.deinit();

@@ -58,3 +58,60 @@ pub fn SpscRing(comptime T: type, comptime capacity: usize) type {
         }
     };
 }
+
+test "SpscRing keeps FIFO order, rejects overflow and wraps around" {
+    const testing = std.testing;
+    var ring = SpscRing(u32, 4).init();
+
+    try testing.expectEqual(@as(usize, 0), ring.count());
+    try testing.expect(ring.pop() == null);
+
+    try testing.expect(ring.push(1));
+    try testing.expect(ring.push(2));
+    try testing.expect(ring.push(3));
+    try testing.expect(ring.push(4));
+    // 满：拒绝写入且不破坏已有数据
+    try testing.expect(!ring.push(5));
+    try testing.expectEqual(@as(usize, 4), ring.count());
+
+    try testing.expectEqual(@as(?u32, 1), ring.pop());
+    // 环绕写：写指针越过容量边界后仍按位掩码落位
+    try testing.expect(ring.push(5));
+
+    var expected: u32 = 2;
+    while (ring.pop()) |v| : (expected += 1) {
+        try testing.expectEqual(expected, v);
+    }
+    try testing.expectEqual(@as(u32, 6), expected);
+    try testing.expectEqual(@as(usize, 0), ring.count());
+}
+
+test "SpscRing producer/consumer threads observe every element in order" {
+    const testing = std.testing;
+    const total: u64 = 50_000;
+    const Ring = SpscRing(u64, 1024);
+
+    const Producer = struct {
+        fn run(r: *Ring) void {
+            var i: u64 = 0;
+            while (i < total) : (i += 1) {
+                while (!r.push(i)) std.Thread.yield() catch {};
+            }
+        }
+    };
+
+    var ring = Ring.init();
+    const thread = try std.Thread.spawn(.{}, Producer.run, .{&ring});
+    defer thread.join();
+
+    var next: u64 = 0;
+    while (next < total) {
+        if (ring.pop()) |v| {
+            try testing.expectEqual(next, v);
+            next += 1;
+        } else {
+            std.Thread.yield() catch {};
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), ring.count());
+}

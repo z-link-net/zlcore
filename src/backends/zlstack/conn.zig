@@ -4,6 +4,7 @@ const Mutex = @import("../../utils/mutex.zig").Mutex;
 const runtime = @import("runtime.zig");
 const worker_epoll = @import("worker_epoll.zig");
 const shm = @import("shm.zig");
+const stats = @import("stats.zig");
 
 const ShmDescriptor = zabi.ipc.ShmDescriptor;
 
@@ -30,6 +31,9 @@ pub const Connection = struct {
     /// 消除 shard map 删除与新连接建立之间的悬挂指针窗口。
     free_next: ?*Connection = null,
     conn_id: u64,
+    /// P3-17: state 会被其他线程观测（getStateById、统计面）。所有跨线程读写
+    /// 必须走 getState()/setState()；直接访问字段仅允许在对象尚未发布
+    /// （构造、池化复用前）的路径。
     state: ConnState,
     /// Terminal RX allocation failure: queued prefix remains readable, but no
     /// later descriptors may be accepted and an empty queue reports reset.
@@ -54,6 +58,14 @@ pub const Connection = struct {
     direct_mode: bool = false,
     owner_worker_id: u16 = 0,
     queue_id: u8 = 0,
+
+    pub inline fn setState(self: *Connection, new_state: ConnState) void {
+        @atomicStore(ConnState, &self.state, new_state, .monotonic);
+    }
+
+    pub inline fn getState(self: *const Connection) ConnState {
+        return @atomicLoad(ConnState, &self.state, .monotonic);
+    }
 };
 
 // P0-PERF: 分片连接表，消除 conns_mutex 全局锁竞争。
@@ -71,6 +83,16 @@ const ConnShard = struct {
 
 var conn_shards = [_]ConnShard{.{}} ** CONN_SHARD_COUNT;
 var pending_rx_errors = std.atomic.Value(usize).init(0);
+
+/// P3-20: 递减 pending RX 错误计数。计数为 0 说明标记与计数失配
+/// （重复清理或漏加），直接 fetchSub 会无符号下溢到 ~2^64，导致
+/// takePendingRxError 的快速返回永远失效、每次调用全量扫描分片。
+inline fn releasePendingRxError() void {
+    if (pending_rx_errors.fetchSub(1, .monotonic) == 0) {
+        _ = pending_rx_errors.fetchAdd(1, .monotonic);
+        _ = stats.g_pending_rx_mismatch.fetchAdd(1, .monotonic);
+    }
+}
 
 // ============================================================================
 // P0-TASK9 2026-09-09: 线程本地 Local Conn Cache + 连接对象池
@@ -92,9 +114,13 @@ var pending_rx_errors = std.atomic.Value(usize).init(0);
 const LOCAL_CACHE_SIZE: usize = 8192; // 直接映射槽位数（2 的幂）
 const LOCAL_CACHE_MASK: u64 = LOCAL_CACHE_SIZE - 1;
 
+// 缓存的读写方可能不是同一线程（setConnWorker 迁移、跨线程 close），
+// 因此 conn_id / 指针槽位都必须是原子访问：按 Zig 内存模型，跨线程读普通
+// 字段属 data race（即便 x86-64 上对齐 u64 无撕裂）。写侧先存指针再 release
+// 存 conn_id，读侧 acquire 读 conn_id 后读指针，双检对象 conn_id 防池复用。
 const LocalCacheEntry = struct {
-    conn_id: u64 = 0,
-    conn: ?*Connection = null,
+    conn_id: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    conn: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 };
 
 threadlocal var g_local_cache: [LOCAL_CACHE_SIZE]LocalCacheEntry = [_]LocalCacheEntry{.{}} ** LOCAL_CACHE_SIZE;
@@ -118,7 +144,9 @@ fn connPoolGet() ?*Connection {
 fn connPoolPut(c: *Connection) void {
     g_conn_pool_mutex.lock();
     defer g_conn_pool_mutex.unlock();
-    c.conn_id = 0;
+    // 其他线程的 Local Conn Cache 仍可能双检该字段（对象指针 never freed），
+    // 必须原子清零，否则是 data race 且可能让旧 conn_id 命中复用对象。
+    @atomicStore(u64, &c.conn_id, 0, .release);
     c.free_next = g_conn_pool_head;
     g_conn_pool_head = c;
 }
@@ -182,15 +210,18 @@ inline fn cacheIdx(conn_id: u64) usize {
 pub inline fn getConnCached(conn_id: u64) ?*Connection {
     const idx = cacheIdx(conn_id);
     const entry = &g_local_cache[idx];
-    if (entry.conn_id == conn_id) {
-        if (entry.conn) |c| {
-            if (c.conn_id == conn_id) return c;
+    if (entry.conn_id.load(.acquire) == conn_id) {
+        const raw = entry.conn.load(.acquire);
+        if (raw != 0) {
+            const c: *Connection = @ptrFromInt(raw);
+            // 双检：对象回池后 conn_id 被原子清零，旧缓存条目必须视为 miss。
+            if (@atomicLoad(u64, &c.conn_id, .acquire) == conn_id) return c;
         }
     }
     // 未命中：带锁查 shard map，成功后回填缓存。
     const c = getConn(conn_id) orelse return null;
-    entry.conn_id = conn_id;
-    entry.conn = c;
+    entry.conn.store(@intFromPtr(c), .monotonic);
+    entry.conn_id.store(conn_id, .release);
     return c;
 }
 
@@ -198,9 +229,9 @@ pub inline fn getConnCached(conn_id: u64) ?*Connection {
 pub inline fn evictConnFromLocalCache(conn_id: u64) void {
     const idx = cacheIdx(conn_id);
     const entry = &g_local_cache[idx];
-    if (entry.conn_id == conn_id) {
-        entry.conn_id = 0;
-        entry.conn = null;
+    if (entry.conn_id.load(.acquire) == conn_id) {
+        entry.conn_id.store(0, .release);
+        entry.conn.store(0, .monotonic);
     }
 }
 
@@ -208,8 +239,9 @@ pub inline fn evictConnFromLocalCache(conn_id: u64) void {
 pub inline fn putConnCached(conn_id: u64, conn_ptr: *Connection) !void {
     try putConn(conn_id, conn_ptr);
     const idx = cacheIdx(conn_id);
-    g_local_cache[idx].conn_id = conn_id;
-    g_local_cache[idx].conn = conn_ptr;
+    const entry = &g_local_cache[idx];
+    entry.conn.store(@intFromPtr(conn_ptr), .monotonic);
+    entry.conn_id.store(conn_id, .release);
 }
 
 /// 移除连接（线程安全）。返回被移除的连接指针，不存在则返回 null。
@@ -243,7 +275,7 @@ pub inline fn putConn(conn_id: u64, conn: *Connection) !void {
     if (previous) |old| {
         if (old != conn and old.rx_error_pending) {
             old.rx_error_pending = false;
-            _ = pending_rx_errors.fetchSub(1, .monotonic);
+            releasePendingRxError();
         }
     }
 }
@@ -256,7 +288,7 @@ pub inline fn removeConn(conn_id: u64) ?*Connection {
     if (shard.map.fetchRemove(conn_id)) |kv| {
         if (kv.value.rx_error_pending) {
             kv.value.rx_error_pending = false;
-            _ = pending_rx_errors.fetchSub(1, .monotonic);
+            releasePendingRxError();
         }
         return kv.value;
     }
@@ -289,7 +321,7 @@ pub fn takePendingRxError(actual_worker: u16) ?u64 {
             const owns = runtime.getActualWorkerId(c.rx_error_worker_id) % worker_epoll.g_worker_states.len == actual_worker % worker_epoll.g_worker_states.len;
             if (!owns) continue;
             c.rx_error_pending = false;
-            _ = pending_rx_errors.fetchSub(1, .monotonic);
+            releasePendingRxError();
             const id = entry.key_ptr.*;
             shard.mutex.unlock();
             return id;
@@ -301,9 +333,9 @@ pub fn takePendingRxError(actual_worker: u16) ?u64 {
 
 pub fn getStateById(conn_id: u64) ConnState {
     if (getConnCached(conn_id)) |conn| {
-        // Note: 这里没有持有 conn.mutex，state 读取可能有竞态，
-        // 但 getStateById 仅用于快速判断连接是否存在，不要求精确状态。
-        return conn.state;
+        // 无锁快照：与 setState 的 @atomicStore 配对（acquire 语义），
+        // 不会读到撕裂或陈旧值（P3-17）。
+        return conn.getState();
     }
     return .closed;
 }

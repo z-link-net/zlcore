@@ -3,6 +3,7 @@ const zabi = @import("zlstack_abi");
 const ipc = @import("ipc.zig");
 const shm = @import("shm.zig");
 const stats = @import("stats.zig");
+const swallowed = @import("../../utils/swallowed.zig");
 const runtime = @import("runtime.zig");
 const conn = @import("conn.zig");
 const worker_epoll = @import("worker_epoll.zig");
@@ -24,7 +25,7 @@ fn appendRxDescriptor(c: *conn.Connection, desc: ShmDescriptor, allocator: std.m
     c.rx_descs.append(allocator, desc) catch {
         _ = g_rx_queue_oom_count.fetchAdd(1, .monotonic);
         c.rx_failed = true;
-        c.state = .closed;
+        c.setState(.closed);
         return false;
     };
     return true;
@@ -115,7 +116,9 @@ pub fn queueAsyncEvent(record: *const ipc.IpcRecord) !void {
         enqueueLocalEvent(@intCast(worker_id), .{
             .typ = .accept_ready,
             .listener_id = event.handle,
-        }) catch {};
+        }) catch {
+            swallowed.note(.event_enqueue);
+        };
     }
 }
 
@@ -146,7 +149,7 @@ fn enqueueRxEventNoWake(worker_id: u16, event: SocketEvent, allocator: std.mem.A
             if (conn.getConn(id)) |c| {
                 c.mutex.lock();
                 c.rx_failed = true;
-                c.state = .closed;
+                c.setState(.closed);
                 c.mutex.unlock();
             }
             if (conn.markPendingRxError(id, worker_id))
@@ -168,7 +171,9 @@ const RxConsumer = struct {
         if (desc.len == 0 and (desc.flags & (ShmDescriptor.FLAG_CONNECTED | ShmDescriptor.FLAG_SEND_READY) != 0)) {
             const event_type: EventType = if (desc.flags & ShmDescriptor.FLAG_CONNECTED != 0) .connected else .send_ready;
             const target_worker = conn.eventQueueProjection(desc.conn_id);
-            enqueueLocalEventNoWake(target_worker, .{ .typ = event_type, .conn_id = desc.conn_id }) catch {};
+            enqueueLocalEventNoWake(target_worker, .{ .typ = event_type, .conn_id = desc.conn_id }) catch {
+                swallowed.note(.event_enqueue);
+            };
             self.noteWake(target_worker);
             return true;
         }
@@ -198,15 +203,15 @@ const RxConsumer = struct {
         if (desc.len == 0) {
             if (desc.flags & ShmDescriptor.FLAG_FIN != 0) {
                 event_type = .closed;
-                current.state = .closing;
+                current.setState(.closing);
                 is_close_event = true;
             } else if (desc.flags & ShmDescriptor.FLAG_RST != 0) {
                 event_type = .reset;
-                current.state = .closed;
+                current.setState(.closed);
                 is_close_event = true;
             } else if (desc.flags & ShmDescriptor.FLAG_ERR != 0) {
                 event_type = .err;
-                current.state = .closed;
+                current.setState(.closed);
                 is_close_event = true;
             }
         }
@@ -267,7 +272,7 @@ test "RX queue OOM preserves prefix and rejects later descriptors" {
     const incoming = ShmDescriptor{ .conn_id = 12, .buf_index = 5, .offset = 0, .len = 48, .flags = 0 };
     try testing.expect(!appendRxDescriptor(&c, incoming, failing.allocator()));
     try testing.expect(c.rx_failed);
-    try testing.expectEqual(conn.ConnState.closed, c.state);
+    try testing.expectEqual(conn.ConnState.closed, c.getState());
     try testing.expectEqual(@as(usize, 1), c.rx_descs.items.len);
     try testing.expectEqual(prefix.buf_index, c.rx_descs.items[0].buf_index);
     var release_count: usize = 0;

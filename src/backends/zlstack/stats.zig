@@ -55,6 +55,15 @@ pub const SocketStageSnapshot = struct {
     ipc_close_calls: u64,
     ipc_close_total_ns: u64,
     ipc_close_max_ns: u64,
+    /// close 队列 OOM 且单条 UDS 兜底也失败：close 请求永久丢失（需告警）。
+    ipc_close_lost: u64,
+    /// 批量发送（sendBatchMulti）中超长请求被 fail-closed 拒绝的次数。
+    /// 单条 send 遵循 POSIX 部分写契约，不计入此项。
+    tx_truncated: u64,
+    /// 单条 send 因 SHM buffer 容量不足只写入前缀的次数（正常流控，非错误）。
+    tx_partial_writes: u64,
+    /// pending RX 错误标记与计数失配（计数已为 0 仍被递减）的次数。
+    pending_rx_mismatch: u64,
     ipc_send_calls: u64,
     ipc_tx_push_ok: u64,
     ipc_tx_push_fail: u64,
@@ -89,6 +98,10 @@ pub var g_runtime_flush_max_ns: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var g_ipc_close_calls: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var g_ipc_close_total_ns: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var g_ipc_close_max_ns: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var g_ipc_close_lost: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var g_tx_truncated: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var g_tx_partial_writes: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var g_pending_rx_mismatch: std.atomic.Value(u64) = .{ .raw = 0 };
 
 pub var ipc_send_calls: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var ipc_send_badfd: std.atomic.Value(u64) = .{ .raw = 0 };
@@ -149,6 +162,10 @@ pub fn getSocketStageSnapshot() SocketStageSnapshot {
         .ipc_close_calls = g_ipc_close_calls.load(.monotonic),
         .ipc_close_total_ns = g_ipc_close_total_ns.load(.monotonic),
         .ipc_close_max_ns = g_ipc_close_max_ns.load(.monotonic),
+        .ipc_close_lost = g_ipc_close_lost.load(.monotonic),
+        .tx_truncated = g_tx_truncated.load(.monotonic),
+        .tx_partial_writes = g_tx_partial_writes.load(.monotonic),
+        .pending_rx_mismatch = g_pending_rx_mismatch.load(.monotonic),
         .ipc_send_calls = ipc_send_calls.load(.monotonic),
         .ipc_tx_push_ok = ipc_tx_push_ok.load(.monotonic),
         .ipc_tx_push_fail = ipc_tx_push_fail.load(.monotonic),

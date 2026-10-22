@@ -8,7 +8,7 @@
 
 ### 1.1 traits.socket
 
-统一网络套接字操作接口。后端（POSIX 或 zlstack）必须完全实现并通过 `isSocketApi(T)` 编译期断言（共 23 项核心 API）。
+统一网络套接字操作接口。后端（POSIX 或 zlstack）必须完全实现并通过 `isSocketApi(T)` 编译期断言（共 23 项核心 API；断言逐项比对参数类型与返回类型，仅声明同名方法不足以通过）。
 
 ```zig
 pub const SocketEvent = struct {
@@ -44,7 +44,7 @@ pub const UdpRecv = struct {
 };
 ```
 
-**23 项契约方法速查（`isSocketApi` 编译期校验）**：
+**23 项契约方法速查（`isSocketApi` 逐参数签名校验）**：
 
 | 分类 | 方法 | 签名 | 说明 |
 |------|------|------|------|
@@ -271,6 +271,11 @@ pub const CipherSuite = enum {
     tls_aes_128_gcm_sha256, tls_aes_256_gcm_sha384, tls_chacha20_poly1305_sha256,
 };
 ```
+
+**实现现状（`impl/tls/sw_engine.zig`）**：只有服务端 `newServer` 是完整实现（含客户端 Finished 强制校验）；
+`newClient` 返回 `error.TlsClientUnsupported`，`getSession`/`saveSession`/`clearSessions` 为显式 no-op，
+`enable_0rtt`/`max_early_data` 字段未实现。0x1302（AES-256-GCM-SHA384）全链路使用 SHA-384 KDF 与 48 字节 Finished，
+其余套件使用 SHA-256；`cert_file`/`key_file` 可通过 `TlsConfig` 注入，未配置时回退内置自签证书（仅联调）。
 
 ### 1.13 traits.metrics
 

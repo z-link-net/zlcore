@@ -38,7 +38,8 @@ pub var g_worker_states: [128]WorkerState = undefined;
 pub fn initTestWorkers() void {
     for (0..g_worker_states.len) |i| {
         g_worker_states[i] = .{
-            .event_queue = std.ArrayList(SocketEvent).initCapacity(std.heap.c_allocator, 0) catch unreachable,
+            // 测试辅助路径：容量 0 即空列表，OOM 不应让测试进程崩溃
+            .event_queue = .empty,
             .mutex = .{},
             .wait_mutex = .{},
             .is_sleeping = std.atomic.Value(bool).init(false),
@@ -91,6 +92,13 @@ pub fn ensureWorkerEpolls() void {
 
 /// 将 App 级共享 rx_eventfd 以 EPOLLEXCLUSIVE 注册到所有 Worker 的 epoll。
 /// 消除惊群，让任意空闲 Worker 唤醒并驱动共享 SHM RX ring。
+///
+/// 前 EPOLL_EXCLUSIVE_FREE_WORKERS 个 Worker 故意不加独占标志：
+/// 共享 RX ring 需要至少多个消费者保持可唤醒，避免单 Worker 长时间占用
+/// eventfd 时其他 Worker 完全收不到通知（独占模式下内核只唤醒一个 waiter）。
+/// 其余 Worker 用独占注册抑制惊群，整体形成"少量冗余 + 多数独占"的折中。
+const EPOLL_EXCLUSIVE_FREE_WORKERS: usize = 4;
+
 pub fn registerAppRxEventfdInWorkerEpolls() void {
     if (ipc.app_rx_eventfd < 0) return;
     const needed = @min(g_worker_states.len, @max(runtime.g_queue_count + runtime.g_worker_count, 32));
@@ -98,7 +106,7 @@ pub fn registerAppRxEventfdInWorkerEpolls() void {
     for (0..needed) |i| {
         const ws = &g_worker_states[i];
         if (ws.epoll_fd < 0) continue;
-        const flags: u32 = if (i < 4) 0 else EPOLLEXCLUSIVE;
+        const flags: u32 = if (i < EPOLL_EXCLUSIVE_FREE_WORKERS) 0 else EPOLLEXCLUSIVE;
         var event = std.os.linux.epoll_event{
             .events = std.os.linux.EPOLL.IN | flags,
             .data = .{ .fd = ipc.app_rx_eventfd },

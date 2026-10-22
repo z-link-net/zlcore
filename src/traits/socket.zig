@@ -33,6 +33,9 @@ pub const SendRequest = struct {
 
 pub const Handle = u64;
 
+/// UDP 句柄的统一别名（posix 与 zlstack 后端均为 u64，保持 ABI 一致）
+pub const UdpHandle = u64;
+
 pub const HandleKind = enum(u8) {
     invalid = 0,
     posix_fd = 1,
@@ -114,31 +117,218 @@ pub const UdpDatagramView = struct {
     }
 };
 
-/// 编译时检查类型 T 是否符合 Socket API 接口契约
+// ============================================================================
+// Socket API 编译期签名契约
+//
+// 历史实现只做 @hasDecl 名字存在性检查，名不副实：
+// 把 send 写成 send(conn_id: u64, buf: []u8) 之类的签名漂移不会被发现。
+// 这里改为逐参数精确比对类型 + 校验返回形态：
+//   - hasFn         : 返回类型必须精确等于 Ret（用于 void/usize/?SocketEvent 等）
+//   - hasFallibleFn : 返回类型必须是错误联合，且 payload 精确等于 Payload
+//   - hasFallibleAny: 返回类型必须是错误联合，payload 由后端自定义（UdpRecv/ZcBuffer）
+// 错误集合本身允许各后端自定义（posix vs UDS/SHM 的错误码不同），但
+// 参数顺序/类型与成功返回值类型必须一致，否则 @compileError 立即失败。
+// ============================================================================
+
+fn hasFnArity(comptime T: type, comptime name: []const u8, comptime Params: []const type) bool {
+    if (!@hasDecl(T, name)) return false;
+    const F = @TypeOf(@field(T, name));
+    switch (@typeInfo(F)) {
+        .@"fn" => |f| {
+            if (f.is_generic or f.is_var_args) return false;
+            if (f.params.len != Params.len) return false;
+            inline for (Params, 0..) |P, i| {
+                const pt = f.params[i].type orelse return false;
+                if (pt != P) return false;
+            }
+            return true;
+        },
+        else => return false,
+    }
+}
+
+fn fnReturnType(comptime T: type, comptime name: []const u8) ?type {
+    if (!@hasDecl(T, name)) return null;
+    switch (@typeInfo(@TypeOf(@field(T, name)))) {
+        .@"fn" => |f| return f.return_type,
+        else => return null,
+    }
+}
+
+fn hasFn(comptime T: type, comptime name: []const u8, comptime Params: []const type, comptime Ret: type) bool {
+    if (!hasFnArity(T, name, Params)) return false;
+    const ret = fnReturnType(T, name) orelse return false;
+    return ret == Ret;
+}
+
+fn hasFallibleFn(comptime T: type, comptime name: []const u8, comptime Params: []const type, comptime Payload: type) bool {
+    if (!hasFnArity(T, name, Params)) return false;
+    const ret = fnReturnType(T, name) orelse return false;
+    return switch (@typeInfo(ret)) {
+        .error_union => |eu| eu.payload == Payload,
+        else => false,
+    };
+}
+
+fn hasFallibleAny(comptime T: type, comptime name: []const u8, comptime Params: []const type) bool {
+    if (!hasFnArity(T, name, Params)) return false;
+    const ret = fnReturnType(T, name) orelse return false;
+    return switch (@typeInfo(ret)) {
+        .error_union => true,
+        else => false,
+    };
+}
+
+/// initRuntime 在 POSIX 后端不可失败（void），在 zlstack 后端需要连接 daemon（!void）。
+fn hasVoidOrFallibleVoid(comptime T: type, comptime name: []const u8, comptime Params: []const type) bool {
+    if (!hasFnArity(T, name, Params)) return false;
+    const ret = fnReturnType(T, name) orelse return false;
+    if (ret == void) return true;
+    return switch (@typeInfo(ret)) {
+        .error_union => |eu| eu.payload == void,
+        else => false,
+    };
+}
+
+/// 编译时检查类型 T 是否符合 Socket API 接口契约（23 项方法签名）
 pub fn isSocketApi(comptime T: type) bool {
-    return @hasDecl(T, "initRuntime") and
-        @hasDecl(T, "registerWorker") and
-        @hasDecl(T, "unregisterWorker") and
-        @hasDecl(T, "getWorkersCount") and
-        @hasDecl(T, "getQueueCount") and
-        @hasDecl(T, "listen") and
-        @hasDecl(T, "accept") and
-        @hasDecl(T, "connect") and
-        @hasDecl(T, "send") and
-        @hasDecl(T, "recv") and
-        @hasDecl(T, "close") and
-        @hasDecl(T, "sendBatchMulti") and
-        @hasDecl(T, "waitOn") and
-        @hasDecl(T, "driveOnce") and
-        @hasDecl(T, "driveAndPublish") and
-        @hasDecl(T, "reapOn") and
-        @hasDecl(T, "udpOpen") and
-        @hasDecl(T, "udpClose") and
-        @hasDecl(T, "udpSendTo") and
-        @hasDecl(T, "udpRecv") and
-        @hasDecl(T, "recvZc") and
-        @hasDecl(T, "recvUdpZc") and
-        @hasDecl(T, "releaseZcBuffer");
+    return hasVoidOrFallibleVoid(T, "initRuntime", &.{}) and
+        hasFallibleFn(T, "registerWorker", &.{WorkerConfig}, u32) and
+        hasFn(T, "unregisterWorker", &.{u32}, void) and
+        hasFn(T, "getWorkersCount", &.{std.mem.Allocator}, usize) and
+        hasFn(T, "getQueueCount", &.{std.mem.Allocator}, usize) and
+        hasFallibleFn(T, "listen", &.{u16}, u64) and
+        hasFallibleFn(T, "accept", &.{u64}, u64) and
+        hasFallibleFn(T, "connect", &.{ []const u8, u16 }, u64) and
+        hasFallibleFn(T, "send", &.{ u64, []const u8 }, usize) and
+        hasFallibleFn(T, "recv", &.{ u64, []u8 }, usize) and
+        hasFallibleFn(T, "close", &.{u64}, void) and
+        hasFallibleFn(T, "sendBatchMulti", &.{[]const SendRequest}, usize) and
+        hasFallibleFn(T, "waitOn", &.{ u16, i32 }, usize) and
+        hasFallibleFn(T, "driveOnce", &.{}, usize) and
+        hasFallibleFn(T, "driveAndPublish", &.{}, usize) and
+        hasFn(T, "reapOn", &.{u16}, ?SocketEvent) and
+        hasFallibleFn(T, "udpOpen", &.{u16}, UdpHandle) and
+        hasFallibleFn(T, "udpClose", &.{UdpHandle}, void) and
+        hasFallibleFn(T, "udpSendTo", &.{ UdpHandle, u32, u16, []const u8 }, usize) and
+        // UdpRecv / ZcBuffer 由各后端定义具体结构（posix 与 zlstack 字段不同），
+        // 只强制要求"可失败 + 参数签名正确"，避免为了对齐契约而复制类型。
+        hasFallibleAny(T, "udpRecv", &.{ UdpHandle, []u8 }) and
+        hasFallibleAny(T, "recvZc", &.{UdpHandle}) and
+        hasFallibleFn(T, "recvUdpZc", &.{UdpHandle}, UdpDatagramView) and
+        hasFn(T, "releaseZcBuffer", &.{*anyopaque}, void);
+}
+
+// 签名契约自测：故意定义签名漂移的假实现，必须被 isSocketApi 拒绝
+const ContractProbe = struct {
+    pub fn initRuntime() void {}
+    pub fn registerWorker(config: WorkerConfig) !u32 {
+        _ = config;
+        return 0;
+    }
+    pub fn unregisterWorker(queue_id: u32) void {
+        _ = queue_id;
+    }
+    pub fn getWorkersCount(allocator: std.mem.Allocator) usize {
+        _ = allocator;
+        return 1;
+    }
+    pub fn getQueueCount(allocator: std.mem.Allocator) usize {
+        _ = allocator;
+        return 1;
+    }
+    pub fn listen(port: u16) !u64 {
+        _ = port;
+        return 0;
+    }
+    pub fn accept(listener_id: u64) !u64 {
+        _ = listener_id;
+        return 0;
+    }
+    pub fn connect(host: []const u8, port: u16) !u64 {
+        _ = host;
+        _ = port;
+        return 0;
+    }
+    pub fn send(conn_id: u64, buf: []const u8) !usize {
+        _ = conn_id;
+        _ = buf;
+        return 0;
+    }
+    pub fn recv(conn_id: u64, out: []u8) !usize {
+        _ = conn_id;
+        _ = out;
+        return 0;
+    }
+    pub fn close(conn_id: u64) !void {
+        _ = conn_id;
+    }
+    pub fn sendBatchMulti(reqs: []const SendRequest) !usize {
+        _ = reqs;
+        return 0;
+    }
+    pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
+        _ = worker_id;
+        _ = timeout_ms;
+        return 0;
+    }
+    pub fn driveOnce() !usize {
+        return 0;
+    }
+    pub fn driveAndPublish() !usize {
+        return 0;
+    }
+    pub fn reapOn(worker_id: u16) ?SocketEvent {
+        _ = worker_id;
+        return null;
+    }
+    pub fn udpOpen(local_port: u16) !UdpHandle {
+        _ = local_port;
+        return 0;
+    }
+    pub fn udpClose(handle: UdpHandle) !void {
+        _ = handle;
+    }
+    pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8) !usize {
+        _ = handle;
+        _ = dst_ip;
+        _ = dst_port;
+        _ = buf;
+        return 0;
+    }
+    pub fn udpRecv(handle: UdpHandle, out: []u8) !usize {
+        _ = handle;
+        _ = out;
+        return 0;
+    }
+    pub fn recvZc(handle: UdpHandle) !ZcBuffer {
+        _ = handle;
+        return error.NotSupported;
+    }
+    pub fn recvUdpZc(handle: UdpHandle) !UdpDatagramView {
+        _ = handle;
+        return error.NotSupported;
+    }
+    pub fn releaseZcBuffer(zc_handle: *anyopaque) void {
+        _ = zc_handle;
+    }
+};
+
+/// 只有 listen 的参数类型漂移（i32 而非 u16）的假实现
+const DriftedProbe = struct {
+    pub fn listen(port: i32) !u64 {
+        _ = port;
+        return 0;
+    }
+};
+
+test "isSocketApi accepts a signature-correct implementation" {
+    try std.testing.expect(isSocketApi(ContractProbe));
+}
+
+test "isSocketApi rejects parameter type drift" {
+    try std.testing.expect(!isSocketApi(DriftedProbe));
+    try std.testing.expect(!isSocketApi(struct {}));
 }
 
 // ============================================================================

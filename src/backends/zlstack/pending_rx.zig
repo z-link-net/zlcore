@@ -99,7 +99,7 @@ fn replayPendingRxForConnWithAllocators(conn_id: u64, rx_allocator: std.mem.Allo
     var close_evt: ?EventType = null;
     if (failed) {
         c.rx_failed = true;
-        c.state = .closed;
+        c.setState(.closed);
         close_evt = .err;
         _ = g_pending_rx_terminal_count.fetchAdd(1, .monotonic);
     } else {
@@ -109,13 +109,13 @@ fn replayPendingRxForConnWithAllocators(conn_id: u64, rx_allocator: std.mem.Allo
                 has_data = true;
             } else if (desc.flags & ShmDescriptor.FLAG_FIN != 0) {
                 close_evt = .closed;
-                c.state = .closing;
+                c.setState(.closing);
             } else if (desc.flags & ShmDescriptor.FLAG_RST != 0) {
                 close_evt = .reset;
-                c.state = .closed;
+                c.setState(.closed);
             } else if (desc.flags & ShmDescriptor.FLAG_ERR != 0) {
                 close_evt = .err;
-                c.state = .closed;
+                c.setState(.closed);
             }
         }
     }

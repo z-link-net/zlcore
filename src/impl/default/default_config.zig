@@ -53,13 +53,21 @@ pub const DefaultConfig = struct {
     }
 
     // 设置键值对，触发观察者回调通知
+    //
+    // 约定：观察者回调在持有配置锁期间同步执行，回调内不得再次调用
+    // set()/watch()（会自死锁）；需要在回调中改配置时请自行投递到其他线程。
     pub fn set(self: *DefaultConfig, key: []const u8, value: []const u8) !void {
         self.mutex.lock();
         defer self.mutex.unlock();
         const k = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(k);
         const v = try self.allocator.dupe(u8, value);
+        errdefer self.allocator.free(v);
         if (try self.values.fetchPut(k, v)) |old| {
-            self.allocator.free(old.key);
+            // fetchPut 在命中已有键时保留 map 内的原 key，仅替换 value：
+            // 因此要释放的是本次新建的 k（否则 map 持有的 key 被悬垂），
+            // 以及被替换下来的旧 value。
+            self.allocator.free(k);
             self.allocator.free(old.value);
         }
 

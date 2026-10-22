@@ -1,5 +1,9 @@
 // 基于 mmap 的热点文件缓存，通过内存映射加速文件读取
 // 使用 StringHashMap 缓存已加载文件，支持并发安全的懒加载
+//
+// 语义约定：缓存条目在 FileCache 生命周期内**不可变**。
+// 文件内容更新不会自动失效（调用方需重建 FileCache），
+// 这样 getOrLoad 返回的 *CachedFile 指针可以安全地被调用方长期持有。
 const std = @import("std");
 
 // 缓存文件条目，包含 mmap 映射的数据和元信息
@@ -57,23 +61,88 @@ pub const FileCache = struct {
         const ptr: [*]const u8 = @ptrFromInt(mmap_rc);
         const data = ptr[0..size];
 
-        const cf = try self.allocator.create(CachedFile);
+        const cf = self.allocator.create(CachedFile) catch |err| {
+            _ = std.os.linux.munmap(data.ptr, size);
+            return err;
+        };
         cf.* = .{
             .data = data,
             .size = size,
             .mtime = 0,
             .pre_indexed_header = "",
         };
+        // 从 mmap 成功到入表之间的任何失败都必须回收映射：FileCache 没有 GC，
+        // 泄漏的映射会随进程生命周期永久驻留。
+        errdefer {
+            cf.deinit();
+            self.allocator.destroy(cf);
+        }
 
         self.mutex.lock();
         defer self.mutex.unlock();
         if (self.cache.get(path)) |existing_cf| {
+            // 并发未命中：另一个线程先完成加载，回收本次映射后返回既有条目。
+            // 这是成功路径，errdefer 不会触发，必须手动释放。
             _ = std.os.linux.munmap(data.ptr, size);
             self.allocator.destroy(cf);
             return existing_cf;
         }
 
-        try self.cache.put(try self.allocator.dupe(u8, path), cf);
+        const owned_path = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(owned_path);
+        try self.cache.put(owned_path, cf);
         return cf;
     }
+
+    /// 释放全部 mmap 映射、条目与键。调用后 FileCache 不可再使用。
+    pub fn deinit(self: *FileCache) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var it = self.cache.iterator();
+        while (it.next()) |entry| {
+            const owned_path = entry.key_ptr.*;
+            const cf = entry.value_ptr.*;
+            cf.deinit();
+            self.allocator.destroy(cf);
+            self.allocator.free(owned_path);
+        }
+        self.cache.deinit();
+    }
 };
+
+test "FileCache reports missing files and survives empty deinit" {
+    const allocator = std.testing.allocator;
+    var cache = FileCache.init(allocator);
+    defer cache.deinit();
+    try std.testing.expectError(error.FileNotFound, cache.getOrLoad("/nonexistent/zlcore/file_cache/test"));
+}
+
+test "FileCache maps a file once and reuses the same entry" {
+    const allocator = std.testing.allocator;
+
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "/tmp/zlcore_fc_{d}.tmp", .{std.os.linux.getpid()});
+    var path_z_buf: [129:0]u8 = undefined;
+    @memcpy(path_z_buf[0..path.len], path);
+    path_z_buf[path.len] = 0;
+    const path_z: [*:0]const u8 = path_z_buf[0..path.len :0];
+    defer _ = std.os.linux.unlink(path_z);
+
+    const fd_rc = std.os.linux.open(path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(fd_rc));
+    const fd: i32 = @intCast(fd_rc);
+    const payload = "zlcore file cache payload";
+    _ = std.os.linux.write(fd, payload.ptr, payload.len);
+    _ = std.os.linux.close(fd);
+
+    var cache = FileCache.init(allocator);
+    defer cache.deinit();
+
+    const first = try cache.getOrLoad(path);
+    try std.testing.expectEqual(payload.len, first.data.len);
+    try std.testing.expectEqualStrings(payload, first.data);
+
+    // 命中路径必须返回同一个映射对象，而不是重新 mmap
+    const second = try cache.getOrLoad(path);
+    try std.testing.expectEqual(first, second);
+}

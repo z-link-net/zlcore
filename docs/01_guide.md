@@ -36,7 +36,7 @@ zig build -Doptimize=ReleaseFast  # 生产优化构建
 
 ```bash
 ./scripts/ci_gate.sh          # 唯一本地 Fail-Closed 门禁（双后端测试 + ReleaseFast 构建 + 边界审计）
-zig build test                # 运行全量单元测试 (100 项测试全部绿灯)
+zig build test                # 运行全量单元与集成测试 (127 项测试全部绿灯：posix 86 + zlstack 41)
 zig build test -- --test-filter "buffer"  # 过滤特定测试
 ```
 

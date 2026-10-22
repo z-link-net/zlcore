@@ -3,6 +3,7 @@ const zabi = @import("zlstack_abi");
 const ipc = @import("ipc.zig");
 const shm = @import("shm.zig");
 const stats = @import("stats.zig");
+const swallowed = @import("../../utils/swallowed.zig");
 const conn = @import("conn.zig");
 const worker_epoll = @import("worker_epoll.zig");
 const close_queue = @import("close_queue.zig");
@@ -23,35 +24,55 @@ threadlocal var tl_fd_count: usize = 0;
 
 pub const TX_NOTIFY_BATCH_THRESHOLD: usize = 64;
 
+/// 把 fd 并入当前线程的待通知集合。集合满 16 个时先落盘再复用槽位：
+/// 原实现「满则静默丢弃」会让第 17 个 fd 的唤醒永久丢失，daemon 阻塞在
+/// app_tx_eventfd 上时该连接的 TX 包滞留（批量聚合的正确性前提）。
+inline fn addPendingTxFd(tx_fd: i32) void {
+    if (tx_fd < 0) return;
+    for (tl_unique_fds[0..tl_fd_count]) |existing| {
+        if (existing == tx_fd) return;
+    }
+    if (tl_fd_count >= tl_unique_fds.len) {
+        flushPendingTxNotify();
+    }
+    tl_unique_fds[tl_fd_count] = tx_fd;
+    tl_fd_count += 1;
+}
+
 pub fn notifyTxFd(tx_fd: i32) void {
     if (tx_fd < 0) return;
-    var exists = false;
-    for (tl_unique_fds[0..tl_fd_count]) |existing| {
-        if (existing == tx_fd) {
-            exists = true;
-            break;
-        }
-    }
-    if (!exists and tl_fd_count < tl_unique_fds.len) {
-        tl_unique_fds[tl_fd_count] = tx_fd;
-        tl_fd_count += 1;
-    }
+    addPendingTxFd(tx_fd);
     tl_pending_tx_notifies += 1;
     if (tl_pending_tx_notifies >= TX_NOTIFY_BATCH_THRESHOLD) {
         flushPendingTxNotify();
     }
 }
 
+/// 无条件清空当前线程的聚合状态。即使 pending 为 0 也要重置 fd 表，
+/// 否则 addPendingTxFd 会在「表满但无待通知」时越界写入。
 pub fn flushPendingTxNotify() void {
-    if (tl_pending_tx_notifies > 0 and tl_fd_count > 0) {
+    if (tl_pending_tx_notifies > 0) {
         const val: u64 = 1;
         for (tl_unique_fds[0..tl_fd_count]) |ufd| {
             _ = std.os.linux.write(ufd, @ptrCast(&val), 8);
             _ = stats.ipc_tx_eventfd_write.fetchAdd(1, .monotonic);
         }
-        tl_pending_tx_notifies = 0;
-        tl_fd_count = 0;
     }
+    tl_pending_tx_notifies = 0;
+    tl_fd_count = 0;
+}
+
+/// 单次 send 最多写入的字节数（POSIX 部分写语义）。
+/// buf 超出返回值时调用方必须续发剩余，不能把未写部分当成已发送。
+pub inline fn sendChunkLen(buf_len: usize, buffer_size: usize) usize {
+    return @min(buf_len, buffer_size);
+}
+
+test "send chunk length follows POSIX partial-write contract" {
+    try std.testing.expectEqual(@as(usize, 2048), sendChunkLen(4096, 2048));
+    try std.testing.expectEqual(@as(usize, 2048), sendChunkLen(2048, 2048));
+    try std.testing.expectEqual(@as(usize, 512), sendChunkLen(512, 2048));
+    try std.testing.expectEqual(@as(usize, 0), sendChunkLen(0, 2048));
 }
 
 pub fn send(conn_id: u64, buf: []const u8) !usize {
@@ -68,14 +89,23 @@ pub fn send(conn_id: u64, buf: []const u8) !usize {
     c.mutex.lock();
     defer c.mutex.unlock();
 
-    if (c.state == .closed) return error.ConnectionResetByPeer;
+    if (c.getState() == .closed) return error.ConnectionResetByPeer;
+
+    // POSIX 部分写契约（docs/03_api.md：send 返回"已写字节数"）：
+    // buf 超过单个 SHM buffer 时只写前缀并返回实际写入量，调用方按
+    // `sent += n` 续发剩余（pipeline / tls_engine / decouple_adapter 均如此）。
+    // 这里若 fail-closed，>2048B 的普通响应与 16KB TLS 握手会被直接中断。
+    if (shm.g_buffer_size == 0) return error.WouldBlock;
+    if (buf.len == 0) return 0;
+    const buffer_size = @as(usize, shm.g_buffer_size);
 
     const buffers = shm.g_buffers orelse return error.WouldBlock;
     const buf_idx = shm.shmAllocBufferWithWatermark(false) orelse return error.WouldBlock;
 
-    const buf_offset = @as(usize, buf_idx) * @as(usize, shm.g_buffer_size);
-    const slice = buffers[buf_offset .. buf_offset + shm.g_buffer_size];
-    const write_len = @min(slice.len, buf.len);
+    const write_len = sendChunkLen(buf.len, buffer_size);
+    if (write_len < buf.len) _ = stats.g_tx_partial_writes.fetchAdd(1, .monotonic);
+    const buf_offset = @as(usize, buf_idx) * buffer_size;
+    const slice = buffers[buf_offset .. buf_offset + buffer_size];
     @memcpy(slice[0..write_len], buf[0..write_len]);
 
     const desc = ShmDescriptor{
@@ -94,23 +124,12 @@ pub fn send(conn_id: u64, buf: []const u8) !usize {
     }
     _ = stats.ipc_tx_push_ok.fetchAdd(1, .monotonic);
 
-    if (c.tx_eventfd >= 0) {
-        const ufd = c.tx_eventfd;
-        var exists = false;
-        for (tl_unique_fds[0..tl_fd_count]) |existing| {
-            if (existing == ufd) {
-                exists = true;
-                break;
-            }
-        }
-        if (!exists and tl_fd_count < tl_unique_fds.len) {
-            tl_unique_fds[tl_fd_count] = ufd;
-            tl_fd_count += 1;
-        }
-        tl_pending_tx_notifies += 1;
-
-        flushPendingTxNotify();
-    }
+    // P0-PERF 优化: 并入 notifyTxFd 批量聚合——累计 64 次才 flush 一次，
+    // 由 waitOn 循环边界（poll.zig:24）与 sendBatchMulti 尾部兜底落盘，
+    // 消除逐 send() 一次 eventfd write syscall 的开销。
+    // 活跃度保障: 事件循环每次回到 waitOn 时无条件 flushPendingTxNotify，
+    // 故批处理不会造成 TX 数据滞留。
+    if (c.tx_eventfd >= 0) notifyTxFd(c.tx_eventfd);
 
     return write_len;
 }
@@ -146,7 +165,10 @@ pub fn sendLent(conn_id: u64, buf: []const u8) !usize {
         shm.lendReturnChunkForQueue(queue_id, chunk);
         return error.WouldBlock;
     }
-    // P0-TASK14/15: 去重 eventfd 唤醒（复用连接级 last_tx_notify_ns）
+    // P0-TASK14/15 修复: FLAG_LENT 描述符已入 TX 环，必须通知 daemon 消费，
+    // 否则 daemon 阻塞在 app_tx_eventfd 上时零拷贝包将滞留。走 notifyTxFd
+    // 批量聚合（阈值 64 或 waitOn 循环边界 flush），消除逐包 eventfd write。
+    if (c.tx_eventfd >= 0) notifyTxFd(c.tx_eventfd);
     return buf.len;
 }
 
@@ -191,7 +213,7 @@ fn recvWithDrain(conn_id: u64, out: []u8, comptime Drain: type) !usize {
                 c.rx_head = 0;
                 c.rx_descs.clearRetainingCapacity();
                 try checkRxTerminal(c);
-                if (c.state == .closed or c.state == .closing) return 0;
+                if (c.getState() == .closed or c.getState() == .closing) return 0;
 
                 // 并发优化：若本地未读到且尚未 drain，释放锁主动排空一次 SHM 环，防止小包/握手数据滞留
                 if (!tried_drain) {
@@ -204,7 +226,7 @@ fn recvWithDrain(conn_id: u64, out: []u8, comptime Drain: type) !usize {
                     }
                 }
                 try checkRxTerminal(c);
-                if (c.state == .closed or c.state == .closing) return 0;
+                if (c.getState() == .closed or c.getState() == .closing) return 0;
                 return error.WouldBlock;
             }
         }
@@ -212,11 +234,11 @@ fn recvWithDrain(conn_id: u64, out: []u8, comptime Drain: type) !usize {
         if (desc.len == 0) {
             if (desc.flags & ShmDescriptor.FLAG_FIN != 0) {
                 try checkRxTerminal(c);
-                c.state = .closed;
+                c.setState(.closed);
                 return 0;
             }
             if (desc.flags & (ShmDescriptor.FLAG_RST | ShmDescriptor.FLAG_ERR) != 0) {
-                c.state = .closed;
+                c.setState(.closed);
                 return error.ConnectionResetByPeer;
             }
             // 非终结空描述符（如纯 ACK 包）— 跳过并继续读取下一个描述符
@@ -257,7 +279,7 @@ fn recvZcWithDrain(conn_id: u64, comptime Drain: type) !conn.ZcBuffer {
             c.rx_head = 0;
             c.rx_descs.clearRetainingCapacity();
             try checkRxTerminal(c);
-            if (c.state == .closed or c.state == .closing) {
+            if (c.getState() == .closed or c.getState() == .closing) {
                 return conn.ZcBuffer{ .data = &.{}, .handle = @ptrFromInt(1) };
             }
             if (!tried_drain) {
@@ -270,7 +292,7 @@ fn recvZcWithDrain(conn_id: u64, comptime Drain: type) !conn.ZcBuffer {
                 }
             }
             try checkRxTerminal(c);
-            if (c.state == .closed or c.state == .closing) return .{ .data = &.{}, .handle = @ptrFromInt(1) };
+            if (c.getState() == .closed or c.getState() == .closing) return .{ .data = &.{}, .handle = @ptrFromInt(1) };
             return error.WouldBlock;
         }
         const desc = c.rx_descs.items[c.rx_head];
@@ -287,10 +309,10 @@ fn recvZcWithDrain(conn_id: u64, comptime Drain: type) !conn.ZcBuffer {
         if (desc.len == 0) {
             if (desc.flags & ShmDescriptor.FLAG_FIN != 0) {
                 try checkRxTerminal(c);
-                c.state = .closed;
+                c.setState(.closed);
                 return conn.ZcBuffer{ .data = &.{}, .handle = @ptrFromInt(1) };
             } else if (desc.flags & (ShmDescriptor.FLAG_RST | ShmDescriptor.FLAG_ERR) != 0) {
-                c.state = .closed;
+                c.setState(.closed);
                 return error.ConnectionResetByPeer;
             }
             // 非终结空描述符（如纯 ACK 包）— 跳过并继续读取下一个描述符
@@ -333,8 +355,12 @@ pub fn releaseZcBuffer(handle: *anyopaque) void {
 pub fn close(conn_id: u64) !void {
     const c = conn.removeConnCached(conn_id) orelse return error.BadFd;
 
+    // 关闭 fd 前先落盘本线程挂起的 TX 通知：若延迟到下一轮 waitOn flush，
+    // 该 fd 号可能已被复用，eventfd 计数会写到无关 fd 上（误唤醒/丢唤醒）。
+    flushPendingTxNotify();
+
     c.mutex.lock();
-    c.state = .closed;
+    c.setState(.closed);
     const rx_fd = c.rx_eventfd;
     const tx_fd = c.tx_eventfd;
     const owner = c.owner_worker_id;
@@ -403,7 +429,10 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
     const zc_tx = isZeroCopyTxEnabled() and
         shm.lendTxMode() == .zero_copy and
         (shm.hasUmemMapped() or blk: {
-            ipc_client.enableZeroCopyTx() catch {};
+            ipc_client.enableZeroCopyTx() catch {
+                // 启用失败会走拷贝路径（功能不丢），但需要计数以便定位降级。
+                swallowed.note(.zc_enable);
+            };
             break :blk shm.hasUmemMapped();
         });
 
@@ -416,7 +445,7 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
             break;
         };
         c.mutex.lock();
-        if (c.state == .closed) {
+        if (c.getState() == .closed) {
             c.mutex.unlock();
             // Keep sendBatchMulti's prefix-count contract: the worker will
             // requeue this and all following requests for the next round.
@@ -455,7 +484,22 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
             write_slice = buffers[buf_offset .. buf_offset + shm.g_buffer_size];
         }
 
-        const write_len = @min(write_slice.len, req.buf.len);
+        if (req.buf.len > write_slice.len) {
+            // 批量接口按"成功条数"返回，无法表达部分写：超长请求 fail-closed，
+            // 由调用方按 maxSendPayload() 切片（未切片时本轮前缀返回、下轮报错关连接）。
+            if (is_lent) {
+                shm.lendReturnChunkForQueue(c.queue_id, @intCast(buf_idx));
+            } else {
+                shm.shmReleaseBuffer(buf_idx);
+            }
+            c.mutex.unlock();
+            _ = stats.g_tx_truncated.fetchAdd(1, .monotonic);
+            // 保持 sendBatchMulti 的前缀计数契约：已成功的部分照常返回。
+            if (count > 0) break;
+            return error.MessageTooBig;
+        }
+
+        const write_len = req.buf.len;
         @memcpy(write_slice[0..write_len], req.buf[0..write_len]);
 
         descs[count] = ShmDescriptor{
@@ -510,17 +554,7 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
     }
 
     for (unique_fds[0..fd_count]) |ufd| {
-        var exists = false;
-        for (tl_unique_fds[0..tl_fd_count]) |existing| {
-            if (existing == ufd) {
-                exists = true;
-                break;
-            }
-        }
-        if (!exists and tl_fd_count < tl_unique_fds.len) {
-            tl_unique_fds[tl_fd_count] = ufd;
-            tl_fd_count += 1;
-        }
+        addPendingTxFd(ufd);
     }
     tl_pending_tx_notifies += pushed;
 
@@ -533,14 +567,14 @@ test "recv reports terminal RX failure raised by its own drain immediately" {
     const OomDrain = struct {
         fn run(c: *conn.Connection) usize {
             c.rx_failed = true;
-            c.state = .closed;
+            c.setState(.closed);
             return 1;
         }
     };
     const id: u64 = 0xA771_0042;
     const c = try conn.allocConn();
     c.conn_id = id;
-    c.state = .connected;
+    c.setState(.connected);
     try conn.putConnCached(id, c);
     defer {
         _ = conn.removeConnCached(id);
@@ -549,6 +583,6 @@ test "recv reports terminal RX failure raised by its own drain immediately" {
     var out: [1]u8 = undefined;
     try std.testing.expectError(error.ConnectionResetByPeer, recvWithDrain(id, &out, OomDrain));
     c.rx_failed = false;
-    c.state = .connected;
+    c.setState(.connected);
     try std.testing.expectError(error.ConnectionResetByPeer, recvZcWithDrain(id, OomDrain));
 }

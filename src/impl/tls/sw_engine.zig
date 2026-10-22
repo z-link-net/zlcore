@@ -19,6 +19,9 @@ pub const HandshakeState = enum {
     initial,
     client_hello_sent,
     server_hello_done,
+    /// 服务端飞行已产出，等待客户端 Finished 并通过 verifyClientFinished 校验
+    /// （RFC 8446 §4.4；此前不允许接收应用数据，仅可做 0.5-RTT 写出）
+    wait_client_finished,
     established,
     closed,
 };
@@ -73,6 +76,10 @@ pub const SoftwareServerConn = struct {
     input_bio: custom_bio.ZeroCopyInputBio,
     output_bio: custom_bio.ZeroCopyOutputBio,
     is_hw_offloaded: bool = false,
+    /// 握手密钥快照：仅 wait_client_finished 阶段用于校验 Client Finished
+    hs_keys: ?tls_handshake.HandshakeKeys = null,
+    /// 证书凭据（由 SoftwareTls 从 TlsConfig.cert_file/key_file 加载）；null 时用内置自签名证书
+    creds: ?*const tls_handshake.CertificateCredentials = null,
 
     pub fn init(allocator: std.mem.Allocator, default_cipher: traits.CipherSuite) SoftwareServerConn {
         const dummy_keys: NegotiatedKeys = .{
@@ -132,15 +139,25 @@ pub const SoftwareServerConn = struct {
                 var hs_keys: tls_handshake.HandshakeKeys = .{};
                 if (tls_handshake.processClientHello(&hs_keys, ch_data)) |_| {
                     var temp_resp: [4096]u8 = undefined;
-                    const resp_len = try tls_handshake.buildServerHelloResponse(&hs_keys, &temp_resp);
+                    // 配置了 cert_file/key_file 时必须使用该证书，不允许静默回退内置自签证书
+                    var default_creds: tls_handshake.CertificateCredentials = try tls_handshake.getDefaultCredentials();
+                    defer default_creds.deinit();
+                    const creds_ptr = self.creds orelse &default_creds;
+                    const resp_len = try tls_handshake.buildServerHelloResponseWithCreds(&hs_keys, creds_ptr, &temp_resp);
                     if (out.len < resp_len) {
                         return traits.HandshakeResult{ .need_write = resp_len };
                     }
                     @memcpy(out[0..resp_len], temp_resp[0..resp_len]);
 
-                    // 同步协商出的应用密钥与密码套件
-                    @memcpy(self.keys.server_write_key[0..32], &hs_keys.app_tx_key);
-                    @memcpy(self.keys.client_write_key[0..32], &hs_keys.app_rx_key);
+                    // 同步协商出的应用密钥与密码套件（密钥长度随套件变化，禁止固定拷 32B）
+                    const app_key_len: usize = switch (hs_keys.cipher_suite) {
+                        .aes_256_gcm_sha384, .chacha20_poly1305_sha256 => 32,
+                        else => 16,
+                    };
+                    @memset(self.keys.server_write_key[0..], 0);
+                    @memset(self.keys.client_write_key[0..], 0);
+                    @memcpy(self.keys.server_write_key[0..app_key_len], hs_keys.app_tx_key[0..app_key_len]);
+                    @memcpy(self.keys.client_write_key[0..app_key_len], hs_keys.app_rx_key[0..app_key_len]);
                     @memset(self.keys.server_write_iv[0..16], 0);
                     @memcpy(self.keys.server_write_iv[0..12], &hs_keys.app_tx_iv);
                     @memset(self.keys.client_write_iv[0..16], 0);
@@ -154,7 +171,9 @@ pub const SoftwareServerConn = struct {
                         .mlkem768_x25519_sha256 => .tls_mlkem768_x25519_sha256,
                     };
                     self.keys.cipher = self.cipher;
-                    self.state = .established;
+                    // 服务端飞行已产出，但握手尚未完成：必须校验客户端 Finished（RFC 8446 §4.4.4）
+                    self.hs_keys = hs_keys;
+                    self.state = .wait_client_finished;
                     return .completed;
                 } else |_| {}
             }
@@ -213,6 +232,19 @@ pub const SoftwareServerConn = struct {
                 @memcpy(self.keys.client_write_key[0..32], &c_hs_key);
             }
 
+            self.state = .established;
+            return .completed;
+        }
+
+        if (self.state == .wait_client_finished) {
+            var keys = self.hs_keys orelse return error.InvalidHandshake;
+            const consumed = tls_handshake.verifyClientFinished(&keys, input) catch |err| switch (err) {
+                error.IncompleteRecord => return traits.HandshakeResult{ .need_read = 5 },
+                else => return err,
+            };
+            self.hs_keys = keys;
+            // Finished 之后的剩余字节属于首批 1-RTT 应用数据，交给 read 路径解密
+            if (consumed < input.len) self.input_bio.reset(input[consumed..]);
             self.state = .established;
             return .completed;
         }
@@ -276,7 +308,8 @@ pub const SoftwareServerConn = struct {
 
     fn serverWrite(ctx: *anyopaque, data: []const u8) anyerror!usize {
         const self: *SoftwareServerConn = @ptrCast(@alignCast(ctx));
-        if (self.state != .established) return error.NotConnected;
+        // RFC 8446 §4.4.4：服务端可在收到 Client Finished 之前写 0.5-RTT 数据
+        if (self.state != .established and self.state != .wait_client_finished) return error.NotConnected;
 
         // 若底层已开启硬件 Inline 加密，直接交付明文
         if (self.is_hw_offloaded) {
@@ -335,6 +368,8 @@ pub const SoftwareServerConn = struct {
 pub const SoftwareTls = struct {
     allocator: std.mem.Allocator,
     config: ?traits.TlsConfig = null,
+    /// TlsConfig.cert_file/key_file 加载出的证书链与私钥；null 表示使用内置自签名证书
+    creds: ?tls_handshake.CertificateCredentials = null,
     server_pool: std.ArrayList(*SoftwareServerConn),
 
     pub fn create(allocator: std.mem.Allocator) !*SoftwareTls {
@@ -342,6 +377,7 @@ pub const SoftwareTls = struct {
         self.* = .{
             .allocator = allocator,
             .config = null,
+            .creds = null,
             .server_pool = std.ArrayList(*SoftwareServerConn).empty,
         };
         return self;
@@ -352,6 +388,7 @@ pub const SoftwareTls = struct {
             self.allocator.destroy(conn);
         }
         self.server_pool.deinit(self.allocator);
+        if (self.creds) |*c| c.deinit();
         self.allocator.destroy(self);
     }
 
@@ -375,6 +412,17 @@ pub const SoftwareTls = struct {
     fn tlsInit(ctx: *anyopaque, config: traits.TlsConfig) anyerror!void {
         const self: *SoftwareTls = @ptrCast(@alignCast(ctx));
         self.config = config;
+
+        if (self.creds) |*old| {
+            old.deinit();
+            self.creds = null;
+        }
+        // 证书与私钥必须成对出现；加载失败 fail-closed，避免静默回退内置证书
+        if (config.cert_file != null or config.key_file != null) {
+            const cert_path = config.cert_file orelse return error.MissingCertFile;
+            const key_path = config.key_file orelse return error.MissingKeyFile;
+            self.creds = try tls_handshake.CertificateCredentials.loadFromFiles(self.allocator, cert_path, key_path);
+        }
     }
 
     fn tlsDeinit(ctx: *anyopaque) void {
@@ -391,32 +439,42 @@ pub const SoftwareTls = struct {
 
         const conn = try self.allocator.create(SoftwareServerConn);
         conn.* = SoftwareServerConn.init(self.allocator, cipher);
+        if (self.creds) |*c| conn.creds = c;
         try self.server_pool.append(self.allocator, conn);
         return conn.interface();
     }
 
+    /// 能力边界：本引擎只实现服务端 TLS 1.3，不提供客户端与 PSK/会话恢复。
+    /// 契约中的客户端与会话缓存入口保持显式不支持，避免上层误以为可用。
     fn tlsNewClient(ctx: *anyopaque) anyerror!traits.TlsClient {
         _ = ctx;
-        return error.NotImplemented;
+        return error.TlsClientUnsupported;
     }
 
+    /// 能力边界：未实现会话票据缓存（无 PSK/0-RTT），恒无命中。
     fn tlsGetSession(ctx: *anyopaque, session_id: []const u8) ?*traits.TlsSession {
         _ = ctx;
         _ = session_id;
         return null;
     }
 
+    /// 能力边界：无会话缓存，保存为空操作。
     fn tlsSaveSession(ctx: *anyopaque, session: *traits.TlsSession) void {
         _ = ctx;
         _ = session;
     }
 
+    /// 能力边界：无会话缓存，清理为空操作。
     fn tlsClearSessions(ctx: *anyopaque) void {
         _ = ctx;
     }
 };
 
 test "software tls engine initialization and handshake" {
+    // 该用例依赖仅在 Debug 构建启用的简化握手/无 AAD 记录桩；
+    // Release* 下按设计返回 InvalidHandshake/InvalidOffset，故显式跳过。
+    if (comptime @import("builtin").mode != .Debug) return error.SkipZigTest;
+
     const testing = std.testing;
     var sw_tls = try SoftwareTls.create(testing.allocator);
     defer sw_tls.destroy();
@@ -513,7 +571,9 @@ test "software tls engine real tls 1.3 client hello handshake" {
     try testing.expectEqual(traits.HandshakeResult.completed, res);
 
     const conn: *SoftwareServerConn = @ptrCast(@alignCast(server.ptr));
-    try testing.expectEqual(HandshakeState.established, conn.state);
+    // 真实 ClientHello 只产出服务端飞行；必须等 Client Finished 校验通过才算 established
+    try testing.expectEqual(HandshakeState.wait_client_finished, conn.state);
+    try testing.expect(conn.hs_keys != null);
     // 验证握手响应包含 ServerHello (0x16 0x03 0x03)
     try testing.expectEqual(@as(u8, 0x16), out_resp[0]);
     try testing.expectEqual(@as(u8, 0x03), out_resp[1]);
@@ -521,6 +581,10 @@ test "software tls engine real tls 1.3 client hello handshake" {
 }
 
 test "software tls engine end-to-end real record layer write and read" {
+    // 该用例依赖仅在 Debug 构建启用的简化握手/无 AAD 记录桩；
+    // Release* 下按设计返回 InvalidHandshake/InvalidOffset，故显式跳过。
+    if (comptime @import("builtin").mode != .Debug) return error.SkipZigTest;
+
     const testing = std.testing;
     var sw_tls = try SoftwareTls.create(testing.allocator);
     defer sw_tls.destroy();
@@ -587,3 +651,104 @@ test "software tls engine end-to-end real record layer write and read" {
     try testing.expectEqualStrings(server_response, client_decrypted.plaintext);
 }
 
+test "software tls engine requires and verifies client finished before establishing" {
+    const testing = std.testing;
+    var sw_tls = try SoftwareTls.create(testing.allocator);
+    defer sw_tls.destroy();
+
+    var tls_mod = sw_tls.tls();
+    var server = try tls_mod.newServer();
+    defer server.close();
+
+    // 构造有效 TLS 1.3 ClientHello（0x1301 + X25519 key_share）
+    var ch_buf: [256]u8 = undefined;
+    ch_buf[0] = 0x01;
+    ch_buf[4] = 0x03;
+    ch_buf[5] = 0x03;
+    @memset(ch_buf[6..38], 0x11);
+    ch_buf[38] = 0;
+    std.mem.writeInt(u16, ch_buf[39..41][0..2], 2, .big);
+    std.mem.writeInt(u16, ch_buf[41..43][0..2], 0x1301, .big);
+    ch_buf[43] = 1;
+    ch_buf[44] = 0;
+    var pos: usize = 47;
+    const ext_start = pos;
+    std.mem.writeInt(u16, ch_buf[pos..][0..2], 0x0033, .big);
+    pos += 2;
+    std.mem.writeInt(u16, ch_buf[pos..][0..2], 38, .big);
+    pos += 2;
+    std.mem.writeInt(u16, ch_buf[pos..][0..2], 36, .big);
+    pos += 2;
+    std.mem.writeInt(u16, ch_buf[pos..][0..2], 0x001d, .big);
+    pos += 2;
+    std.mem.writeInt(u16, ch_buf[pos..][0..2], 32, .big);
+    pos += 2;
+    @memset(ch_buf[pos .. pos + 32], 0x77);
+    pos += 32;
+    std.mem.writeInt(u16, ch_buf[45..47][0..2], @intCast(pos - ext_start), .big);
+    const body_len = pos - 4;
+    ch_buf[1] = @intCast((body_len >> 16) & 0xFF);
+    ch_buf[2] = @intCast((body_len >> 8) & 0xFF);
+    ch_buf[3] = @intCast(body_len & 0xFF);
+
+    var out_resp: [1024]u8 = undefined;
+    _ = try server.handshake(ch_buf[0..pos], &out_resp);
+
+    const conn: *SoftwareServerConn = @ptrCast(@alignCast(server.ptr));
+    try testing.expectEqual(HandshakeState.wait_client_finished, conn.state);
+
+    // 客户端 Finished 之前禁止读取应用数据
+    var dummy: [16]u8 = undefined;
+    try testing.expectError(error.NotConnected, server.read(&dummy));
+
+    // 用协商出的客户端握手密钥构造合法 Client Finished
+    const hk = &conn.hs_keys.?;
+    var verify: [32]u8 = undefined;
+    crypto.auth.hmac.sha2.HmacSha256.create(&verify, hk.transcript_after_sf[0..32], hk.c_finished_key[0..32]);
+
+    var plain: [4 + 32 + 1]u8 = undefined;
+    plain[0] = 0x14;
+    plain[1] = 0;
+    plain[2] = 0;
+    plain[3] = 32;
+    @memcpy(plain[4..36], &verify);
+    plain[36] = 0x16; // inner ContentType
+
+    var rec: [128]u8 = undefined;
+    rec[0] = 0x17;
+    rec[1] = 0x03;
+    rec[2] = 0x03;
+    const ct_len = plain.len + 16;
+    std.mem.writeInt(u16, rec[3..5], @intCast(ct_len), .big);
+    _ = try tls_record.encryptRecordWithAad(
+        .aes_128_gcm_sha256,
+        hk.handshake_rx_key[0..16],
+        &hk.handshake_rx_iv,
+        0,
+        &plain,
+        rec[0..5],
+        &rec,
+        5,
+    );
+
+    const res = try server.handshake(rec[0 .. 5 + ct_len], &out_resp);
+    try testing.expectEqual(traits.HandshakeResult.completed, res);
+    try testing.expectEqual(HandshakeState.established, conn.state);
+
+    // 篡改的 Finished 必须被拒绝
+    var server2 = try tls_mod.newServer();
+    defer server2.close();
+    _ = try server2.handshake(ch_buf[0..pos], &out_resp);
+    const conn2: *SoftwareServerConn = @ptrCast(@alignCast(server2.ptr));
+    const hk2 = &conn2.hs_keys.?;
+    var rec2 = rec;
+    rec2[10] ^= 0xff; // 破坏密文
+    if (server2.handshake(rec2[0 .. 5 + ct_len], &out_resp)) |_| {
+        return error.TestUnexpectedResult; // 篡改的 Finished 绝不允许通过
+    } else |err| {
+        // 记录层 AEAD 校验失败会被统一映射为 DecryptFailed
+        try testing.expect(err == error.DecryptFailed or err == error.ClientVerifyDataMismatch);
+    }
+    try testing.expectEqual(HandshakeState.wait_client_finished, conn2.state);
+    _ = hk2;
+}

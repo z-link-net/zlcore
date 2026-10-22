@@ -16,8 +16,17 @@ pub fn build(b: *std.Build) void {
         }
     }
 
+    // 已废弃面（direct in-process 适配层 + kernel 虚表实验实现）默认不编入编译图。
+    // 需要兼容历史用法时显式 -Denable_deprecated_direct=true 打开。
+    const enable_deprecated_direct = b.option(
+        bool,
+        "enable_deprecated_direct",
+        "Compile deprecated direct in-process adapter and kernel vtable experiments",
+    ) orelse false;
+
     const options = b.addOptions();
     options.addOption(bool, "enable_zlstack", backend == .zlstack);
+    options.addOption(bool, "enable_deprecated_direct", enable_deprecated_direct);
 
     // 引用 zlquic（依赖方向反转：zlcore 引用 zlquic）
     // zlquic 只实现 QUIC 协议逻辑，加密和传输由 zlcore 注入
@@ -54,21 +63,10 @@ pub fn build(b: *std.Build) void {
     lib_mod.addImport("zlstack_abi", zabi_dep.module("zlstack_abi"));
     zlcore_mod.addImport("zlstack_abi", zabi_dep.module("zlstack_abi"));
 
-    // 后端选择：zlstack 后端通过 extern 函数声明，链接时由 zlstack 提供实现
-    // 编译时不依赖 zlstack 模块（保持解耦）
-    if (backend == .zlstack) {
-        // zlstack 后端实现位于 backends/zlstack/socket.zig
-        // 通过 extern 函数声明调用 zlstack 运行时
-        // 注意：zlstack 必须预先编译并链接
-        const zlstack_backend_mod = b.createModule(.{
-            .root_source_file = b.path("src/backends/zlstack/socket.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        });
-        zlstack_backend_mod.addImport("zlstack_abi", zabi_dep.module("zlstack_abi"));
-        lib_mod.addImport("backends_zlstack", zlstack_backend_mod);
-    }
+    // 后端选择：-Dbackend 只驱动 build_options.enable_zlstack，具体实现在
+    // protocols/udp.zig 等模块内以相对路径 @import 选择。
+    // 历史遗留的 "backends_zlstack" 命名模块从未被任何源码 import，已删除，
+    // 避免同一条后端源码在编译图里被重复实例化为两个独立模块。
 
     const lib = b.addLibrary(.{
         .name = "zlcore",

@@ -51,11 +51,16 @@ pub const impl = struct {
     else
         @import("impl/posix/socket.zig");
 
-    /// Direct in-process embedded socket adapter
-    pub const direct_socket = if (build_options.enable_zlstack)
-        @import("backends/zlstack/direct_socket.zig")
+    /// @deprecated 已从默认编译图剔除：direct in-process embedded socket 适配层
+    /// （accept 恒 WouldBlock、UDP 全 stub），生产统一走 impl.socket。
+    /// 仅当 -Denable_deprecated_direct=true 时才重新编入。
+    pub const direct_socket = if (build_options.enable_deprecated_direct)
+        (if (build_options.enable_zlstack)
+            @import("backends/zlstack/direct_socket.zig")
+        else
+            @import("impl/posix/socket.zig"))
     else
-        @import("impl/posix/socket.zig");
+        struct {};
 
     // 默认实现（主要供 RuntimeBuilder、单元测试及原型开发收敛使用）
     pub const default_runtime = @import("impl/default/default_runtime.zig");
@@ -75,11 +80,22 @@ pub const impl = struct {
     pub const sm_crypto = @import("impl/tls/sm_crypto.zig");
     pub const posix_socket = @import("impl/posix/socket.zig");
 
-    // 遗留内核虚表实验实现（已废弃，生产统一使用 zlcore.impl.socket）
-    pub const kernel_event_loop = @import("impl/kernel/kernel_event_loop.zig");
-    pub const kernel_buffer_pool = @import("impl/kernel/kernel_buffer_pool.zig");
+    // @deprecated 遗留内核虚表实验实现：默认不编入编译图（-Denable_deprecated_direct=true 可恢复）。
+    // 生产统一使用 zlcore.impl.socket / impl.default_*。
+    pub const kernel_event_loop = if (build_options.enable_deprecated_direct)
+        @import("impl/kernel/kernel_event_loop.zig")
+    else
+        struct {};
+    pub const kernel_buffer_pool = if (build_options.enable_deprecated_direct)
+        @import("impl/kernel/kernel_buffer_pool.zig")
+    else
+        struct {};
 };
 
+/// 传输模式选择位（仅为兼容历史调用方保留）。
+/// @deprecated `embedded_direct` 已从默认编译图剔除：direct_socket 适配层
+/// （accept 恒 WouldBlock、UDP 全 stub）只在 -Denable_deprecated_direct=true 时存在。
+/// 生产路径固定为 `daemon_ipc`（UDS 控制面 + HugePage SHM 数据面）。
 pub const SocketTransport = enum {
     daemon_ipc,
     embedded_direct,
@@ -93,7 +109,11 @@ pub const backends = struct {
     // 运行时依赖：zlstack 提供 extern 函数实现
     pub const zlstack = if (build_options.enable_zlstack) @import("backends/zlstack/socket.zig") else struct {};
     pub const zlstack_ipc = zlstack;
-    pub const zlstack_direct = if (build_options.enable_zlstack) @import("backends/zlstack/direct_socket.zig") else struct {};
+    /// @deprecated 同 impl.direct_socket：默认不编入编译图，需 -Denable_deprecated_direct=true
+    pub const zlstack_direct = if (build_options.enable_zlstack and build_options.enable_deprecated_direct)
+        @import("backends/zlstack/direct_socket.zig")
+    else
+        struct {};
 };
 
 pub const utils = struct {
@@ -159,5 +179,8 @@ test {
     _ = @import("impl/default/default_buffer_pool.zig");
     _ = @import("impl/default/default_crypto.zig");
     _ = @import("impl/default/default_task_pool.zig");
+    _ = @import("impl/default/default_traits_test.zig");
+    _ = @import("utils/ring_buffer.zig");
+    _ = @import("utils/swallowed.zig");
 }
 
