@@ -333,24 +333,30 @@ pub const QuicTlsHandshakeProvider = struct {
         state.master_secret = HkdfSha256.extract(&derived_hs, &zero_32);
 
         // === QUIC 握手数据面密钥（"quic key"/"quic iv"/"quic hp"）===
-        var hs_tx_key: [16]u8 = undefined;
+        // 手写实现目前锁 TLS_AKE_WITH_AES_128_GCM_SHA256（HKDF-SHA256 + 16B key/hp），
+        // 数组容量按最长套件（AES-256/ChaCha20）扩到 32B；有效 16B 前缀写入，剩余清零。
+        // 未来 zlcore 支持 AES-256-GCM/ChaCha20 时，只需切换 hash 分支与 length 常量，
+        // 并把 cipher_suite 字段填成对应 enum。
+        const hs_key_len: usize = 16; // 与 cipher_suite=.aes_128_gcm 的 keyLen 一致
+        var hs_tx_key: [32]u8 = [_]u8{0} ** 32;
         var hs_tx_iv: [12]u8 = undefined;
-        var hs_tx_hp: [16]u8 = undefined;
-        var hs_rx_key: [16]u8 = undefined;
+        var hs_tx_hp: [32]u8 = [_]u8{0} ** 32;
+        var hs_rx_key: [32]u8 = [_]u8{0} ** 32;
         var hs_rx_iv: [12]u8 = undefined;
-        var hs_rx_hp: [16]u8 = undefined;
-        hs_tx_key = tls.hkdfExpandLabel(HkdfSha256, state.s_hs_traffic, "quic key", &.{}, 16);
+        var hs_rx_hp: [32]u8 = [_]u8{0} ** 32;
+        @memcpy(hs_tx_key[0..hs_key_len], &tls.hkdfExpandLabel(HkdfSha256, state.s_hs_traffic, "quic key", &.{}, hs_key_len));
         hs_tx_iv = tls.hkdfExpandLabel(HkdfSha256, state.s_hs_traffic, "quic iv", &.{}, 12);
-        hs_tx_hp = tls.hkdfExpandLabel(HkdfSha256, state.s_hs_traffic, "quic hp", &.{}, 16);
-        hs_rx_key = tls.hkdfExpandLabel(HkdfSha256, state.c_hs_traffic, "quic key", &.{}, 16);
+        @memcpy(hs_tx_hp[0..hs_key_len], &tls.hkdfExpandLabel(HkdfSha256, state.s_hs_traffic, "quic hp", &.{}, hs_key_len));
+        @memcpy(hs_rx_key[0..hs_key_len], &tls.hkdfExpandLabel(HkdfSha256, state.c_hs_traffic, "quic key", &.{}, hs_key_len));
         hs_rx_iv = tls.hkdfExpandLabel(HkdfSha256, state.c_hs_traffic, "quic iv", &.{}, 12);
-        hs_rx_hp = tls.hkdfExpandLabel(HkdfSha256, state.c_hs_traffic, "quic hp", &.{}, 16);
+        @memcpy(hs_rx_hp[0..hs_key_len], &tls.hkdfExpandLabel(HkdfSha256, state.c_hs_traffic, "quic hp", &.{}, hs_key_len));
 
         const handshake_flight = try allocator.dupe(u8, flight_buf[0..fp]);
 
         return .{
             .server_hello = server_hello,
             .handshake_flight = handshake_flight,
+            .cipher_suite = .aes_128_gcm,
             .hs_tx_key = hs_tx_key,
             .hs_tx_iv = hs_tx_iv,
             .hs_tx_hp = hs_tx_hp,
@@ -394,30 +400,39 @@ pub const QuicTlsHandshakeProvider = struct {
         const c_ap_traffic = tls.hkdfExpandLabel(HkdfSha256, hs.master_secret, "c ap traffic", &hs.transcript_after_sf, 32);
         const s_ap_traffic = tls.hkdfExpandLabel(HkdfSha256, hs.master_secret, "s ap traffic", &hs.transcript_after_sf, 32);
 
-        var app_tx_key: [16]u8 = undefined;
+        // 手写实现目前锁 AES-128-GCM/SHA-256：app key/hp 有效 16B、app_secret 有效 32B；
+        // 数组容量按最长套件预留（key/hp 32B，secret 48B），剩余字节清零。
+        const ap_key_len: usize = 16;
+        const ap_secret_len: usize = 32;
+        var app_tx_key: [32]u8 = [_]u8{0} ** 32;
         var app_tx_iv: [12]u8 = undefined;
-        var app_tx_hp: [16]u8 = undefined;
-        var app_rx_key: [16]u8 = undefined;
+        var app_tx_hp: [32]u8 = [_]u8{0} ** 32;
+        var app_tx_secret: [48]u8 = [_]u8{0} ** 48;
+        var app_rx_key: [32]u8 = [_]u8{0} ** 32;
         var app_rx_iv: [12]u8 = undefined;
-        var app_rx_hp: [16]u8 = undefined;
-        app_tx_key = tls.hkdfExpandLabel(HkdfSha256, s_ap_traffic, "quic key", &.{}, 16);
+        var app_rx_hp: [32]u8 = [_]u8{0} ** 32;
+        var app_rx_secret: [48]u8 = [_]u8{0} ** 48;
+        @memcpy(app_tx_key[0..ap_key_len], &tls.hkdfExpandLabel(HkdfSha256, s_ap_traffic, "quic key", &.{}, ap_key_len));
         app_tx_iv = tls.hkdfExpandLabel(HkdfSha256, s_ap_traffic, "quic iv", &.{}, 12);
-        app_tx_hp = tls.hkdfExpandLabel(HkdfSha256, s_ap_traffic, "quic hp", &.{}, 16);
-        app_rx_key = tls.hkdfExpandLabel(HkdfSha256, c_ap_traffic, "quic key", &.{}, 16);
+        @memcpy(app_tx_hp[0..ap_key_len], &tls.hkdfExpandLabel(HkdfSha256, s_ap_traffic, "quic hp", &.{}, ap_key_len));
+        @memcpy(app_rx_key[0..ap_key_len], &tls.hkdfExpandLabel(HkdfSha256, c_ap_traffic, "quic key", &.{}, ap_key_len));
         app_rx_iv = tls.hkdfExpandLabel(HkdfSha256, c_ap_traffic, "quic iv", &.{}, 12);
-        app_rx_hp = tls.hkdfExpandLabel(HkdfSha256, c_ap_traffic, "quic hp", &.{}, 16);
+        @memcpy(app_rx_hp[0..ap_key_len], &tls.hkdfExpandLabel(HkdfSha256, c_ap_traffic, "quic hp", &.{}, ap_key_len));
+        @memcpy(app_tx_secret[0..ap_secret_len], &s_ap_traffic);
+        @memcpy(app_rx_secret[0..ap_secret_len], &c_ap_traffic);
 
         // 注意：不在此处释放握手状态；由 freeFlight 在连接关闭时统一释放。
 
         return .{
+            .cipher_suite = .aes_128_gcm,
             .app_tx_key = app_tx_key,
             .app_tx_iv = app_tx_iv,
             .app_tx_hp = app_tx_hp,
-            .app_tx_secret = s_ap_traffic,
+            .app_tx_secret = app_tx_secret,
             .app_rx_key = app_rx_key,
             .app_rx_iv = app_rx_iv,
             .app_rx_hp = app_rx_hp,
-            .app_rx_secret = c_ap_traffic,
+            .app_rx_secret = app_rx_secret,
         };
     }
 
