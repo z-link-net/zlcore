@@ -3,6 +3,7 @@ const std = @import("std");
 const socket_traits = @import("../../traits/socket.zig");
 const zabi = @import("zlstack_abi");
 const Mutex = @import("../../utils/mutex.zig").Mutex;
+const swallowed = @import("../../utils/swallowed.zig");
 
 const SocketEvent = socket_traits.SocketEvent;
 const WorkerConfig = socket_traits.WorkerConfig;
@@ -306,12 +307,12 @@ fn createListenerSocket(port: u16, reuseport: bool) !std.posix.fd_t {
     // 优先尝试 IPv6 双栈 socket (IPV6_V6ONLY = 0)，可同时监听 IPv4 与 IPv6
     if (sys_socket(std.posix.AF.INET6, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC, 0)) |fd| {
         errdefer sys_close(fd);
-        _ = std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, &std.mem.toBytes(@as(c_int, 1))) catch {};
+        _ = std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, &std.mem.toBytes(@as(c_int, 1))) catch { swallowed.note(.sockopt); };
         if (reuseport) {
-            _ = std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEPORT, &std.mem.toBytes(@as(c_int, 1))) catch {};
+            _ = std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEPORT, &std.mem.toBytes(@as(c_int, 1))) catch { swallowed.note(.sockopt); };
         }
         // 关闭 IPV6_V6ONLY，允许同时接收 IPv4-mapped 流量
-        _ = std.posix.setsockopt(fd, std.posix.IPPROTO.IPV6, std.posix.IPV6.V6ONLY, &std.mem.toBytes(@as(c_int, 0))) catch {};
+        _ = std.posix.setsockopt(fd, std.posix.IPPROTO.IPV6, std.posix.IPV6.V6ONLY, &std.mem.toBytes(@as(c_int, 0))) catch { swallowed.note(.sockopt); };
 
         var sin6 = std.posix.sockaddr.in6{
             .family = std.posix.AF.INET6,
@@ -749,7 +750,8 @@ pub fn udpOpen(local_port: u16) !UdpHandle {
             .events = std.os.linux.EPOLL.IN | std.os.linux.EPOLL.PRI,
             .data = connEventData(fd),
         };
-        sys_epoll_ctl(tl_epoll_fd, std.os.linux.EPOLL.CTL_ADD, fd, &ev) catch {};
+        // UDP fd 注册进本 worker epoll 失败会使其事件永久不可达，必须留痕。
+        sys_epoll_ctl(tl_epoll_fd, std.os.linux.EPOLL.CTL_ADD, fd, &ev) catch { swallowed.note(.epoll_register); };
     }
 
     return HandleCodec.encodePosixFd(fd);

@@ -21,6 +21,8 @@ pub const Site = enum(u8) {
     zc_enable,
     /// 可选 socket 选项设置失败（REUSEPORT / V6ONLY 等）。
     sockopt,
+    /// epoll 注册失败：该 fd 的事件可能永久不可达（尽力而为路径，须留痕）。
+    epoll_register,
     /// CSPRNG 失败（安全相关，必须告警）。
     crypto_random,
 };

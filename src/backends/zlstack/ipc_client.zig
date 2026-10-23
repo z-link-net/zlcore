@@ -11,6 +11,7 @@ const pending_rx = @import("pending_rx.zig");
 const close_queue = @import("close_queue.zig");
 const socket_traits = @import("../../traits/socket.zig");
 const Mutex = @import("../../utils/mutex.zig").Mutex;
+const swallowed = @import("../../utils/swallowed.zig");
 
 // Task 7.2: connect / resolveHost / mapIpcError moved to ipc_client_conn.zig
 const __ipc_client_conn = @import("ipc_client_conn.zig");
@@ -21,7 +22,11 @@ const WorkerConfig = socket_traits.WorkerConfig;
 /// 应用侧 IPC UDS 路径：与 zlstackd 的 ZLSTACK_IPC_PATH 保持一致，
 /// 默认沿用历史约定 /var/run/zlstack.sock。
 fn ipcSocketPath() []const u8 {
-    if (std.c.getenv("ZLSTACK_IPC_PATH")) |ptr| return std.mem.span(ptr);
+    // 空串视为未设置，回退历史默认路径：避免 getenv 返回 "" 时拼出空 socket 路径直接连接失败。
+    if (std.c.getenv("ZLSTACK_IPC_PATH")) |ptr| {
+        const span = std.mem.span(ptr);
+        if (span.len != 0) return span;
+    }
     return "/var/run/zlstack.sock";
 }
 const ShmDescriptor = zabi.ipc.ShmDescriptor;
@@ -808,7 +813,7 @@ pub fn listen(port: u16) !u64 {
     const c = std.heap.c_allocator.create(conn.Connection) catch |err| {
         // 本地分配失败时回滚 daemon 侧 listener，避免孤儿监听占用端口
         const rollback = zabi.ipc.CloseConnReq{ .conn_id = resp.listener_id };
-        _ = issueIpcCommand(ipc.uds_fd, zabi.ipc.CloseConnResp, .close_conn, rollback, null, null) catch {};
+        _ = issueIpcCommand(ipc.uds_fd, zabi.ipc.CloseConnResp, .close_conn, rollback, null, null) catch { swallowed.note(.ipc_best_effort); };
         return err;
     };
     errdefer conn.releaseConn(c);
@@ -825,7 +830,7 @@ pub fn listen(port: u16) !u64 {
     conn.putConnCached(resp.listener_id, c) catch |err| {
         // putConnCached 失败（shard map OOM）同样回滚 daemon 侧 listener
         const rollback = zabi.ipc.CloseConnReq{ .conn_id = resp.listener_id };
-        _ = issueIpcCommand(ipc.uds_fd, zabi.ipc.CloseConnResp, .close_conn, rollback, null, null) catch {};
+        _ = issueIpcCommand(ipc.uds_fd, zabi.ipc.CloseConnResp, .close_conn, rollback, null, null) catch { swallowed.note(.ipc_best_effort); };
         return err;
     };
     return resp.listener_id;
