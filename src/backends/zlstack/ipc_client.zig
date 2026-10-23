@@ -17,6 +17,13 @@ const __ipc_client_conn = @import("ipc_client_conn.zig");
 
 const SocketEvent = socket_traits.SocketEvent;
 const WorkerConfig = socket_traits.WorkerConfig;
+
+/// 应用侧 IPC UDS 路径：与 zlstackd 的 ZLSTACK_IPC_PATH 保持一致，
+/// 默认沿用历史约定 /var/run/zlstack.sock。
+fn ipcSocketPath() []const u8 {
+    if (std.c.getenv("ZLSTACK_IPC_PATH")) |ptr| return std.mem.span(ptr);
+    return "/var/run/zlstack.sock";
+}
 const ShmDescriptor = zabi.ipc.ShmDescriptor;
 
 const IpcMsgType = zabi.ipc.IpcMsgType;
@@ -211,7 +218,7 @@ pub fn initRuntime() !void {
     }
 
     // 创建主 UDS 连接（用于 register_app + 控制面消息）。
-    ipc.uds_fd = ipc.connectUnixSeqpacket("/var/run/zlstack.sock") catch |err| {
+    ipc.uds_fd = ipc.connectUnixSeqpacket(ipcSocketPath()) catch |err| {
         std.log.err("initRuntime: connect to zlstackd failed: {any}", .{err});
         return err;
     };
@@ -229,7 +236,7 @@ pub fn initRuntime() !void {
     ipc.ipc_connection_count = 1;
     const extra_conns = @min(ipc.MAX_IPC_CONNECTIONS - 1, 3);
     for (1..extra_conns + 1) |i| {
-        const extra_fd = ipc.connectUnixSeqpacket("/var/run/zlstack.sock") catch |err| {
+        const extra_fd = ipc.connectUnixSeqpacket(ipcSocketPath()) catch |err| {
             std.log.warn("initRuntime: extra UDS connection {} failed: {any}, continuing with {} connections", .{ i, err, i });
             break;
         };
