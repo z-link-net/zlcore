@@ -661,21 +661,36 @@ const AsyncConnectSlot = struct {
     req: *AsyncConnectReq,
 };
 
-var tl_async_conns: [32]AsyncConnectSlot = undefined;
-var tl_async_count: usize = 0;
+// 必须 threadlocal：每个 worker 线程维护自己的 pending 表（与 tl_epoll_fd 同归属）。
+// 若做成全局，多 worker 并发 serviceConnects 会互相消除/覆盖对方的 pending 项：
+// 轻则请求卡在 ProxyConnecting 无响应，重则 tl_async_count 在 0 处下溢（Debug panic /
+// ReleaseFast 内存破坏）。loopback 瞬时完成会掩盖，真实 RTT 下必现。
+threadlocal var tl_async_conns: [64]AsyncConnectSlot = undefined;
+threadlocal var tl_async_count: usize = 0;
 
-/// 完成判定并收敛一个 pending 外联：cancelled 优先（回收孤儿 fd）；getsockopt
-/// 判定 connect 结果；成功 fd 入拥有者线程 epoll（此刻入池不会丢边沿——完成
-/// 已由 SO_ERROR 确认，后续 IN/OUT 事件是新的边沿）。
+/// 完成判定并收敛一个 pending 外联：cancelled 优先（回收孤儿 fd）；用
+/// poll(POLLOUT, timeout=0) 非阻塞探测就绪——**未就绪直接返回、不写 done**。
+/// 关键：EINPROGRESS 期间 SO_ERROR 恒为 0，若据此即判"已连接"，会在真实 RTT
+/// 上游上握手未完成就转发（loopback 因瞬时完成而掩盖此缺陷）。就绪后再读
+/// SO_ERROR 定成败；成功 fd 于此刻入拥有者线程 epoll（完成已确认，后续为新边沿）。
 fn resolveAsyncConnectSlot(sc: *AsyncConnectSlot) void {
     const req = sc.req;
     if (req.cancelled.load(.acquire)) {
-        _ = std.os.linux.epoll_ctl(tl_epoll_fd, std.os.linux.EPOLL.CTL_DEL, sc.fd, null);
+        // pending 阶段的 fd 尚未入 epoll（仅成功收敛时注册），直接关闭即可。
         sys_close(sc.fd);
         req.result_err = error.BridgePeerGone;
         req.done.store(true, .release);
         return;
     }
+    // 非阻塞就绪探测（timeout=0，绝不阻塞事件循环）
+    var fds = [1]std.posix.pollfd{.{ .fd = sc.fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+    const nready = std.posix.poll(&fds, 0) catch {
+        sys_close(sc.fd);
+        req.result_err = error.ConnectionRefused;
+        req.done.store(true, .release);
+        return;
+    };
+    if (nready == 0) return; // connect 仍在进行，等下一轮 serviceConnects
     var sockerr: c_int = 0;
     var length: std.posix.socklen_t = @sizeOf(c_int);
     if (sys_getsockopt(sc.fd, std.posix.SOL.SOCKET, std.posix.SO.ERROR, std.mem.asBytes(&sockerr), &length)) |_| {} else |_| {
@@ -744,7 +759,7 @@ pub fn connectAsync(req_any: anytype) !void {
     tl_async_conns[tl_async_count] = .{ .fd = fd, .req = req };
     tl_async_count += 1;
     resolveAsyncConnectSlot(&tl_async_conns[tl_async_count - 1]);
-    tl_async_count -= 1;
+    if (tl_async_conns[tl_async_count - 1].req.done.load(.acquire)) tl_async_count -= 1;
 }
 
 /// 每轮主循环由拥有者 worker 调用：轮询 pending 外联完成度并写回 done。
@@ -769,13 +784,35 @@ pub fn adoptOutgoingConn(conn_id: u64, owner_worker: u16) void {
 }
 
 // 在指定 Worker 上等待 I/O 事件
+//
+// ET 语义关键：epoll_wait 返回的事件在内核侧已被"消费"（同一边沿不会二次上报），
+// 因此线程本地缓冲中尚未被 reapOn 取走的事件**绝不能丢弃**。旧实现在每次调用时
+// 无条件重置 tl_ev_idx/tl_ev_count 并覆盖 tl_events，导致 `driveOnce()` 与忙时
+// `wait(0)` 之间缓存的事件被静默吞掉：fd 数据仍在内核接收队列（未被 recv），
+// 但边沿已消费、此后不会再有 IN 触发 → 连接永久静默停滞（并发代理桥接必现）。
+// 修复：缓冲仍有未消费事件时直接返回剩余条数，由调用方先 reap 完再进入下一次 poll。
 pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     _ = worker_id;
     if (tl_epoll_fd == -1) return 0;
+    if (tl_ev_idx < tl_ev_count) return tl_ev_count - tl_ev_idx;
     tl_ev_idx = 0;
+    tl_ev_count = 0;
     const n = try sys_epoll_wait(tl_epoll_fd, tl_events[0..], timeout_ms);
     tl_ev_count = n;
     return n;
+}
+
+/// 重新武装某个连接 fd 的 ET 边沿：EPOLL_CTL_MOD 会重新检查当前就绪状态，
+/// 若仍有未读数据则重新投递事件。用于"事件已被消费但数据尚未读走"的兜底恢复
+/// （连接处于 ProxyConnecting 期间到达的数据、或排空预算耗尽）。
+pub fn rearm(conn_id: u64) void {
+    const fd: std.posix.socket_t = HandleCodec.decodePosixFd(conn_id) orelse return;
+    if (tl_epoll_fd == -1) return;
+    var ev = std.os.linux.epoll_event{
+        .events = std.os.linux.EPOLL.IN | std.os.linux.EPOLL.OUT | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.ET,
+        .data = connEventData(fd),
+    };
+    sys_epoll_ctl(tl_epoll_fd, std.os.linux.EPOLL.CTL_MOD, fd, &ev) catch {};
 }
 
 // 轻量驱动：posix_socket 模式下无专用引擎，直接回退到 waitOn(0)
