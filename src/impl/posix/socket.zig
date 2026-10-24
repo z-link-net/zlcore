@@ -639,6 +639,135 @@ pub fn close(conn_id: u64) !void {
     sys_close(fd);
 }
 
+// ============================== P4 异步外联（docs/08 §3.1/§7-P4） ==============================
+// connectAsync/adoptOutgoingConn/serviceConnects 为反向代理建桥的 Net 契约：
+// zlstack 路径由 DecoupledSocketAdapter 以 shard 出站队列 + drain 实现；posix 后端
+// 用线程本地 pending 表 + worker 每轮 serviceConnects 轮询提供等价语义（纯事件
+// 驱动：无后台线程、无 sleep 自旋，worker 事件循环零阻塞）。
+// req 采用 anytype 鸭子类型匹配 zlwebserver ConnectRequest 的字段契约
+// （host/port/result_id/result_err/done/cancelled）—— zlcore 不得反向 import 应用类型。
+
+const AsyncConnectReq = struct {
+    host: []const u8,
+    port: u16,
+    result_id: ?u64 = null,
+    result_err: ?anyerror = null,
+    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+};
+
+const AsyncConnectSlot = struct {
+    fd: i32,
+    req: *AsyncConnectReq,
+};
+
+var tl_async_conns: [32]AsyncConnectSlot = undefined;
+var tl_async_count: usize = 0;
+
+/// 完成判定并收敛一个 pending 外联：cancelled 优先（回收孤儿 fd）；getsockopt
+/// 判定 connect 结果；成功 fd 入拥有者线程 epoll（此刻入池不会丢边沿——完成
+/// 已由 SO_ERROR 确认，后续 IN/OUT 事件是新的边沿）。
+fn resolveAsyncConnectSlot(sc: *AsyncConnectSlot) void {
+    const req = sc.req;
+    if (req.cancelled.load(.acquire)) {
+        _ = std.os.linux.epoll_ctl(tl_epoll_fd, std.os.linux.EPOLL.CTL_DEL, sc.fd, null);
+        sys_close(sc.fd);
+        req.result_err = error.BridgePeerGone;
+        req.done.store(true, .release);
+        return;
+    }
+    var sockerr: c_int = 0;
+    var length: std.posix.socklen_t = @sizeOf(c_int);
+    if (sys_getsockopt(sc.fd, std.posix.SOL.SOCKET, std.posix.SO.ERROR, std.mem.asBytes(&sockerr), &length)) |_| {} else |_| {
+        sockerr = 1;
+    }
+    if (sockerr != 0) {
+        sys_close(sc.fd);
+        req.result_err = error.ConnectionRefused;
+        req.done.store(true, .release);
+        return;
+    }
+    if (tl_epoll_fd != -1) {
+        var ev = std.os.linux.epoll_event{
+            .events = std.os.linux.EPOLL.IN | std.os.linux.EPOLL.OUT | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.ET,
+            .data = connEventData(sc.fd),
+        };
+        if (sys_epoll_ctl(tl_epoll_fd, std.os.linux.EPOLL.CTL_ADD, sc.fd, &ev)) |_| {
+            req.result_id = HandleCodec.encodePosixFd(sc.fd);
+            req.done.store(true, .release);
+        } else |err| {
+            std.log.warn("posix connectAsync: epoll add failed: {}", .{err});
+            sys_close(sc.fd);
+            req.result_err = err;
+            req.done.store(true, .release);
+        }
+    } else {
+        // 无事件循环归属（非 worker 线程调用）：不注册，由 close() 兜底回收
+        req.result_id = HandleCodec.encodePosixFd(sc.fd);
+        req.done.store(true, .release);
+    }
+}
+
+/// 非阻塞外联：发起 connect 后立即返回；done 由本线程后续 serviceConnects 写回。
+/// 调用方（worker 槽池）保证 req 内存存活至 done，提前放弃以 cancelled 宣告。
+pub fn connectAsync(req_any: anytype) !void {
+    // 鸭子类型契约适配：布局镜像 + 双步 cast（字段序与 ConnectRequest 严格一致）
+    const base: *anyopaque = @ptrCast(req_any);
+    const unaligned: *align(1) AsyncConnectReq = @ptrCast(base);
+    const req: *AsyncConnectReq = @alignCast(unaligned);
+    if (tl_async_count >= tl_async_conns.len) return error.OutOfMemory;
+    const addr = resolveAddress(req.host, req.port) catch {
+        req.result_err = error.UnknownHost;
+        req.done.store(true, .release);
+        return;
+    };
+    const fd = sys_socket(addr.family(), std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC, 0) catch |err| {
+        req.result_err = err;
+        req.done.store(true, .release);
+        return;
+    };
+    sys_connect(fd, addr.ptr(), addr.len()) catch |err| switch (err) {
+        error.WouldBlock => {
+            // EINPROGRESS：先不入 epoll（ET 完成边沿会丢），serviceConnects 收敛时注册
+            tl_async_conns[tl_async_count] = .{ .fd = fd, .req = req };
+            tl_async_count += 1;
+            return;
+        },
+        else => {
+            sys_close(fd);
+            req.result_err = err;
+            req.done.store(true, .release);
+            return;
+        },
+    };
+    // 同机/回测下 connect 直接成功：走同一收敛路径保持语义一致
+    tl_async_conns[tl_async_count] = .{ .fd = fd, .req = req };
+    tl_async_count += 1;
+    resolveAsyncConnectSlot(&tl_async_conns[tl_async_count - 1]);
+    tl_async_count -= 1;
+}
+
+/// 每轮主循环由拥有者 worker 调用：轮询 pending 外联完成度并写回 done。
+pub fn serviceConnects() void {
+    var i: usize = 0;
+    while (i < tl_async_count) {
+        resolveAsyncConnectSlot(&tl_async_conns[i]);
+        if (tl_async_conns[i].req.done.load(.acquire)) {
+            tl_async_conns[i] = tl_async_conns[tl_async_count - 1];
+            tl_async_count -= 1;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// 外联 conn 收编：posix 后端 fd 在 serviceConnects 完成时已注册进拥有者线程
+/// epoll（事件投递由 fd-epoll 归属天然决定），此钩子保持契约对称、无需动作。
+pub fn adoptOutgoingConn(conn_id: u64, owner_worker: u16) void {
+    _ = conn_id;
+    _ = owner_worker;
+}
+
 // 在指定 Worker 上等待 I/O 事件
 pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     _ = worker_id;
