@@ -18,6 +18,8 @@ pub const UdpHandle = u64;
 pub const UdpRecv = struct {
     n: usize,
     conn_id: UdpHandle,
+    remote_ip: u32 = 0,
+    remote_port: u16 = 0,
 };
 
 // ============================================================================
@@ -290,7 +292,12 @@ pub fn udpRecv(handle: UdpHandle, out: []u8) !UdpRecv {
         const slice = if (shm.g_buffers) |buffers| buffers[base_idx .. base_idx + udp_desc.data_len] else return error.WouldBlock;
         @memcpy(out[0..read_len], slice[0..read_len]);
         shm.shmReleaseBuffer(udp_desc.slot_id);
-        return .{ .n = read_len, .conn_id = handle };
+        return .{
+            .n = read_len,
+            .conn_id = handle,
+            .remote_ip = udp_desc.src_ip,
+            .remote_port = udp_desc.src_port,
+        };
     }
 
     var desc: ShmDescriptor = undefined;
