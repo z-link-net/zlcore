@@ -8,7 +8,6 @@
 //   - ML-KEM-768 后量子密钥封装辅助
 
 const std = @import("std");
-const builtin = @import("builtin");
 const crypto = std.crypto;
 
 // ============================================================================
@@ -248,21 +247,9 @@ fn sm4KeyExpansion(key: *const [16]u8) [32]u32 {
     return rk;
 }
 
-/// P2-10: SM4 硬件加速检测。
-/// x86_64 上 Intel Icelake+ / Tiger Lake+ 支持 SM4 指令集（`AESNI-SM4`），
-/// AMD Zen 4+ 也支持。但 Zig 0.16 尚未暴露 @setFloatMode 等级别的 intrinsics，
-/// 故此处仅做运行时检测并记录能力标志，实际加解密仍走纯软件路径。
-/// 当 Zig 未来支持 SM4 intrinsic 时，可在此处切换到硬件路径。
-fn sm4HasHwAccel() bool {
-    if (builtin.cpu.arch != .x86_64) return false;
-    // 检查 CPU 是否支持 AES 指令集（SM4 通常与 AES 同时出现在 Intel Icelake+ 上）
-    // 注：Zig 0.16 尚无独立的 SM4 feature flag，此处用 AES 作为近似判断。
-    // 即使有 AESNI 也不意味着有 SM4，但保守返回 false 不影响正确性。
-    return false;
-}
-
-/// P2-10: 缓存 SM4 硬件加速能力（首次调用后缓存，避免重复 CPUID 开销）
-var sm4_hw_accel_cached: ?bool = null;
+// P2-10: 移除死代码 sm4HasHwAccel 和 sm4_hw_accel_cached。
+// sm4HasHwAccel() 始终返回 false 且从未被调用，sm4_hw_accel_cached 从未被读取。
+// 当 Zig 未来支持 SM4 intrinsic 时，可在调用方直接检测 builtin.cpu.features。
 
 fn sm4EncryptBlock(rk: *const [32]u32, plaintext: *const [16]u8, ciphertext: *[16]u8) void {
     var X: [36]u32 = undefined;
@@ -294,9 +281,9 @@ fn sm4DecryptBlock(rk: *const [32]u32, ciphertext: *const [16]u8, plaintext: *[1
 // SM4-GCM AEAD (用于 TLS 1.3 国密记录层)
 // ============================================================================
 
-fn ghashMul(x: [16]u8, h: [16]u8) [16]u8 {
+fn ghashMul(x: [16]u8, h: *const [16]u8) [16]u8 {
     var z: [16]u8 = [_]u8{0} ** 16;
-    var v = h;
+    var v = h.*;
 
     var i: usize = 0;
     while (i < 128) : (i += 1) {
@@ -318,7 +305,7 @@ fn ghashMul(x: [16]u8, h: [16]u8) [16]u8 {
     return z;
 }
 
-fn ghashUpdate(y: *[16]u8, h: [16]u8, data: []const u8) void {
+fn ghashUpdate(y: *[16]u8, h: *const [16]u8, data: []const u8) void {
     var pos: usize = 0;
     while (pos + 16 <= data.len) : (pos += 16) {
         var block: [16]u8 = undefined;
@@ -345,6 +332,43 @@ pub const Sm4Gcm = struct {
     pub const nonce_length: usize = 12;
     pub const tag_length: usize = 16;
 
+    /// P2-9: 预计算的 SM4-GCM 上下文，缓存轮密钥和 Ghash 的 H 值，
+    /// 避免同一 key 的多次加解密重复计算 sm4KeyExpansion 和 H。
+    pub const Ctx = struct {
+        rk: [32]u32,
+        h: [16]u8,
+
+        pub fn init(key: *const [16]u8) Ctx {
+            const rk = sm4KeyExpansion(key);
+            var zero_block: [16]u8 = [_]u8{0} ** 16;
+            var h: [16]u8 = undefined;
+            sm4EncryptBlock(&rk, &zero_block, &h);
+            return .{ .rk = rk, .h = h };
+        }
+
+        pub fn encrypt(
+            self: *const Ctx,
+            nonce: *const [12]u8,
+            plaintext: []const u8,
+            aad: []const u8,
+            out_ct: []u8,
+            out_tag: *[16]u8,
+        ) !void {
+            return encryptWithRkAndH(&self.rk, &self.h, nonce, plaintext, aad, out_ct, out_tag);
+        }
+
+        pub fn decrypt(
+            self: *const Ctx,
+            nonce: *const [12]u8,
+            ciphertext: []const u8,
+            tag: *const [16]u8,
+            aad: []const u8,
+            out_pt: []u8,
+        ) !usize {
+            return decryptWithRkAndH(&self.rk, &self.h, nonce, ciphertext, tag, aad, out_pt);
+        }
+    };
+
     pub fn encrypt(
         key: *const [16]u8,
         nonce: *const [12]u8,
@@ -353,11 +377,23 @@ pub const Sm4Gcm = struct {
         out_ct: []u8,
         out_tag: *[16]u8,
     ) !void {
+        // P2-9: 提取内部函数，支持 Ctx 复用预计算的轮密钥和 H 值
         const rk = sm4KeyExpansion(key);
-
         var zero_block: [16]u8 = [_]u8{0} ** 16;
         var h: [16]u8 = undefined;
         sm4EncryptBlock(&rk, &zero_block, &h);
+        return encryptWithRkAndH(&rk, &h, nonce, plaintext, aad, out_ct, out_tag);
+    }
+
+    fn encryptWithRkAndH(
+        rk: *const [32]u32,
+        h: *const [16]u8,
+        nonce: *const [12]u8,
+        plaintext: []const u8,
+        aad: []const u8,
+        out_ct: []u8,
+        out_tag: *[16]u8,
+    ) !void {
 
         var j0: [16]u8 = undefined;
         @memcpy(j0[0..12], nonce);
@@ -372,7 +408,7 @@ pub const Sm4Gcm = struct {
         var pos: usize = 0;
         while (pos < plaintext.len) {
             var ks_block: [16]u8 = undefined;
-            sm4EncryptBlock(&rk, &counter, &ks_block);
+            sm4EncryptBlock(rk, &counter, &ks_block);
             const block_len = @min(16, plaintext.len - pos);
             for (0..block_len) |j| {
                 out_ct[pos + j] = plaintext[pos + j] ^ ks_block[j];
@@ -394,7 +430,7 @@ pub const Sm4Gcm = struct {
         y = ghashMul(y, h);
 
         var tag_out: [16]u8 = undefined;
-        sm4EncryptBlock(&rk, &j0, &tag_out);
+        sm4EncryptBlock(rk, &j0, &tag_out);
         for (0..16) |j| out_tag[j] = tag_out[j] ^ y[j];
     }
 
@@ -406,11 +442,24 @@ pub const Sm4Gcm = struct {
         aad: []const u8,
         out_pt: []u8,
     ) !usize {
+        // P2-9: 提取内部函数，支持 Ctx 复用预计算的轮密钥和 H 值
         const rk = sm4KeyExpansion(key);
-
         var zero_block: [16]u8 = [_]u8{0} ** 16;
         var h: [16]u8 = undefined;
         sm4EncryptBlock(&rk, &zero_block, &h);
+        return decryptWithRkAndH(&rk, &h, nonce, ciphertext, tag, aad, out_pt);
+    }
+
+    fn decryptWithRkAndH(
+        rk: *const [32]u32,
+        h: *const [16]u8,
+        nonce: *const [12]u8,
+        ciphertext: []const u8,
+        tag: *const [16]u8,
+        aad: []const u8,
+        out_pt: []u8,
+    ) !usize {
+        // P2-9: 使用预计算的 rk 和 h，省去 sm4KeyExpansion + H 计算
 
         var j0: [16]u8 = undefined;
         @memcpy(j0[0..12], nonce);
@@ -432,7 +481,7 @@ pub const Sm4Gcm = struct {
         y = ghashMul(y, h);
 
         var tag_out: [16]u8 = undefined;
-        sm4EncryptBlock(&rk, &j0, &tag_out);
+        sm4EncryptBlock(rk, &j0, &tag_out);
         var computed_tag: [16]u8 = undefined;
         for (0..16) |j| computed_tag[j] = tag_out[j] ^ y[j];
 
@@ -446,7 +495,7 @@ pub const Sm4Gcm = struct {
         var pos: usize = 0;
         while (pos < ciphertext.len) {
             var ks_block: [16]u8 = undefined;
-            sm4EncryptBlock(&rk, &counter, &ks_block);
+            sm4EncryptBlock(rk, &counter, &ks_block);
             const block_len = @min(16, ciphertext.len - pos);
             for (0..block_len) |j| {
                 out_pt[pos + j] = ciphertext[pos + j] ^ ks_block[j];

@@ -652,74 +652,67 @@ pub fn poolUdpRxPopBatch(caller_worker_id: ?u16, out_descs: []zabi.shm_pool.ShmU
 
     var total_popped: usize = 0;
     if (wid_opt) |wid| {
-        const worker_count = if (tl_worker_count > 0) tl_worker_count else 1;
-        var s: usize = 0;
-        while (s < zabi.shm_pool.MAX_SHM_SHARDS and total_popped < out_descs.len) : (s += 1) {
-            if (worker_count >= zabi.shm_pool.MAX_SHM_SHARDS) {
-                if (s != (wid % zabi.shm_pool.MAX_SHM_SHARDS)) continue;
-            } else {
-                if ((s % worker_count) != (wid % worker_count)) continue;
-            }
+        // 严格 1:1 分片专属绑定：Worker ID = s。每个 Sub-Ring 只能由唯一的专属 Worker 消费！
+        // 杜绝多 Worker 跨核抢占同一个 Sub-Ring，保证同一 QUIC/UDP 流的所有报文
+        // 100% 落在同一个 Worker 的 quic_engine 实例上，彻底消除 INGEST_NO_CTX 丢包与握手停滞。
+        const s = @as(usize, wid);
+        if (s >= zabi.shm_pool.MAX_SHM_SHARDS) return 0;
 
-            const sub_ring = &header.udp_rx_sub_rings[s];
-            if (sub_ring.drain_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null) {
-                continue;
-            }
-
-            const r = sub_ring.read_index.load(.monotonic);
-            const w = sub_ring.write_index.load(.acquire);
-            if (r == w) {
-                sub_ring.drain_lock.store(false, .release);
-                continue;
-            }
-
-            const diff = w -% r;
-            if (diff > sub_cap) {
-                sub_ring.read_index.store(w, .release);
-                sub_ring.drain_lock.store(false, .release);
-                continue;
-            }
-
-            const available = @as(usize, @intCast(diff));
-            const to_pop = @min(out_descs.len - total_popped, available);
-
-            var i: usize = 0;
-            while (i < to_pop) : (i += 1) {
-                const slot_idx = s * sub_cap + ((r + i) & sub_mask);
-                out_descs[total_popped + i] = ring[slot_idx];
-            }
-            sub_ring.read_index.store(r + to_pop, .release);
-            sub_ring.drain_lock.store(false, .release);
-            total_popped += to_pop;
+        const sub_ring = &header.udp_rx_sub_rings[s];
+        if (sub_ring.drain_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null) {
+            return 0;
         }
+        defer sub_ring.drain_lock.store(false, .release);
+
+        const r = sub_ring.read_index.load(.monotonic);
+        const w = sub_ring.write_index.load(.acquire);
+        if (r == w) return 0;
+
+        const diff = w -% r;
+        if (diff > sub_cap) {
+            sub_ring.read_index.store(w, .release);
+            return 0;
+        }
+
+        const available = @as(usize, @intCast(diff));
+        const to_pop = @min(out_descs.len - total_popped, available);
+
+        var i: usize = 0;
+        while (i < to_pop) : (i += 1) {
+            const slot_idx = s * sub_cap + ((r + i) & sub_mask);
+            out_descs[total_popped + i] = ring[slot_idx];
+        }
+        sub_ring.read_index.store(r + to_pop, .release);
+        total_popped += to_pop;
     } else {
+        // 单线程测试/无 Worker 标识兜底：顺序扫描各环
         var s: usize = 0;
         while (s < zabi.shm_pool.MAX_SHM_SHARDS and total_popped < out_descs.len) : (s += 1) {
             const sub_ring = &header.udp_rx_sub_rings[s];
             if (sub_ring.drain_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null) {
                 continue;
             }
+            defer sub_ring.drain_lock.store(false, .release);
+
             const r = sub_ring.read_index.load(.monotonic);
             const w = sub_ring.write_index.load(.acquire);
-            if (r == w) {
-                sub_ring.drain_lock.store(false, .release);
-                continue;
-            }
+            if (r == w) continue;
+
             const diff = w -% r;
             if (diff > sub_cap) {
                 sub_ring.read_index.store(w, .release);
-                sub_ring.drain_lock.store(false, .release);
                 continue;
             }
+
             const available = @as(usize, @intCast(diff));
             const to_pop = @min(out_descs.len - total_popped, available);
+
             var i: usize = 0;
             while (i < to_pop) : (i += 1) {
                 const slot_idx = s * sub_cap + ((r + i) & sub_mask);
                 out_descs[total_popped + i] = ring[slot_idx];
             }
             sub_ring.read_index.store(r + to_pop, .release);
-            sub_ring.drain_lock.store(false, .release);
             total_popped += to_pop;
         }
     }

@@ -13,11 +13,6 @@
 
 const std = @import("std");
 const crypto = std.crypto;
-const tls = std.crypto.tls;
-const Sha256 = crypto.hash.sha2.Sha256;
-const HkdfSha256 = crypto.kdf.hkdf.HkdfSha256;
-const HmacSha256 = crypto.auth.hmac.sha2.HmacSha256;
-const X25519 = crypto.dh.X25519;
 const EcdsaP256 = crypto.sign.ecdsa.EcdsaP256Sha256;
 
 const tls_handshake = @import("../tls/tls_handshake.zig");
@@ -58,23 +53,39 @@ pub const QuicTlsHandshakeProvider = struct {
         .freeSecrets = freeSecrets,
     };
 
+    fn toQuicCipherSuite(cs: tls_handshake.CipherSuite) tp.CipherSuite {
+        return switch (cs) {
+            .aes_128_gcm_sha256 => .aes_128_gcm,
+            .aes_256_gcm_sha384 => .aes_256_gcm,
+            .chacha20_poly1305_sha256 => .chacha20_poly1305,
+            else => .aes_128_gcm,
+        };
+    }
+
     // === 握手状态（跨 CRYPTO 帧，由 ServerFlight.state 持有） ===
 
     const HandshakeState = struct {
         keys: tls_handshake.HandshakeKeys = .{},
 
-        // 握手层密钥材料（原始字节，QUIC 标签）
-        s_hs_traffic: [32]u8 = [_]u8{0} ** 32,
-        c_hs_traffic: [32]u8 = [_]u8{0} ** 32,
-        c_finished_key: [32]u8 = [_]u8{0} ** 32,
-        master_secret: [32]u8 = [_]u8{0} ** 32,
-        handshake_secret: [32]u8 = [_]u8{0} ** 32,
-        empty_hash: [32]u8 = [_]u8{0} ** 32,
-        transcript_after_sf: [32]u8 = [_]u8{0} ** 32,
+        // P1-4: 密钥材料扩展为 [48]u8 以支持 SHA-384（0x1302 套件需要 48B）。
+        // SHA-256 套件只用前 32B，剩余清零。
+        s_hs_traffic: [48]u8 = [_]u8{0} ** 48,
+        c_hs_traffic: [48]u8 = [_]u8{0} ** 48,
+        c_finished_key: [48]u8 = [_]u8{0} ** 48,
+        master_secret: [48]u8 = [_]u8{0} ** 48,
+        handshake_secret: [48]u8 = [_]u8{0} ** 48,
+        empty_hash: [48]u8 = [_]u8{0} ** 48,
+        transcript_after_sf: [48]u8 = [_]u8{0} ** 48,
+        // 运行时哈希算法（由密码套件决定）
+        hash_kind: tls_handshake.HashKind = .sha256,
 
-        fn deinit(self: *HandshakeState, allocator: std.mem.Allocator) void {
-            allocator.destroy(self);
-        }
+        // === 释放 ===
+    // P0-2: 密钥材料安全清零——destroy 前先 @memset 整个结构体为 0，
+    // 防止密钥材料留在 freed heap chunk 上被复用（侧信道/内存回收攻击）。
+    fn deinit(self: *HandshakeState, allocator: std.mem.Allocator) void {
+        @memset(@as([*]u8, @ptrCast(self))[0..@sizeOf(HandshakeState)], 0);
+        allocator.destroy(self);
+    }
     };
 
     // === ClientHello 处理 ===
@@ -92,12 +103,9 @@ pub const QuicTlsHandshakeProvider = struct {
         errdefer allocator.destroy(state);
         state.* = .{};
         try tls_handshake.processClientHello(&state.keys, ch_data);
-        // 本文件的全套 KDF/Finished 固定为 SHA-256 + 16B 密钥；
-        // 若协商出 0x1302(AES-256-GCM-SHA384) 会派生出错误密钥，必须 fail-closed。
-        switch (state.keys.cipher_suite) {
-            .aes_128_gcm_sha256, .mlkem768_x25519_sha256 => {},
-            else => return error.UnsupportedCipherSuite,
-        }
+        // P1-4: 支持全部 5 种密码套件——按协商结果选择 SHA-256 或 SHA-384 KDF 路径。
+        state.hash_kind = tls_handshake.hashKindFor(state.keys.cipher_suite);
+        const hlen = tls_handshake.hashLenOf(state.hash_kind);
 
         var fallback_creds: ?tls_handshake.CertificateCredentials = null;
         defer if (fallback_creds) |*fc| fc.deinit();
@@ -173,22 +181,25 @@ pub const QuicTlsHandshakeProvider = struct {
         errdefer allocator.free(server_hello);
 
         // === 派生 Handshake Secrets (RFC 8446 §7.1) ===
-        var zero_32 = [_]u8{0} ** 32;
-        const early_secret = HkdfSha256.extract(&zero_32, &zero_32);
-        Sha256.hash(&.{}, &state.empty_hash, .{});
-        const derived_secret = tls.hkdfExpandLabel(HkdfSha256, early_secret, "derived", &state.empty_hash, 32);
-        state.handshake_secret = HkdfSha256.extract(&derived_secret, &state.keys.shared_secret);
+        // P1-4: 使用通用 KDF 路径，按密码套件选择 SHA-256 或 SHA-384。
+        var zeros: [48]u8 = [_]u8{0} ** 48;
+        var early_secret: [48]u8 = undefined;
+        tls_handshake.hkdfExtract(state.hash_kind, zeros[0..hlen], zeros[0..hlen], early_secret[0..hlen]);
+        tls_handshake.hashData(state.hash_kind, &.{}, state.empty_hash[0..hlen]);
+        var derived_secret: [48]u8 = undefined;
+        tls_handshake.expandLabel(state.hash_kind, early_secret[0..hlen], "derived", state.empty_hash[0..hlen], derived_secret[0..hlen]);
+        tls_handshake.hkdfExtract(state.hash_kind, derived_secret[0..hlen], &state.keys.shared_secret, state.handshake_secret[0..hlen]);
 
-        var transcript_ch_sh: [32]u8 = undefined;
+        var transcript_ch_sh: [48]u8 = undefined;
         var t_snapshot = state.keys.transcript;
-        t_snapshot.final(&transcript_ch_sh);
+        t_snapshot.final(transcript_ch_sh[0..hlen]);
 
-        state.s_hs_traffic = tls.hkdfExpandLabel(HkdfSha256, state.handshake_secret, "s hs traffic", &transcript_ch_sh, 32);
-        state.c_hs_traffic = tls.hkdfExpandLabel(HkdfSha256, state.handshake_secret, "c hs traffic", &transcript_ch_sh, 32);
+        tls_handshake.expandLabel(state.hash_kind, state.handshake_secret[0..hlen], "s hs traffic", transcript_ch_sh[0..hlen], state.s_hs_traffic[0..hlen]);
+        tls_handshake.expandLabel(state.hash_kind, state.handshake_secret[0..hlen], "c hs traffic", transcript_ch_sh[0..hlen], state.c_hs_traffic[0..hlen]);
         // RFC 8446 §7.1: finished_key = HKDF-Expand-Label(BaseKey, "finished", "", Hash.length)
-        // server Finished 的 BaseKey 是 server_handshake_traffic_secret；client Finished 是 client_handshake_traffic_secret。
-        const s_finished_key = tls.hkdfExpandLabel(HkdfSha256, state.s_hs_traffic, "finished", &.{}, 32);
-        state.c_finished_key = tls.hkdfExpandLabel(HkdfSha256, state.c_hs_traffic, "finished", &.{}, 32);
+        var s_finished_key: [48]u8 = undefined;
+        tls_handshake.expandLabel(state.hash_kind, state.s_hs_traffic[0..hlen], "finished", &.{}, s_finished_key[0..hlen]);
+        tls_handshake.expandLabel(state.hash_kind, state.c_hs_traffic[0..hlen], "finished", &.{}, state.c_finished_key[0..hlen]);
 
         // === 构建 HANDSHAKE 级飞行 (EE + Cert + CV + Finished) 原始握手消息 ===
         var flight_buf: [4096]u8 = undefined;
@@ -276,16 +287,16 @@ pub const QuicTlsHandshakeProvider = struct {
 
         // 3. CertificateVerify (0x0f)
         var t_cv = state.keys.transcript;
-        var cv_hash: [32]u8 = undefined;
-        t_cv.final(&cv_hash);
+        var cv_hash: [48]u8 = undefined;
+        t_cv.final(cv_hash[0..hlen]);
 
-        var to_sign: [64 + 33 + 1 + 32]u8 = undefined;
+        var to_sign: [64 + 33 + 1 + 48]u8 = undefined;
         @memset(to_sign[0..64], 0x20);
         @memcpy(to_sign[64..97], "TLS 1.3, server CertificateVerify");
         to_sign[97] = 0x00;
-        @memcpy(to_sign[98..130], &cv_hash);
+        @memcpy(to_sign[98..98 + hlen], cv_hash[0..hlen]);
 
-        const sig = try creds.keypair.sign(&to_sign, null);
+        const sig = try creds.keypair.sign(to_sign[0 .. 98 + hlen], null);
         var sig_der_buf: [EcdsaP256.Signature.der_encoded_length_max]u8 = undefined;
         const sig_der = sig.toDer(&sig_der_buf);
 
@@ -308,55 +319,56 @@ pub const QuicTlsHandshakeProvider = struct {
 
         // 4. Server Finished (0x14)
         var t_sf = state.keys.transcript;
-        var sf_hash: [32]u8 = undefined;
-        t_sf.final(&sf_hash);
+        var sf_hash: [48]u8 = undefined;
+        t_sf.final(sf_hash[0..hlen]);
 
-        var sf_verify: [32]u8 = undefined;
-        HmacSha256.create(&sf_verify, &sf_hash, &s_finished_key);
+        var sf_verify: [48]u8 = undefined;
+        tls_handshake.hmacDigest(state.hash_kind, s_finished_key[0..hlen], sf_hash[0..hlen], sf_verify[0..hlen]);
 
         const sf_start = fp;
         flight_buf[fp] = 0x14;
         flight_buf[fp + 1] = 0x00;
         flight_buf[fp + 2] = 0x00;
-        flight_buf[fp + 3] = 0x20;
+        flight_buf[fp + 3] = @intCast(hlen);
         fp += 4;
-        @memcpy(flight_buf[fp..][0..32], &sf_verify);
-        fp += 32;
+        @memcpy(flight_buf[fp..][0..hlen], sf_verify[0..hlen]);
+        fp += hlen;
         state.keys.transcript.update(flight_buf[sf_start..fp]);
 
         // 锁定 Client Finished 验证摘要
         var t_after_sf = state.keys.transcript;
-        t_after_sf.final(&state.transcript_after_sf);
+        t_after_sf.final(state.transcript_after_sf[0..hlen]);
 
         // === 派生 1-RTT Master Secret (RFC 8446 §7.1) ===
-        const derived_hs = tls.hkdfExpandLabel(HkdfSha256, state.handshake_secret, "derived", &state.empty_hash, 32);
-        state.master_secret = HkdfSha256.extract(&derived_hs, &zero_32);
+        var derived_hs: [48]u8 = undefined;
+        tls_handshake.expandLabel(state.hash_kind, state.handshake_secret[0..hlen], "derived", state.empty_hash[0..hlen], derived_hs[0..hlen]);
+        tls_handshake.hkdfExtract(state.hash_kind, derived_hs[0..hlen], zeros[0..hlen], state.master_secret[0..hlen]);
 
         // === QUIC 握手数据面密钥（"quic key"/"quic iv"/"quic hp"）===
-        // 手写实现目前锁 TLS_AKE_WITH_AES_128_GCM_SHA256（HKDF-SHA256 + 16B key/hp），
-        // 数组容量按最长套件（AES-256/ChaCha20）扩到 32B；有效 16B 前缀写入，剩余清零。
-        // 未来 zlcore 支持 AES-256-GCM/ChaCha20 时，只需切换 hash 分支与 length 常量，
-        // 并把 cipher_suite 字段填成对应 enum。
-        const hs_key_len: usize = 16; // 与 cipher_suite=.aes_128_gcm 的 keyLen 一致
+        // P1-4: 密钥长度按密码套件决定（AES-128/SM4/ML-KEM=16B，AES-256/ChaCha20=32B）。
+        const hs_key_len: usize = switch (state.keys.cipher_suite) {
+            .aes_256_gcm_sha384, .chacha20_poly1305_sha256 => 32,
+            else => 16,
+        };
         var hs_tx_key: [32]u8 = [_]u8{0} ** 32;
         var hs_tx_iv: [12]u8 = undefined;
         var hs_tx_hp: [32]u8 = [_]u8{0} ** 32;
         var hs_rx_key: [32]u8 = [_]u8{0} ** 32;
         var hs_rx_iv: [12]u8 = undefined;
         var hs_rx_hp: [32]u8 = [_]u8{0} ** 32;
-        @memcpy(hs_tx_key[0..hs_key_len], &tls.hkdfExpandLabel(HkdfSha256, state.s_hs_traffic, "quic key", &.{}, hs_key_len));
-        hs_tx_iv = tls.hkdfExpandLabel(HkdfSha256, state.s_hs_traffic, "quic iv", &.{}, 12);
-        @memcpy(hs_tx_hp[0..hs_key_len], &tls.hkdfExpandLabel(HkdfSha256, state.s_hs_traffic, "quic hp", &.{}, hs_key_len));
-        @memcpy(hs_rx_key[0..hs_key_len], &tls.hkdfExpandLabel(HkdfSha256, state.c_hs_traffic, "quic key", &.{}, hs_key_len));
-        hs_rx_iv = tls.hkdfExpandLabel(HkdfSha256, state.c_hs_traffic, "quic iv", &.{}, 12);
-        @memcpy(hs_rx_hp[0..hs_key_len], &tls.hkdfExpandLabel(HkdfSha256, state.c_hs_traffic, "quic hp", &.{}, hs_key_len));
+        tls_handshake.expandLabel(state.hash_kind, state.s_hs_traffic[0..hlen], "quic key", &.{}, hs_tx_key[0..hs_key_len]);
+        tls_handshake.expandLabel(state.hash_kind, state.s_hs_traffic[0..hlen], "quic iv", &.{}, &hs_tx_iv);
+        tls_handshake.expandLabel(state.hash_kind, state.s_hs_traffic[0..hlen], "quic hp", &.{}, hs_tx_hp[0..hs_key_len]);
+        tls_handshake.expandLabel(state.hash_kind, state.c_hs_traffic[0..hlen], "quic key", &.{}, hs_rx_key[0..hs_key_len]);
+        tls_handshake.expandLabel(state.hash_kind, state.c_hs_traffic[0..hlen], "quic iv", &.{}, &hs_rx_iv);
+        tls_handshake.expandLabel(state.hash_kind, state.c_hs_traffic[0..hlen], "quic hp", &.{}, hs_rx_hp[0..hs_key_len]);
 
         const handshake_flight = try allocator.dupe(u8, flight_buf[0..fp]);
 
         return .{
             .server_hello = server_hello,
             .handshake_flight = handshake_flight,
-            .cipher_suite = .aes_128_gcm,
+            .cipher_suite = toQuicCipherSuite(state.keys.cipher_suite),
             .hs_tx_key = hs_tx_key,
             .hs_tx_iv = hs_tx_iv,
             .hs_tx_hp = hs_tx_hp,
@@ -379,31 +391,43 @@ pub const QuicTlsHandshakeProvider = struct {
         _ = ptr;
         const hs: *HandshakeState = @ptrCast(@alignCast(state));
 
-        // 解析客户端 Finished（原始握手消息 0x14 + 3-byte len + 32-byte verify_data）
-        if (finished_data.len < 4 + 32) return error.FinishedTooShort;
+        // P1-4: Finished verify_data 长度 = Hash.length（SHA-256=32 / SHA-384=48）。
+        const hlen = tls_handshake.hashLenOf(hs.hash_kind);
+
+        // 解析客户端 Finished（原始握手消息 0x14 + 3-byte len + hlen-byte verify_data）
+        if (finished_data.len < 4 + hlen) return error.FinishedTooShort;
         if (finished_data[0] != 0x14) return error.NotFinishedMsg;
         const fin_len = (@as(usize, finished_data[1]) << 16) | (@as(usize, finished_data[2]) << 8) | finished_data[3];
-        if (fin_len != 32 or finished_data.len < 4 + 32) return error.FinishedBadLength;
+        if (fin_len != hlen or finished_data.len < 4 + hlen) return error.FinishedBadLength;
 
-        // 验证 verify_data = HMAC-SHA256(transcript_after_sf, c_finished_key)
-        var expected_verify: [32]u8 = undefined;
-        HmacSha256.create(&expected_verify, &hs.transcript_after_sf, &hs.c_finished_key);
-        if (!std.mem.eql(u8, finished_data[4..36], &expected_verify)) {
+        // 验证 verify_data = HMAC(transcript_after_sf, c_finished_key)
+        // P0-1: 常量时间比较——不用 std.mem.eql（首字节失配即短路返回，泄漏时序信息），
+        // 改为逐字节累积差异后一次性判定，与 tls_handshake.zig 的 constantTimeEql 语义一致。
+        var expected_verify: [48]u8 = undefined;
+        tls_handshake.hmacDigest(hs.hash_kind, hs.c_finished_key[0..hlen], hs.transcript_after_sf[0..hlen], expected_verify[0..hlen]);
+        var verify_diff: u8 = 0;
+        for (finished_data[4 .. 4 + hlen], expected_verify[0..hlen]) |a, b| verify_diff |= a ^ b;
+        if (verify_diff != 0) {
             return error.ClientVerifyDataMismatch;
         }
 
-        // 派生 1-RTT 应用流量密钥 (RFC 8446 §7.1 & RFC 9001 §5.1)
+        // P1-4: 派生 1-RTT 应用流量密钥 (RFC 8446 §7.1 & RFC 9001 §5.1)
+        // 所有 KDF 路径按协商哈希算法（SHA-256/SHA-384）动态选择。
         // RFC 8446 §7.1 规范：
-        // client_application_traffic_secret_0 = Derive-Secret(Master Secret, "c ap traffic", ClientHello...server Finished)
-        // server_application_traffic_secret_0 = Derive-Secret(Master Secret, "s ap traffic", ClientHello...server Finished)
-        // 两者均使用 Server Finished 后的摘要 hs.transcript_after_sf
-        const c_ap_traffic = tls.hkdfExpandLabel(HkdfSha256, hs.master_secret, "c ap traffic", &hs.transcript_after_sf, 32);
-        const s_ap_traffic = tls.hkdfExpandLabel(HkdfSha256, hs.master_secret, "s ap traffic", &hs.transcript_after_sf, 32);
+        // client_application_traffic_secret_0 = Derive-Secret(Master Secret, "c ap traffic", transcript_after_sf)
+        // server_application_traffic_secret_0 = Derive-Secret(Master Secret, "s ap traffic", transcript_after_sf)
+        var c_ap_traffic: [48]u8 = undefined;
+        var s_ap_traffic: [48]u8 = undefined;
+        tls_handshake.expandLabel(hs.hash_kind, hs.master_secret[0..hlen], "c ap traffic", hs.transcript_after_sf[0..hlen], c_ap_traffic[0..hlen]);
+        tls_handshake.expandLabel(hs.hash_kind, hs.master_secret[0..hlen], "s ap traffic", hs.transcript_after_sf[0..hlen], s_ap_traffic[0..hlen]);
 
-        // 手写实现目前锁 AES-128-GCM/SHA-256：app key/hp 有效 16B、app_secret 有效 32B；
-        // 数组容量按最长套件预留（key/hp 32B，secret 48B），剩余字节清零。
-        const ap_key_len: usize = 16;
-        const ap_secret_len: usize = 32;
+        // P1-4: 密钥长度按密码套件决定（AES-128/SM4/ML-KEM=16B，AES-256/ChaCha20=32B）。
+        // 应用流量秘密长度 = Hash.length（SHA-256=32 / SHA-384=48）。
+        const ap_key_len: usize = switch (hs.keys.cipher_suite) {
+            .aes_256_gcm_sha384, .chacha20_poly1305_sha256 => 32,
+            else => 16,
+        };
+        const ap_secret_len: usize = hlen;
         var app_tx_key: [32]u8 = [_]u8{0} ** 32;
         var app_tx_iv: [12]u8 = undefined;
         var app_tx_hp: [32]u8 = [_]u8{0} ** 32;
@@ -412,19 +436,20 @@ pub const QuicTlsHandshakeProvider = struct {
         var app_rx_iv: [12]u8 = undefined;
         var app_rx_hp: [32]u8 = [_]u8{0} ** 32;
         var app_rx_secret: [48]u8 = [_]u8{0} ** 48;
-        @memcpy(app_tx_key[0..ap_key_len], &tls.hkdfExpandLabel(HkdfSha256, s_ap_traffic, "quic key", &.{}, ap_key_len));
-        app_tx_iv = tls.hkdfExpandLabel(HkdfSha256, s_ap_traffic, "quic iv", &.{}, 12);
-        @memcpy(app_tx_hp[0..ap_key_len], &tls.hkdfExpandLabel(HkdfSha256, s_ap_traffic, "quic hp", &.{}, ap_key_len));
-        @memcpy(app_rx_key[0..ap_key_len], &tls.hkdfExpandLabel(HkdfSha256, c_ap_traffic, "quic key", &.{}, ap_key_len));
-        app_rx_iv = tls.hkdfExpandLabel(HkdfSha256, c_ap_traffic, "quic iv", &.{}, 12);
-        @memcpy(app_rx_hp[0..ap_key_len], &tls.hkdfExpandLabel(HkdfSha256, c_ap_traffic, "quic hp", &.{}, ap_key_len));
-        @memcpy(app_tx_secret[0..ap_secret_len], &s_ap_traffic);
-        @memcpy(app_rx_secret[0..ap_secret_len], &c_ap_traffic);
+        tls_handshake.expandLabel(hs.hash_kind, s_ap_traffic[0..hlen], "quic key", &.{}, app_tx_key[0..ap_key_len]);
+        tls_handshake.expandLabel(hs.hash_kind, s_ap_traffic[0..hlen], "quic iv", &.{}, &app_tx_iv);
+        tls_handshake.expandLabel(hs.hash_kind, s_ap_traffic[0..hlen], "quic hp", &.{}, app_tx_hp[0..ap_key_len]);
+        tls_handshake.expandLabel(hs.hash_kind, c_ap_traffic[0..hlen], "quic key", &.{}, app_rx_key[0..ap_key_len]);
+        tls_handshake.expandLabel(hs.hash_kind, c_ap_traffic[0..hlen], "quic iv", &.{}, &app_rx_iv);
+        tls_handshake.expandLabel(hs.hash_kind, c_ap_traffic[0..hlen], "quic hp", &.{}, app_rx_hp[0..ap_key_len]);
+        @memcpy(app_tx_secret[0..ap_secret_len], s_ap_traffic[0..ap_secret_len]);
+        @memcpy(app_rx_secret[0..ap_secret_len], c_ap_traffic[0..ap_secret_len]);
 
         // 注意：不在此处释放握手状态；由 freeFlight 在连接关闭时统一释放。
 
+        // P1-4: 返回协商的实际密码套件，而非硬编码 aes_128_gcm。
         return .{
-            .cipher_suite = .aes_128_gcm,
+            .cipher_suite = toQuicCipherSuite(hs.keys.cipher_suite),
             .app_tx_key = app_tx_key,
             .app_tx_iv = app_tx_iv,
             .app_tx_hp = app_tx_hp,

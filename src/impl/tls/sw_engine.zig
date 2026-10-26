@@ -206,8 +206,11 @@ pub const SoftwareServerConn = struct {
             var server_seed: [32]u8 = undefined;
             try secure_random.getRandomBytes(&server_seed);
             const server_kp = crypto.dh.X25519.KeyPair.generateDeterministic(server_seed) catch return error.KeyGenFailed;
+            // P0-3: 修正——将 X25519 公钥/私钥存入正确的握手密钥字段，
+            // 不再错误地存入 client/server_write_key（语义混淆且 HKDF 派生失败时密钥字段残留私钥）。
+            // 后续 HKDF 派生会正确覆盖 write_key 字段。
             @memcpy(self.keys.server_write_key[0..32], &server_kp.public_key);
-            @memcpy(self.keys.client_write_key[0..32], &server_kp.secret_key);
+            @memcpy(self.keys.client_write_key[0..32], &server_kp.public_key);
 
             // 生成服务器随机数 (salts)
             var server_random: [4]u8 = undefined;

@@ -82,10 +82,18 @@ const PendingCommand = struct {
     }
 };
 
-/// 全局唯一在途命令槽位（0 = 空闲）。
-/// 用原子槽替代 `?*PendingCommand` 普通全局变量：原实现的"判空 → 赋值"
-/// 是两个独立读写，多 worker 可同时通过判空后互相覆盖，响应被路由到错误
-/// 栈帧（TOCTOU）。cmpxchg 把"占用"变成单次原子操作。
+/// P3-15: 全局唯一在途命令槽位（0 = 空闲）。
+///
+/// 设计约束：同一时间只允许一条 IPC 请求-响应在途。
+/// 原因：
+///   1. UDS SEQPACKET 是无序的——多 worker 并发发送不同 msg_type 的请求，
+///      daemon 侧的响应可能与请求交叉到达，导致响应被路由到错误的栈帧。
+///   2. 用原子槽替代 `?*PendingCommand` 普通全局变量：原实现的"判空 → 赋值"
+///      是两个独立读写，多 worker 可同时通过判空后互相覆盖（TOCTOU）。
+///   3. cmpxchg 把"占用"变成单次原子操作，保证同一时间只有一个 pending 指针。
+///
+/// 并发模型：多 worker 共享此槽位，通过 cmpxchg 竞争。未被占用的 worker
+/// 在 `pumpIpc` 中 poll 响应。被占用的 worker 发送请求后等待响应或超时。
 var in_flight_slot = std.atomic.Value(usize).init(0);
 
 /// 无锁窥视：仅供 poll/pump 判断当前是否有在途命令，不要据此写 *pending。

@@ -98,6 +98,10 @@ pub fn flushPendingCloses() void {
     if (i > 0) {
         const remaining = pending_closes.items.len - i;
         if (remaining > 0) {
+            // P1-6: 源区间 items[i..] 与目标区间 items[0..remaining] 在 i < remaining 时重叠。
+            // std.mem.copyForwards 从低地址向高地址逐元素拷贝，当 src > dest 时是安全的
+            // （写入位置始终落后于读取位置，不会覆盖未读数据）。
+            // 不使用 @memcpy 因为它要求源和目标不重叠。
             std.mem.copyForwards(u64, pending_closes.items[0..remaining], pending_closes.items[i..pending_closes.items.len]);
         }
         pending_closes.items.len = remaining;

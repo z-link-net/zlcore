@@ -29,16 +29,16 @@ pub const CipherSuite = record.CipherSuite;
 // 0x1302 (TLS_AES_256_GCM_SHA384) 必须使用 SHA-384（48 字节 PRK/摘要/Finished），
 // 0x1301 / 0x1303 / 0xCCA8 使用 SHA-256；0x00C6 记录层为 SM4-GCM，KDF 暂沿用 SHA-256。
 // ============================================================================
-const HashKind = enum { sha256, sha384 };
+pub const HashKind = enum { sha256, sha384 };
 
-fn hashKindFor(suite: CipherSuite) HashKind {
+pub fn hashKindFor(suite: CipherSuite) HashKind {
     return switch (suite) {
         .aes_256_gcm_sha384 => .sha384,
         else => .sha256,
     };
 }
 
-fn hashLenOf(kind: HashKind) usize {
+pub fn hashLenOf(kind: HashKind) usize {
     return switch (kind) {
         .sha256 => Sha256.digest_length,
         .sha384 => Sha384.digest_length,
@@ -50,7 +50,7 @@ pub fn hashLenFor(suite: CipherSuite) usize {
     return hashLenOf(hashKindFor(suite));
 }
 
-fn hashData(kind: HashKind, data: []const u8, out: []u8) void {
+pub fn hashData(kind: HashKind, data: []const u8, out: []u8) void {
     std.debug.assert(out.len >= hashLenOf(kind));
     switch (kind) {
         .sha256 => {
@@ -66,7 +66,7 @@ fn hashData(kind: HashKind, data: []const u8, out: []u8) void {
     }
 }
 
-fn hkdfExtract(kind: HashKind, salt: []const u8, ikm: []const u8, out: []u8) void {
+pub fn hkdfExtract(kind: HashKind, salt: []const u8, ikm: []const u8, out: []u8) void {
     std.debug.assert(out.len >= hashLenOf(kind));
     switch (kind) {
         .sha256 => {
@@ -106,14 +106,14 @@ fn hkdfExpandLabelDyn(comptime Hkdf: type, prk: []const u8, label: []const u8, c
     Hkdf.expand(out, info[0..total_len], prk_arr);
 }
 
-fn expandLabel(kind: HashKind, prk: []const u8, label: []const u8, context: []const u8, out: []u8) void {
+pub fn expandLabel(kind: HashKind, prk: []const u8, label: []const u8, context: []const u8, out: []u8) void {
     switch (kind) {
         .sha256 => hkdfExpandLabelDyn(HkdfSha256, prk, label, context, out),
         .sha384 => hkdfExpandLabelDyn(HkdfSha384, prk, label, context, out),
     }
 }
 
-fn hmacDigest(kind: HashKind, key: []const u8, msg: []const u8, out: []u8) void {
+pub fn hmacDigest(kind: HashKind, key: []const u8, msg: []const u8, out: []u8) void {
     std.debug.assert(out.len >= hashLenOf(kind));
     switch (kind) {
         .sha256 => {
@@ -293,6 +293,11 @@ pub const CertificateCredentials = struct {
         // 2027-10-07 12:38:45 UTC 的 Unix 时间戳
         const expiry_ts: i64 = 1812896325;
         if (now_ts > expiry_ts) {
+            // P3-14: Release 模式下 fail-closed，禁止使用过期证书继续握手。
+            // Debug 模式仅 warn，便于开发测试环境使用内置证书。
+            if (@import("builtin").mode != .Debug) {
+                return error.CertificateExpired;
+            }
             std.log.warn("内置默认证书已过期，请通过 loadFromFiles 加载有效证书", .{});
         }
         const sk = try EcdsaP256.SecretKey.fromBytes(DEFAULT_KEY_SCALAR);

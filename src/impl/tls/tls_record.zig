@@ -11,6 +11,10 @@ const MAX_RECORD_PAYLOAD: usize = 16384;
 /// 内部缓冲区大小: MAX_RECORD_PAYLOAD + 1 字节 ContentType
 const INNER_BUF_SIZE: usize = MAX_RECORD_PAYLOAD + 1;
 
+/// P2-7: 线程局部复用缓冲区，避免每次加解密调用在栈上分配 ~16KB。
+/// 加解密路径均为单线程调用（每连接一个 worker），threadlocal 无竞争。
+threadlocal var tls_inner_buf: [INNER_BUF_SIZE]u8 = undefined;
+
 /// TLS 1.3 密码套件
 pub const CipherSuite = enum(u16) {
     aes_128_gcm_sha256 = 0x1301,
@@ -55,11 +59,11 @@ pub fn encryptRecord(
         std.mem.writeInt(u16, out[3..5], @intCast(ct_len), .big);
         const header = out[0..5];
 
-        var inner_buf: [INNER_BUF_SIZE]u8 = undefined;
-        if (plaintext.len + 1 > inner_buf.len) return error.RecordPayloadTooLarge;
-        @memcpy(inner_buf[0..plaintext.len], plaintext);
-        inner_buf[plaintext.len] = 0x17; // ContentType: application_data
-        const inner_pt = inner_buf[0 .. plaintext.len + 1];
+        // P2-7: 复用线程局部缓冲区，避免每次调用在栈上分配 ~16KB。
+        if (plaintext.len + 1 > tls_inner_buf.len) return error.RecordPayloadTooLarge;
+        @memcpy(tls_inner_buf[0..plaintext.len], plaintext);
+        tls_inner_buf[plaintext.len] = 0x17; // ContentType: application_data
+        const inner_pt = tls_inner_buf[0 .. plaintext.len + 1];
 
         const written = try encryptRecordWithAad(suite, key, iv, seq, inner_pt, header, out, 5);
         return written; // 返回密文长度 (含 1 字节真实类型 + 16 字节 tag)
@@ -170,9 +174,9 @@ pub fn decryptRecord(
         header[2] = 0x03;
         std.mem.writeInt(u16, header[3..5], @intCast(ciphertext.len), .big);
 
-        var inner_dec: [INNER_BUF_SIZE]u8 = undefined;
+        // P2-7: 复用线程局部缓冲区，避免每次调用在栈上分配 ~16KB。
         // RFC 8446 §5.5: 不允许 seq-1 回退解密（反重放保护）
-        const pt_slice: ?[]u8 = decryptRecordWithAad(suite, key, iv, seq, ciphertext, &header, &inner_dec) catch null;
+        const pt_slice: ?[]u8 = decryptRecordWithAad(suite, key, iv, seq, ciphertext, &header, &tls_inner_buf) catch null;
 
         if (pt_slice) |slice| {
             if (slice.len > 0) {
@@ -331,11 +335,11 @@ pub fn encryptTls13Record(
     std.mem.writeInt(u16, out[3..5], @intCast(ct_len), .big);
     const header = out[0..5];
 
-    var inner_buf: [INNER_BUF_SIZE]u8 = undefined;
-    if (plaintext.len + 1 > inner_buf.len) return error.RecordPayloadTooLarge;
-    @memcpy(inner_buf[0..plaintext.len], plaintext);
-    inner_buf[plaintext.len] = content_type;
-    const inner_pt = inner_buf[0 .. plaintext.len + 1];
+    // P2-7: 复用线程局部缓冲区，避免每次调用在栈上分配 ~16KB。
+    if (plaintext.len + 1 > tls_inner_buf.len) return error.RecordPayloadTooLarge;
+    @memcpy(tls_inner_buf[0..plaintext.len], plaintext);
+    tls_inner_buf[plaintext.len] = content_type;
+    const inner_pt = tls_inner_buf[0 .. plaintext.len + 1];
 
     const written = try encryptRecordWithAad(suite, key, iv, seq, inner_pt, header, out, 5);
     return 5 + written;
@@ -360,8 +364,8 @@ pub fn decryptTls13Record(
     const header = record_data[0..5];
     const ciphertext = record_data[5 .. 5 + rec_len];
 
-    var inner_dec: [INNER_BUF_SIZE]u8 = undefined;
-    const pt_slice = try decryptRecordWithAad(suite, key, iv, seq, ciphertext, header, &inner_dec);
+    // P2-7: 复用线程局部缓冲区，避免每次调用在栈上分配 ~16KB。
+    const pt_slice = try decryptRecordWithAad(suite, key, iv, seq, ciphertext, header, &tls_inner_buf);
     if (pt_slice.len == 0) return error.RecordEmpty;
 
     // RFC 8446 §5.4: 去除末尾 padding 0 字节，最后一个非零字节为真实 content_type
@@ -454,4 +458,82 @@ test "TLS 1.3 standard Record Layer frame and decrypt roundtrip" {
     const res = try decryptTls13Record(.aes_128_gcm_sha256, &key, &iv, 1, record_buf[0..record_len], &out_pt);
     try std.testing.expectEqual(@as(u8, 0x17), res.content_type);
     try std.testing.expectEqualStrings(plaintext, res.plaintext);
+}
+
+// P3-16: Release 模式测试覆盖——以下测试在所有构建模式下运行，
+// 验证带 AAD 的标准 TLS 1.3 Record Layer 路径的正确性。
+test "P3-16: AES-128-GCM with AAD roundtrip (all build modes)" {
+    const key = [_]u8{0x42} ** 16;
+    const iv = [_]u8{0x24} ** 12;
+    const aad = [_]u8{ 0x17, 0x03, 0x03, 0x00, 0x20 };
+    const plaintext = "AEAD with AAD test payload!";
+
+    var ct_buf: [128]u8 = undefined;
+    const ct_len = try encryptRecordWithAad(.aes_128_gcm_sha256, &key, &iv, 5, plaintext, &aad, &ct_buf, 0);
+    try std.testing.expectEqual(plaintext.len + 16, ct_len);
+
+    var pt_buf: [128]u8 = undefined;
+    const result = try decryptRecordWithAad(.aes_128_gcm_sha256, &key, &iv, 5, ct_buf[0..ct_len], &aad, &pt_buf);
+    try std.testing.expectEqualStrings(plaintext, result);
+}
+
+test "P3-16: AES-256-GCM with AAD roundtrip (all build modes)" {
+    const key = [_]u8{0x42} ** 32;
+    const iv = [_]u8{0x24} ** 12;
+    const aad = [_]u8{ 0x17, 0x03, 0x03, 0x00, 0x20 };
+    const plaintext = "AES-256-GCM AEAD payload";
+
+    var ct_buf: [128]u8 = undefined;
+    const ct_len = try encryptRecordWithAad(.aes_256_gcm_sha384, &key, &iv, 1, plaintext, &aad, &ct_buf, 0);
+    try std.testing.expectEqual(plaintext.len + 16, ct_len);
+
+    var pt_buf: [128]u8 = undefined;
+    const result = try decryptRecordWithAad(.aes_256_gcm_sha384, &key, &iv, 1, ct_buf[0..ct_len], &aad, &pt_buf);
+    try std.testing.expectEqualStrings(plaintext, result);
+}
+
+test "P3-16: ChaCha20-Poly1305 with AAD roundtrip (all build modes)" {
+    const key = [_]u8{0x99} ** 32;
+    const iv = [_]u8{0x88} ** 12;
+    const aad = [_]u8{ 0x17, 0x03, 0x03, 0x00, 0x20 };
+    const plaintext = "ChaCha20-Poly1305 AEAD test";
+
+    var ct_buf: [128]u8 = undefined;
+    const ct_len = try encryptRecordWithAad(.chacha20_poly1305_sha256, &key, &iv, 1, plaintext, &aad, &ct_buf, 0);
+    try std.testing.expectEqual(plaintext.len + 16, ct_len);
+
+    var pt_buf: [128]u8 = undefined;
+    const result = try decryptRecordWithAad(.chacha20_poly1305_sha256, &key, &iv, 1, ct_buf[0..ct_len], &aad, &pt_buf);
+    try std.testing.expectEqualStrings(plaintext, result);
+}
+
+test "P3-16: SM4-GCM with AAD roundtrip (all build modes)" {
+    const key = [_]u8{0x55} ** 16;
+    const iv = [_]u8{0x66} ** 12;
+    const aad = [_]u8{ 0x17, 0x03, 0x03, 0x00, 0x20 };
+    const plaintext = "SM4-GCM AEAD test payload!!";
+
+    var ct_buf: [128]u8 = undefined;
+    const ct_len = try encryptRecordWithAad(.sm4_gcm_sm3, &key, &iv, 1, plaintext, &aad, &ct_buf, 0);
+    try std.testing.expectEqual(plaintext.len + 16, ct_len);
+
+    var pt_buf: [128]u8 = undefined;
+    const result = try decryptRecordWithAad(.sm4_gcm_sm3, &key, &iv, 1, ct_buf[0..ct_len], &aad, &pt_buf);
+    try std.testing.expectEqualStrings(plaintext, result);
+}
+
+test "P3-16: tampered ciphertext fails authentication (all build modes)" {
+    const key = [_]u8{0x42} ** 16;
+    const iv = [_]u8{0x24} ** 12;
+    const aad = [_]u8{ 0x17, 0x03, 0x03, 0x00, 0x20 };
+    const plaintext = "tamper detection test";
+
+    var ct_buf: [128]u8 = undefined;
+    const ct_len = try encryptRecordWithAad(.aes_128_gcm_sha256, &key, &iv, 1, plaintext, &aad, &ct_buf, 0);
+
+    // 篡改密文第 3 字节
+    ct_buf[3] ^= 0xFF;
+
+    var pt_buf: [128]u8 = undefined;
+    try std.testing.expectError(error.DecryptFailed, decryptRecordWithAad(.aes_128_gcm_sha256, &key, &iv, 1, ct_buf[0..ct_len], &aad, &pt_buf));
 }

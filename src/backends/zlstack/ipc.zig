@@ -306,18 +306,32 @@ pub fn recvIpcRecordNonBlocking(fd: i32) !?IpcRecord {
     var record = IpcRecord{ .header = undefined, .payload_len = 0 };
     errdefer record.closeFds();
     if ((msg.flags & (std.os.linux.MSG.TRUNC | std.os.linux.MSG.CTRUNC)) != 0) {
-        // P1-11: 截断时显式关闭已接收的 fd，防止泄漏
-        if (msg.controllen > 0) {
-            const cmsg_trunc: *align(1) const std.os.linux.cmsghdr = @ptrCast(&control[0]);
-            if (cmsg_trunc.level == std.os.linux.SOL.SOCKET and cmsg_trunc.type == std.os.linux.SCM.RIGHTS) {
-                const fd_bytes_trunc = cmsg_trunc.len - @sizeOf(std.os.linux.cmsghdr);
-                if (fd_bytes_trunc > 0 and fd_bytes_trunc % @sizeOf(i32) == 0) {
-                    const received_trunc: [*]align(1) const i32 = @ptrCast(&control[@sizeOf(std.os.linux.cmsghdr)]);
-                    const fd_count_trunc = fd_bytes_trunc / @sizeOf(i32);
-                    for (received_trunc[0..fd_count_trunc]) |trunc_fd| {
-                        if (trunc_fd >= 0) _ = std.os.linux.close(trunc_fd);
+        // P1-5: 截断时显式关闭已接收的 fd，防止泄漏。
+        // 使用 CMSG_FIRSTHDR/CMSG_NXTHDR 语义遍历所有 cmsg，
+        // 对每条 SCM_RIGHTS cmsg 中的 fd 执行 close()，并做严格边界检查。
+        if (msg.controllen >= @sizeOf(std.os.linux.cmsghdr)) {
+            var cmsg_off: usize = 0;
+            while (cmsg_off + @sizeOf(std.os.linux.cmsghdr) <= msg.controllen) {
+                const cmsg_ptr: *align(1) const std.os.linux.cmsghdr = @ptrCast(&control[cmsg_off]);
+                const this_cmsg_len = cmsg_ptr.len;
+                // P1-5: cmsg_len 必须至少等于 cmsghdr 大小，且不超出 controllen
+                if (this_cmsg_len < @sizeOf(std.os.linux.cmsghdr) or this_cmsg_len > msg.controllen - cmsg_off) break;
+                if (cmsg_ptr.level == std.os.linux.SOL.SOCKET and cmsg_ptr.type == std.os.linux.SCM.RIGHTS) {
+                    const fd_bytes_trunc = this_cmsg_len - @sizeOf(std.os.linux.cmsghdr);
+                    if (fd_bytes_trunc > 0 and fd_bytes_trunc % @sizeOf(i32) == 0) {
+                        const fd_data_start = cmsg_off + @sizeOf(std.os.linux.cmsghdr);
+                        // P1-5: 确保 fd 数据不超出 control buffer 边界
+                        if (fd_data_start + fd_bytes_trunc <= control.len) {
+                            const received_trunc: [*]align(1) const i32 = @ptrCast(&control[fd_data_start]);
+                            const fd_count_trunc = fd_bytes_trunc / @sizeOf(i32);
+                            for (received_trunc[0..fd_count_trunc]) |trunc_fd| {
+                                if (trunc_fd >= 0) _ = std.os.linux.close(trunc_fd);
+                            }
+                        }
                     }
                 }
+                // P1-5: 按 CMSG_NXTHDR 对齐规则前进
+                cmsg_off += std.mem.alignForward(usize, this_cmsg_len, @alignOf(std.os.linux.cmsghdr));
             }
         }
         return error.TruncatedRecord;
