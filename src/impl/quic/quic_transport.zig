@@ -44,6 +44,8 @@ pub const QuicTransportProvider = struct {
         .recv = recv,
         .release = release,
         .recvDatagram = recvDatagram,
+        .sendToAddr = sendToAddr,
+        .flushTx = flushTx,
     };
 
     fn open(ptr: *anyopaque, local_port: u16) anyerror!tp.UdpHandle {
@@ -61,6 +63,18 @@ pub const QuicTransportProvider = struct {
     fn sendTo(ptr: *anyopaque, handle: tp.UdpHandle, dst_ip: u32, dst_port: u16, data: []const u8) anyerror!usize {
         _ = ptr;
         return udp_api.sendTo(handle, dst_ip, dst_port, data);
+    }
+
+    fn sendToAddr(ptr: *anyopaque, handle: tp.UdpHandle, addr: tp.RemoteAddr, data: []const u8) anyerror!usize {
+        _ = ptr;
+        if (addr.family != .ipv4) return error.AddressFamilyNotSupported;
+        return udp_api.sendTo(handle, addr.ip, addr.port, data);
+    }
+
+    fn flushTx(ptr: *anyopaque, handle: tp.UdpHandle) void {
+        _ = ptr;
+        _ = handle;
+        udp_api.flushPendingTxNotify();
     }
 
     fn recv(ptr: *anyopaque, handle: tp.UdpHandle, out: []u8) anyerror!tp.UdpDatagram {

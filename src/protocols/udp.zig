@@ -88,3 +88,10 @@ pub inline fn setThreadWorkerInfo(wid: u16, count: u16) void {
     }
 }
 
+/// 立即刷出当前线程挂起的 UDP TX eventfd 通知
+pub inline fn flushPendingTxNotify() void {
+    if (comptime @hasDecl(backend_socket, "flushPendingTxNotify")) {
+        backend_socket.flushPendingTxNotify();
+    }
+}
+

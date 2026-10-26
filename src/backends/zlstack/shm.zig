@@ -1,5 +1,6 @@
 const std = @import("std");
 const zabi = @import("zlstack_abi");
+const runtime = @import("runtime.zig");
 
 const ShmDescriptor = zabi.ipc.ShmDescriptor;
 
@@ -607,7 +608,9 @@ pub threadlocal var tl_worker_count: u16 = 0;
 pub fn setThreadWorkerId(wid: u16) void {
     tl_worker_id = wid;
     if (tl_worker_count == 0) {
-        if (std.c.getenv("ZLWEBSERVER_WORKERS")) |w_str| {
+        if (runtime.g_worker_count > 0) {
+            tl_worker_count = @intCast(runtime.g_worker_count);
+        } else if (std.c.getenv("ZLWEBSERVER_WORKERS")) |w_str| {
             tl_worker_count = std.fmt.parseInt(u16, std.mem.span(w_str), 10) catch 1;
         } else if (std.c.getenv("ZLSTACK_WORKERS")) |w_str| {
             tl_worker_count = std.fmt.parseInt(u16, std.mem.span(w_str), 10) catch 1;
@@ -652,38 +655,40 @@ pub fn poolUdpRxPopBatch(caller_worker_id: ?u16, out_descs: []zabi.shm_pool.ShmU
 
     var total_popped: usize = 0;
     if (wid_opt) |wid| {
-        // 严格 1:1 分片专属绑定：Worker ID = s。每个 Sub-Ring 只能由唯一的专属 Worker 消费！
+        // 严格专属分片绑定：每个 Sub-Ring 只能由唯一的专属 Worker 消费（s % w_step == wid）。
         // 杜绝多 Worker 跨核抢占同一个 Sub-Ring，保证同一 QUIC/UDP 流的所有报文
         // 100% 落在同一个 Worker 的 quic_engine 实例上，彻底消除 INGEST_NO_CTX 丢包与握手停滞。
-        const s = @as(usize, wid);
-        if (s >= zabi.shm_pool.MAX_SHM_SHARDS) return 0;
+        // 同时支持当 worker_count < 16 时，按步长覆盖全部 16 个分片，杜绝数据遗留。
+        const w_step: usize = if (tl_worker_count > 0) @min(@as(usize, tl_worker_count), zabi.shm_pool.MAX_SHM_SHARDS) else zabi.shm_pool.MAX_SHM_SHARDS;
+        var s = @as(usize, wid);
+        while (s < zabi.shm_pool.MAX_SHM_SHARDS and total_popped < out_descs.len) : (s += w_step) {
+            const sub_ring = &header.udp_rx_sub_rings[s];
+            if (sub_ring.drain_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null) {
+                continue;
+            }
+            defer sub_ring.drain_lock.store(false, .release);
 
-        const sub_ring = &header.udp_rx_sub_rings[s];
-        if (sub_ring.drain_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null) {
-            return 0;
+            const r = sub_ring.read_index.load(.monotonic);
+            const w = sub_ring.write_index.load(.acquire);
+            if (r == w) continue;
+
+            const diff = w -% r;
+            if (diff > sub_cap) {
+                sub_ring.read_index.store(w, .release);
+                continue;
+            }
+
+            const available = @as(usize, @intCast(diff));
+            const to_pop = @min(out_descs.len - total_popped, available);
+
+            var i: usize = 0;
+            while (i < to_pop) : (i += 1) {
+                const slot_idx = s * sub_cap + ((r + i) & sub_mask);
+                out_descs[total_popped + i] = ring[slot_idx];
+            }
+            sub_ring.read_index.store(r + to_pop, .release);
+            total_popped += to_pop;
         }
-        defer sub_ring.drain_lock.store(false, .release);
-
-        const r = sub_ring.read_index.load(.monotonic);
-        const w = sub_ring.write_index.load(.acquire);
-        if (r == w) return 0;
-
-        const diff = w -% r;
-        if (diff > sub_cap) {
-            sub_ring.read_index.store(w, .release);
-            return 0;
-        }
-
-        const available = @as(usize, @intCast(diff));
-        const to_pop = @min(out_descs.len - total_popped, available);
-
-        var i: usize = 0;
-        while (i < to_pop) : (i += 1) {
-            const slot_idx = s * sub_cap + ((r + i) & sub_mask);
-            out_descs[total_popped + i] = ring[slot_idx];
-        }
-        sub_ring.read_index.store(r + to_pop, .release);
-        total_popped += to_pop;
     } else {
         // 单线程测试/无 Worker 标识兜底：顺序扫描各环
         var s: usize = 0;
