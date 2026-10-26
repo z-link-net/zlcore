@@ -42,6 +42,10 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    // P3-20: lib_mod 和 zlcore_mod 共享相同的 root_source_file 和依赖配置。
+    // Zig 构建系统要求 lib（静态库）和 module（依赖模块）分别创建，
+    // 两者的 addOptions/addImport 调用是必需的——不能复用同一个 *Module。
+    // 已消除的重复：历史遗留的 "backends_zlstack" 命名模块已删除（见下方注释）。
     lib_mod.addOptions("build_options", options);
     lib_mod.addImport("zlquic", zlquic_dep.module("zlquic"));
 

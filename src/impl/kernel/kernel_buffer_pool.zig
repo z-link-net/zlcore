@@ -1,4 +1,7 @@
-// @deprecated: 早期内核无预分配分配器包装实现。生产环境使用 default_buffer_pool 或 zlstack 共享内存池。
+// @deprecated P3-22: 早期内核无预分配分配器包装实现。
+// 归档状态：默认不编入编译图（需 -Denable_deprecated_direct=true 才编入）。
+// 生产环境使用 default_buffer_pool 或 zlstack 共享内存池。
+// 保留此文件仅供历史参考，禁止在生产代码中新增引用。
 const std = @import("std");
 const traits = @import("../../traits/buffer_pool.zig");
 

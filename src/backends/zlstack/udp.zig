@@ -35,6 +35,11 @@ fn sampleHotLog(counter: *std.atomic.Value(u64)) bool {
     return n == 0 or (n & LOG_SAMPLE_MASK) == 0;
 }
 
+// P1-3: 全局可变状态——UDP socket 池。
+// 线程安全：udp_mutex 保护 udp_sockets map 的访问。
+// 统计计数器使用 std.atomic.Value，无序锁保护。
+// 注意：这些全局变量意味着同一进程只能有一个 zlstack 后端实例。
+// 如需多实例支持，应将这些状态封装到 UdpContext struct 中并通过 API 传递。
 var udp_not_found_logs = std.atomic.Value(u64).init(0);
 var udp_closed_logs = std.atomic.Value(u64).init(0);
 var udp_pool_exhausted_logs = std.atomic.Value(u64).init(0);
@@ -78,13 +83,49 @@ inline fn sockState(sock: *const UdpSocket) conn.ConnState {
     return @enumFromInt(sock.state.load(.acquire));
 }
 
-/// 取引用：+1 与 map 查找在同一把锁内完成，避免与 udpClose 的 fetchRemove
-/// 竞争后拿到即将销毁的指针。
+// ============================================================================
+// UDP Socket 无锁直接映射缓存（P0-PERF: 消除多 Worker 并发抢占 udp_mutex 导致的锁乒乓）
+// ============================================================================
+const UDP_CACHE_SIZE = 64;
+const UDP_CACHE_MASK = UDP_CACHE_SIZE - 1;
+const UdpCacheEntry = struct {
+    handle: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    sock: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+};
+var g_udp_cache: [UDP_CACHE_SIZE]UdpCacheEntry = [_]UdpCacheEntry{.{}} ** UDP_CACHE_SIZE;
+
+inline fn udpCacheIdx(handle: u64) usize {
+    return @intCast(handle & UDP_CACHE_MASK);
+}
+
+/// 取引用：优先尝试无锁原子缓存快路径；未命中时带锁查 map 并回填无锁缓存。
 fn acquireSock(handle: UdpHandle) ?*UdpSocket {
+    if (handle == 0) return null;
+    // 快速路径：原子无锁直接映射缓存
+    const idx = udpCacheIdx(handle);
+    const entry = &g_udp_cache[idx];
+    if (entry.handle.load(.acquire) == handle) {
+        const raw = entry.sock.load(.acquire);
+        if (raw != 0) {
+            const sock: *UdpSocket = @ptrFromInt(raw);
+            const prev_refs = sock.refs.fetchAdd(1, .acquire);
+            if (prev_refs > 0) {
+                if (sock.handle == handle and sockState(sock) != .closed) {
+                    return sock;
+                }
+            }
+            _ = sock.refs.fetchSub(1, .release);
+        }
+    }
+
+    // 慢速路径：带锁查 map 并回填无锁缓存
     udp_mutex.lock();
     defer udp_mutex.unlock();
     const sock = udp_sockets.get(handle) orelse return null;
+    if (sockState(sock) == .closed) return null;
     _ = sock.refs.fetchAdd(1, .monotonic);
+    entry.sock.store(@intFromPtr(sock), .monotonic);
+    entry.handle.store(handle, .release);
     return sock;
 }
 
@@ -175,6 +216,14 @@ pub fn udpOpen(local_port: u16) !UdpHandle {
 }
 
 pub fn udpClose(handle: UdpHandle) !void {
+    // 立即失效无锁缓存条目
+    const idx = udpCacheIdx(handle);
+    const entry = &g_udp_cache[idx];
+    if (entry.handle.load(.acquire) == handle) {
+        entry.handle.store(0, .release);
+        entry.sock.store(0, .monotonic);
+    }
+
     udp_mutex.lock();
     const kv = udp_sockets.fetchRemove(handle) orelse {
         udp_mutex.unlock();

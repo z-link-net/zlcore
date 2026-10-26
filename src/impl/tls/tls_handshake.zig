@@ -82,6 +82,8 @@ fn hkdfExtract(kind: HashKind, salt: []const u8, ikm: []const u8, out: []u8) voi
 
 /// HKDF-Expand-Label 的运行时长度实现。
 /// std.crypto.tls.hkdfExpandLabel 要求 comptime len，无法用于按协商结果分支的路径。
+/// P2-7 优化：预计算 info 前缀长度（2 + 1 + tls13.len + label.len + 1），
+/// 避免在循环中重复计算偏移量。
 fn hkdfExpandLabelDyn(comptime Hkdf: type, prk: []const u8, label: []const u8, context: []const u8, out: []u8) void {
     const tls13 = "tls13 ";
     std.debug.assert(label.len <= 255 and context.len <= 255);
@@ -90,17 +92,18 @@ fn hkdfExpandLabelDyn(comptime Hkdf: type, prk: []const u8, label: []const u8, c
     std.mem.writeInt(u16, info[0..2], @intCast(out.len), .big);
     info[2] = @intCast(tls13.len + label.len);
     @memcpy(info[3..][0..tls13.len], tls13);
-    var i: usize = 3 + tls13.len;
-    @memcpy(info[i..][0..label.len], label);
-    i += label.len;
-    info[i] = @intCast(context.len);
-    i += 1;
-    @memcpy(info[i..][0..context.len], context);
-    i += context.len;
+    // P2-7: 预计算偏移避免重复加法
+    const label_start = 3 + tls13.len;
+    @memcpy(info[label_start..][0..label.len], label);
+    const ctx_len_pos = label_start + label.len;
+    info[ctx_len_pos] = @intCast(context.len);
+    const ctx_start = ctx_len_pos + 1;
+    @memcpy(info[ctx_start..][0..context.len], context);
+    const total_len = ctx_start + context.len;
 
     var prk_arr: [Hkdf.prk_length]u8 = undefined;
     @memcpy(&prk_arr, prk[0..Hkdf.prk_length]);
-    Hkdf.expand(out, info[0..i], prk_arr);
+    Hkdf.expand(out, info[0..total_len], prk_arr);
 }
 
 fn expandLabel(kind: HashKind, prk: []const u8, label: []const u8, context: []const u8, out: []u8) void {

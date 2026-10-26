@@ -78,6 +78,10 @@ pub fn connect(host: []const u8, port: u16) !u64 {
     return resp.conn_id;
 }
 
+/// P3-12: 解析主机地址为 IPv4 网络序 u32。
+/// 注意：此函数仅支持 IPv4 点分十进制字面量（如 "192.168.1.1"），
+/// 不支持 DNS 域名解析。如需域名支持，上层应在调用前自行 resolve。
+/// 这是设计决策：zlstack 控制面路径使用 IP 字面量避免 DNS 超时不确定性。
 fn resolveHost(host: []const u8) !u32 {
     const addr = try std.Io.net.Ip4Address.parse(host, 0);
     return std.mem.readInt(u32, &addr.bytes, .big);

@@ -295,7 +295,10 @@ pub fn unregisterWorker(queue_id: u32) void {
         defer reg.mutex.unlock();
         for (reg.worker_epfds.items, 0..) |w_epfd, idx| {
             if (w_epfd == epfd) {
-                _ = reg.worker_epfds.swapRemove(idx);
+                // P3-13: 使用 orderedRemove 保持 worker_epfds 顺序（可诊断性优先）。
+        // swapRemove 虽 O(1) 但打乱顺序，导致日志中 worker 编号跳跃。
+        // worker_epfds 列表通常很短（< CPU 核数），O(n) 开销可忽略。
+        _ = reg.worker_epfds.orderedRemove(idx);
                 break;
             }
         }
@@ -582,6 +585,11 @@ fn resolveAddress(host: []const u8, port: u16) !PosixAddress {
 }
 
 // 建立非阻塞连接，等待连接完成并检查错误 (支持 IPv4/IPv6)
+//
+// P1-6 警告：此函数在 EINPROGRESS 后使用 poll(2000ms) 同步阻塞等待连接完成，
+// 会卡住调用线程最多 2 秒。**禁止在 Worker 事件循环线程中调用**——
+// Worker 线程应使用 connectAsync/serviceConnects 异步建联。
+// 此函数仅供初始化阶段或独立线程使用。
 pub fn connect(host: []const u8, port: u16) !u64 {
     const addr = try resolveAddress(host, port);
     const fd = try sys_socket(addr.family(), std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC, 0);

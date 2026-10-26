@@ -80,6 +80,8 @@ pub const SoftwareServerConn = struct {
     hs_keys: ?tls_handshake.HandshakeKeys = null,
     /// 证书凭据（由 SoftwareTls 从 TlsConfig.cert_file/key_file 加载）；null 时用内置自签名证书
     creds: ?*const tls_handshake.CertificateCredentials = null,
+    /// 握手开始时间戳（ns），用于超时检测；0 表示尚未启动握手
+    handshake_start_ns: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, default_cipher: traits.CipherSuite) SoftwareServerConn {
         const dummy_keys: NegotiatedKeys = .{
@@ -126,7 +128,23 @@ pub const SoftwareServerConn = struct {
             return traits.HandshakeResult{ .need_read = 5 };
         }
 
+        // P0-4: 握手超时检测——wait_client_finished 阶段超过 30s 则失败
+        if (self.state == .wait_client_finished and self.handshake_start_ns > 0) {
+            var ts: std.os.linux.timespec = undefined;
+            _ = std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &ts);
+            const now_ns = @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+            if (now_ns - self.handshake_start_ns > 30 * std.time.ns_per_s) {
+                self.state = .closed;
+                return error.HandshakeTimeout;
+            }
+        }
+
         if (self.state == .initial) {
+            // 记录握手开始时间
+            var ts: std.os.linux.timespec = undefined;
+            _ = std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &ts);
+            self.handshake_start_ns = @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+
             // 优先检查是否为标准 TLS 1.3 ClientHello（Record 封装 0x16 或裸握手包 0x01）
             const maybe_ch: ?[]const u8 = if (input[0] == 0x16 and input.len >= 5)
                 input[5..]
@@ -351,6 +369,13 @@ pub const SoftwareServerConn = struct {
     fn serverClose(ctx: *anyopaque) void {
         const self: *SoftwareServerConn = @ptrCast(@alignCast(ctx));
         self.state = .closed;
+        // P0-14: 密钥材料安全清零——防止 close 后密钥泄露（内存复用/回收侧信道）
+        @memset(@as([*]u8, @ptrCast(&self.keys))[0..@sizeOf(NegotiatedKeys)], 0);
+        if (self.hs_keys) |*hk| {
+            @memset(@as([*]u8, @ptrCast(hk))[0..@sizeOf(tls_handshake.HandshakeKeys)], 0);
+            self.hs_keys = null;
+        }
+        self.handshake_start_ns = 0;
     }
 
     fn serverGetPeerCert(ctx: *anyopaque) ?traits.Certificate {
@@ -385,11 +410,36 @@ pub const SoftwareTls = struct {
 
     pub fn destroy(self: *SoftwareTls) void {
         for (self.server_pool.items) |conn| {
+            // 确保密钥材料在销毁前被清零
+            @memset(@as([*]u8, @ptrCast(&conn.keys))[0..@sizeOf(NegotiatedKeys)], 0);
+            if (conn.hs_keys) |*hk| {
+                @memset(@as([*]u8, @ptrCast(hk))[0..@sizeOf(tls_handshake.HandshakeKeys)], 0);
+            }
             self.allocator.destroy(conn);
         }
         self.server_pool.deinit(self.allocator);
         if (self.creds) |*c| c.deinit();
         self.allocator.destroy(self);
+    }
+
+    /// P0-5: 归还已关闭的服务端连接到池中（而非无限堆积）。
+    /// 上层在 server.close() 后调用此方法释放连接对象，避免 server_pool 无限增长。
+    /// 连接对象直接销毁而非复用——TLS 连接状态不可安全复用（nonce/seq 不可重置）。
+    pub fn releaseServer(self: *SoftwareTls, server_conn: *SoftwareServerConn) void {
+        // 密钥材料清零
+        @memset(@as([*]u8, @ptrCast(&server_conn.keys))[0..@sizeOf(NegotiatedKeys)], 0);
+        if (server_conn.hs_keys) |*hk| {
+            @memset(@as([*]u8, @ptrCast(hk))[0..@sizeOf(tls_handshake.HandshakeKeys)], 0);
+            server_conn.hs_keys = null;
+        }
+        // 从 pool 中查找并移除
+        for (self.server_pool.items, 0..) |item, i| {
+            if (item == server_conn) {
+                _ = self.server_pool.swapRemove(i);
+                break;
+            }
+        }
+        self.allocator.destroy(server_conn);
     }
 
     pub fn tls(self: *SoftwareTls) traits.Tls {

@@ -464,3 +464,47 @@ test "QuicCryptoProvider Initial Secrets derivation (RFC 9001 Appendix A)" {
     };
     try std.testing.expectEqualSlices(u8, &exp_server_key, &sec.server_key);
 }
+
+// P3-16: QUIC 端到端加密-解密往返测试
+// 验证 QUIC Initial 密钥派生 → AEAD 加密 → AEAD 解密 的完整链路
+test "QuicCryptoProvider end-to-end encrypt/decrypt roundtrip" {
+    const allocator = std.testing.allocator;
+    const default_crypto = @import("../default/default_crypto.zig");
+    var dc = try default_crypto.DefaultCrypto.create(allocator);
+    defer dc.destroy();
+
+    var provider_obj = try QuicCryptoProvider.create(allocator, dc.crypto());
+    defer provider_obj.destroy();
+    const provider = provider_obj.provider();
+
+    // 1. 派生 Initial Secrets
+    const dcid = [_]u8{ 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08 };
+    const sec = try cp.deriveInitialSecrets(provider, &dcid);
+
+    // 2. 使用 client_key 加密一段 QUIC payload
+    const plaintext = "QUIC_INITIAL_PAYLOAD_TEST_DATA_12345678";
+    var ciphertext: [256]u8 = undefined;
+    const aad = [_]u8{ 0xC0, 0x00, 0x00, 0x00, 0x01, 0x08 }; // QUIC long header prefix
+
+    const ctx = try provider.aeadCreate(.aes_128_gcm, &sec.client_key, &sec.client_iv);
+    const nonce = [_]u8{0x02} ** 12;
+    const ct_len = try provider.aeadEncrypt(ctx, &ciphertext, plaintext, &aad, &nonce);
+
+    // 密文长度 = 明文 + 16 字节 tag
+    try std.testing.expectEqual(plaintext.len + 16, ct_len);
+
+    // 3. 使用相同密钥解密
+    var decrypted: [256]u8 = undefined;
+    const pt_len = try provider.aeadDecrypt(ctx, &decrypted, ciphertext[0..ct_len], &aad, &nonce);
+
+    // 验证解密结果与原文一致
+    try std.testing.expectEqual(plaintext.len, pt_len);
+    try std.testing.expectEqualSlices(u8, plaintext, decrypted[0..pt_len]);
+
+    // 4. 篡改密文验证完整性
+    ciphertext[5] ^= 0xFF;
+    const tampered = provider.aeadDecrypt(ctx, &decrypted, ciphertext[0..ct_len], &aad, &nonce);
+    try std.testing.expectError(error.AuthenticationFailed, tampered);
+
+    provider.aeadDestroy(ctx);
+}

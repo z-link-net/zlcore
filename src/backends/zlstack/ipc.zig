@@ -2,6 +2,7 @@ const std = @import("std");
 const zabi = @import("zlstack_abi");
 const Mutex = @import("../../utils/mutex.zig").Mutex;
 const builtin = @import("builtin");
+const swallowed = @import("../../utils/swallowed.zig");
 
 // P0-PERF 2026-09-01: 批量 accept 一次返回 2*ACCEPT_BATCH_MAX 个 eventfd。
 // SCM_RIGHTS 单条 cmsg 可承载，control buffer 相应放大。
@@ -209,6 +210,9 @@ pub fn drainEventfd(fd: i32) void {
         const errno = std.os.linux.errno(rc);
         if (errno == .SUCCESS) continue;
         if (errno == .AGAIN) return;
+        // P1-2: 非 EAGAIN 错误（EBADF/EIO 等）不应被静默吞掉，至少计数留痕。
+        // 使用 swallowed.note 而非日志，因为此函数在热路径（每轮 waitOn）调用。
+        swallowed.note(.ipc_best_effort);
         return;
     }
 }
@@ -301,7 +305,23 @@ pub fn recvIpcRecordNonBlocking(fd: i32) !?IpcRecord {
     const total_len: usize = @intCast(rc);
     var record = IpcRecord{ .header = undefined, .payload_len = 0 };
     errdefer record.closeFds();
-    if ((msg.flags & (std.os.linux.MSG.TRUNC | std.os.linux.MSG.CTRUNC)) != 0) return error.TruncatedRecord;
+    if ((msg.flags & (std.os.linux.MSG.TRUNC | std.os.linux.MSG.CTRUNC)) != 0) {
+        // P1-11: 截断时显式关闭已接收的 fd，防止泄漏
+        if (msg.controllen > 0) {
+            const cmsg_trunc: *align(1) const std.os.linux.cmsghdr = @ptrCast(&control[0]);
+            if (cmsg_trunc.level == std.os.linux.SOL.SOCKET and cmsg_trunc.type == std.os.linux.SCM.RIGHTS) {
+                const fd_bytes_trunc = cmsg_trunc.len - @sizeOf(std.os.linux.cmsghdr);
+                if (fd_bytes_trunc > 0 and fd_bytes_trunc % @sizeOf(i32) == 0) {
+                    const received_trunc: [*]align(1) const i32 = @ptrCast(&control[@sizeOf(std.os.linux.cmsghdr)]);
+                    const fd_count_trunc = fd_bytes_trunc / @sizeOf(i32);
+                    for (received_trunc[0..fd_count_trunc]) |trunc_fd| {
+                        if (trunc_fd >= 0) _ = std.os.linux.close(trunc_fd);
+                    }
+                }
+            }
+        }
+        return error.TruncatedRecord;
+    }
     if (total_len < ipc_header_len) return error.InvalidHeader;
     const msg_type = decodeIpcMsgType(raw[4]) orelse return error.InvalidHeader;
     record.header = .{

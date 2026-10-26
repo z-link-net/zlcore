@@ -1,10 +1,17 @@
 // udp.zig
 // UDP 协议抽象（zlcore 平台层）
 //
+// P3-21: 模块职责文档
 // 职责：
 //   - 定义 zlcore 自有的 UDP 协议接口（脱离 zlstack/zlink 具体实现）
 //   - 让 zlquic 等上层模块通过 zlcore.protocols.udp 访问 UDP 能力
 //   - 编译期零开销单态化：根据 build_options.enable_zlstack 选择对应后端实现
+//
+// 边界约束：
+//   - 本模块只做类型 re-export 和接口转发，不含业务逻辑
+//   - 后端实现由 backend_socket (posix/zlstack) 提供
+//   - 上层（zlquic）通过 traits.socket.BufferView 获取零拷贝缓冲区视图
+//   - 禁止 @import("zlink")（模块边界审计: scripts/audit_app_ipc_deps.sh）
 
 const std = @import("std");
 const build_options = @import("build_options");

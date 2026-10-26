@@ -56,6 +56,34 @@ pub fn SpscRing(comptime T: type, comptime capacity: usize) type {
             const r = self.read_ptr.load(.monotonic);
             return w -% r;
         }
+
+        /// P2-9: 批量推入数据——减少原子操作开销。
+        /// 返回实际推入的元素数量（可能小于 slice.len）。
+        pub fn pushBatch(self: *Self, slice: []const T) usize {
+            const w = self.write_ptr.load(.monotonic);
+            const r = self.read_ptr.load(.acquire);
+            const avail = capacity - (w -% r);
+            const n = @min(slice.len, avail);
+            for (slice[0..n], 0..) |data, i| {
+                self.buffer[(w +% i) & Mask] = data;
+            }
+            self.write_ptr.store(w +% n, .release);
+            return n;
+        }
+
+        /// P2-9: 批量弹出数据——减少原子操作开销。
+        /// 返回实际弹出的元素数量。输出写入到 out_slice[0..returned]。
+        pub fn popBatch(self: *Self, out_slice: []T) usize {
+            const r = self.read_ptr.load(.monotonic);
+            const w = self.write_ptr.load(.acquire);
+            const avail = w -% r;
+            const n = @min(out_slice.len, avail);
+            for (0..n) |i| {
+                out_slice[i] = self.buffer[(r + i) & Mask];
+            }
+            self.read_ptr.store(r +% n, .release);
+            return n;
+        }
     };
 }
 
@@ -84,6 +112,40 @@ test "SpscRing keeps FIFO order, rejects overflow and wraps around" {
     }
     try testing.expectEqual(@as(u32, 6), expected);
     try testing.expectEqual(@as(usize, 0), ring.count());
+}
+
+test "SpscRing batch push/pop preserves FIFO order" {
+    const testing = std.testing;
+    var ring = SpscRing(u32, 8).init();
+
+    // 批量推入 5 个元素
+    const in_data = [_]u32{ 10, 20, 30, 40, 50 };
+    const pushed = ring.pushBatch(&in_data);
+    try testing.expectEqual(@as(usize, 5), pushed);
+    try testing.expectEqual(@as(usize, 5), ring.count());
+
+    // 批量弹出，out_slice 比可用元素大
+    var out_data: [10]u32 = undefined;
+    const popped = ring.popBatch(&out_data);
+    try testing.expectEqual(@as(usize, 5), popped);
+    try testing.expectEqual(@as(usize, 0), ring.count());
+    for (in_data[0..5], 0..) |expected, i| {
+        try testing.expectEqual(expected, out_data[i]);
+    }
+
+    // 批量推入超过容量
+    const big_in = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+    const pushed2 = ring.pushBatch(&big_in);
+    try testing.expectEqual(@as(usize, 8), pushed2); // 容量只有 8
+
+    // 批量弹出部分
+    var partial: [3]u32 = undefined;
+    const popped2 = ring.popBatch(&partial);
+    try testing.expectEqual(@as(usize, 3), popped2);
+    try testing.expectEqual(@as(u32, 1), partial[0]);
+    try testing.expectEqual(@as(u32, 2), partial[1]);
+    try testing.expectEqual(@as(u32, 3), partial[2]);
+    try testing.expectEqual(@as(usize, 5), ring.count());
 }
 
 test "SpscRing producer/consumer threads observe every element in order" {

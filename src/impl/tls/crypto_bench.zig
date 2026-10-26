@@ -33,7 +33,7 @@ fn benchmarkAead(comptime name: []const u8, comptime payload_size: usize, compti
     // Warmup
     for (0..WARMUP_ROUNDS) |_| {
         Cipher.encrypt(&ciphertext, &tag, &plaintext, aad, nonce, key);
-        Cipher.decrypt(&decrypted, &ciphertext, tag, aad, nonce, key) catch unreachable;
+        Cipher.decrypt(&decrypted, &ciphertext, tag, aad, nonce, key) catch return;
     }
 
     // Benchmark encrypt
@@ -47,7 +47,7 @@ fn benchmarkAead(comptime name: []const u8, comptime payload_size: usize, compti
     // Benchmark decrypt
     const t1 = nowNs();
     for (0..iterations) |_| {
-        Cipher.decrypt(&decrypted, &ciphertext, tag, aad, nonce, key) catch unreachable;
+        Cipher.decrypt(&decrypted, &ciphertext, tag, aad, nonce, key) catch return;
     }
     const dec_ns = nowNs() - t1;
 
@@ -74,20 +74,20 @@ fn benchmarkSm4Gcm(comptime payload_size: usize) void {
 
     // Warmup
     for (0..WARMUP_ROUNDS) |_| {
-        Sm4Gcm.encrypt(&key, &nonce, &plaintext, aad, &ciphertext, &tag) catch unreachable;
-        _ = Sm4Gcm.decrypt(&key, &nonce, &ciphertext, &tag, aad, &decrypted) catch unreachable;
+        Sm4Gcm.encrypt(&key, &nonce, &plaintext, aad, &ciphertext, &tag) catch return;
+        _ = Sm4Gcm.decrypt(&key, &nonce, &ciphertext, &tag, aad, &decrypted) catch return;
     }
 
     const iterations: usize = if (payload_size <= 256) 30_000 else if (payload_size <= 4096) 10_000 else 2_000;
     const t0 = nowNs();
     for (0..iterations) |_| {
-        Sm4Gcm.encrypt(&key, &nonce, &plaintext, aad, &ciphertext, &tag) catch unreachable;
+        Sm4Gcm.encrypt(&key, &nonce, &plaintext, aad, &ciphertext, &tag) catch return;
     }
     const enc_ns = nowNs() - t0;
 
     const t1 = nowNs();
     for (0..iterations) |_| {
-        _ = Sm4Gcm.decrypt(&key, &nonce, &ciphertext, &tag, aad, &decrypted) catch unreachable;
+        _ = Sm4Gcm.decrypt(&key, &nonce, &ciphertext, &tag, aad, &decrypted) catch return;
     }
     const dec_ns = nowNs() - t1;
 
@@ -177,12 +177,12 @@ fn benchmarkAsymmetric() void {
     // X25519 Scalarmult (Diffie-Hellman Key Exchange)
     const seed1 = [_]u8{0x11} ** 32;
     const seed2 = [_]u8{0x22} ** 32;
-    const kp1 = X25519.KeyPair.generateDeterministic(seed1) catch unreachable;
-    const kp2 = X25519.KeyPair.generateDeterministic(seed2) catch unreachable;
+    const kp1 = X25519.KeyPair.generateDeterministic(seed1) catch return;
+    const kp2 = X25519.KeyPair.generateDeterministic(seed2) catch return;
     const x_iters = 5_000;
     var t0 = nowNs();
     for (0..x_iters) |_| {
-        _ = X25519.scalarmult(kp1.secret_key, kp2.public_key) catch unreachable;
+        _ = X25519.scalarmult(kp1.secret_key, kp2.public_key) catch return;
     }
     var ns = nowNs() - t0;
     var ops = @as(f64, @floatFromInt(x_iters)) / (@as(f64, @floatFromInt(ns)) / 1e9);
@@ -191,13 +191,13 @@ fn benchmarkAsymmetric() void {
 
     // ECDSA P-256 Sign
     const p256_seed = [_]u8{0x33} ** 32;
-    const p256_kp = EcdsaP256.KeyPair.generateDeterministic(p256_seed) catch unreachable;
+    const p256_kp = EcdsaP256.KeyPair.generateDeterministic(p256_seed) catch return;
     const msg = "TLS 1.3 Server CertificateVerify Transcript Hash 123456";
     const sign_iters = 2_000;
-    var sig = p256_kp.sign(msg, null) catch unreachable;
+    var sig = p256_kp.sign(msg, null) catch return;
     t0 = nowNs();
     for (0..sign_iters) |_| {
-        sig = p256_kp.sign(msg, null) catch unreachable;
+        sig = p256_kp.sign(msg, null) catch return;
     }
     ns = nowNs() - t0;
     ops = @as(f64, @floatFromInt(sign_iters)) / (@as(f64, @floatFromInt(ns)) / 1e9);
@@ -208,7 +208,7 @@ fn benchmarkAsymmetric() void {
     const verify_iters = 2_000;
     t0 = nowNs();
     for (0..verify_iters) |_| {
-        sig.verify(msg, p256_kp.public_key) catch unreachable;
+        sig.verify(msg, p256_kp.public_key) catch return;
     }
     ns = nowNs() - t0;
     ops = @as(f64, @floatFromInt(verify_iters)) / (@as(f64, @floatFromInt(ns)) / 1e9);

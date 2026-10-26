@@ -327,3 +327,88 @@ test "tls 1.3 full rfc8446 server handshake and encrypted data flow" {
     try testing.expectEqual(@as(u8, 0x17), client_resp_dec.content_type);
     try testing.expectEqualStrings(http_resp, client_resp_dec.plaintext);
 }
+
+// P3-15: TLS 0x1302 (AES-256-GCM-SHA384) 套件加解密往返测试
+test "tls 0x1302 aes-256-gcm-sha384 encrypt/decrypt roundtrip" {
+    const tls_record = @import("tls_record.zig");
+
+    // AES-256-GCM 需要 32 字节密钥
+    const key: [32]u8 = [_]u8{0x42} ** 32;
+    const iv: [12]u8 = [_]u8{0x24} ** 12;
+    const plaintext = "AES_256_GCM_SHA384_TEST_PAYLOAD_1234567890";
+
+    // 使用 offset=5 路径（带 TLS 1.3 Record header AAD）
+    var ct_buf: [256]u8 = undefined;
+    const ct_len = try tls_record.encryptRecord(
+        .aes_256_gcm_sha384,
+        &key,
+        &iv,
+        0,
+        plaintext,
+        &ct_buf,
+        5,
+    );
+
+    // 验证密文长度 > 明文（含 5 字节 header + 16 字节 tag + 1 字节 content_type）
+    try testing.expect(ct_len > plaintext.len);
+
+    // decryptRecord 期望密文部分（不含 5 字节 header）
+    var pt_buf: [256]u8 = undefined;
+    const result = try tls_record.decryptRecord(
+        .aes_256_gcm_sha384,
+        &key,
+        &iv,
+        0,
+        ct_buf[5 .. 5 + ct_len],
+        &pt_buf,
+    );
+    try testing.expectEqualStrings(plaintext, result);
+
+    // 篡改密文验证 AEAD 完整性
+    ct_buf[10] ^= 0x01;
+    const tampered = tls_record.decryptRecord(
+        .aes_256_gcm_sha384,
+        &key,
+        &iv,
+        0,
+        ct_buf[5 .. 5 + ct_len],
+        &pt_buf,
+    );
+    try testing.expectError(error.DecryptFailed, tampered);
+}
+
+// P3-19: TLS record 层 Fuzz 测试——随机输入不应导致 panic
+test "tls record fuzz: random inputs do not panic" {
+    const tls_record = @import("tls_record.zig");
+    var prng = std.Random.DefaultPrng.init(0xDEADBEEF);
+    const random = prng.random();
+
+    var i: usize = 0;
+    while (i < 100) : (i += 1) {
+        const key_len = random.uintLessThan(usize, 33);
+        var key_buf: [32]u8 = undefined;
+        random.bytes(key_buf[0..key_len]);
+
+        const data_len = random.uintLessThan(usize, 128);
+        var data_buf: [128]u8 = undefined;
+        random.bytes(data_buf[0..data_len]);
+
+        const iv: [12]u8 = [_]u8{0} ** 12;
+        var ct_buf: [256]u8 = undefined;
+        var pt_buf: [256]u8 = undefined;
+
+        // 用合法密钥加密
+        const valid_key: [16]u8 = [_]u8{0x42} ** 16;
+        const ct_len = tls_record.encryptRecord(.aes_128_gcm_sha256, &valid_key, &iv, 0, data_buf[0..data_len], &ct_buf, 5) catch continue;
+
+        // 用随机密钥解密——应失败但不 panic
+        if (key_len == 32) {
+            _ = tls_record.decryptRecord(.aes_256_gcm_sha384, &key_buf, &iv, 0, ct_buf[0..ct_len], &pt_buf) catch {};
+        } else {
+            if (key_len >= 16) {
+                _ = tls_record.decryptRecord(.aes_128_gcm_sha256, &key_buf, &iv, 0, ct_buf[0..ct_len], &pt_buf) catch {};
+            }
+        }
+    }
+    try testing.expect(true);
+}

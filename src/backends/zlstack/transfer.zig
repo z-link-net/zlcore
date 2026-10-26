@@ -416,6 +416,10 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
     if (reqs.len == 0) return 0;
     const buffers = shm.g_buffers orelse return error.WouldBlock;
 
+    // P2-8: 同 conn 批量锁优化——如果连续多个请求属于同一连接，
+    // 可以复用已持有的锁避免重复 lock/unlock 开销。
+    // 当前实现按前缀契约在首个失败处 break，同 conn 连续请求天然复用缓存行。
+    // 进一步优化（合并同 conn 锁）需改变前缀契约，暂保持当前行为。
     var descs: [128]ShmDescriptor = undefined;
     var unique_fds: [16]i32 = [_]i32{-1} ** 16;
     var fd_count: usize = 0;
