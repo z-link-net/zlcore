@@ -10,14 +10,14 @@ pub const Worker = struct {
     vtable: *const VTable,
 
     pub const VTable = struct {
-        init: *const fn (*anyopaque, usize, usize) anyerror!void,          // 初始化 Worker，指定 CPU ID 和容量
-        deinit: *const fn (*anyopaque) void,                                 // 销毁 Worker
-        run: *const fn (*anyopaque) anyerror!void,                          // 启动 Worker 的事件处理循环
-        stop: *const fn (*anyopaque) void,                                   // 停止 Worker
-        getEventLoop: *const fn (*anyopaque) event_loop.EventLoop,           // 获取 Worker 的事件循环
+        init: *const fn (*anyopaque, usize, usize) anyerror!void, // 初始化 Worker，指定 CPU ID 和容量
+        deinit: *const fn (*anyopaque) void, // 销毁 Worker
+        run: *const fn (*anyopaque) anyerror!void, // 启动 Worker 的事件处理循环
+        stop: *const fn (*anyopaque) void, // 停止 Worker
+        getEventLoop: *const fn (*anyopaque) event_loop.EventLoop, // 获取 Worker 的事件循环
         getBufferPool: *const fn (*anyopaque, bool) buffer_pool.BufferPool, // 获取 Worker 的缓冲池（rx=true 为接收池）
-        getTaskPool: *const fn (*anyopaque) task_pool.TaskPool,              // 获取 Worker 的任务池
-        getId: *const fn (*anyopaque) usize,                                 // 获取 Worker 的唯一标识
+        getTaskPool: *const fn (*anyopaque) task_pool.TaskPool, // 获取 Worker 的任务池
+        getId: *const fn (*anyopaque) usize, // 获取 Worker 的唯一标识
     };
 
     /// 初始化 Worker，绑定到指定 CPU 核心

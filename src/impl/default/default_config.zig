@@ -43,7 +43,8 @@ pub const DefaultConfig = struct {
 
     // 从文件加载配置（当前为占位实现）
     pub fn load(self: *DefaultConfig, path: []const u8) !void {
-        _ = self; _ = path;
+        _ = self;
+        _ = path;
         // Placeholder for TOML/JSON loading
     }
 
@@ -102,7 +103,8 @@ pub const DefaultConfig = struct {
 
     // vtable：保存配置
     fn vSave(ptr: *anyopaque, path: []const u8) anyerror!void {
-        _ = ptr; _ = path;
+        _ = ptr;
+        _ = path;
     }
 
     // vtable：获取配置值

@@ -35,7 +35,6 @@ pub const LoggerManager = struct {
         return self;
     }
 
-
     // 释放日志管理器，回收队列和自身内存
     pub fn deinit(self: *LoggerManager) void {
         self.allocator.free(self.queues);

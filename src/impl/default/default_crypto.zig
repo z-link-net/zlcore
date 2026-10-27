@@ -375,7 +375,7 @@ test "DefaultCrypto basic operations" {
     // 2. AEAD: aes_128_gcm, aes_256_gcm, chacha20_poly1305
     const plaintext = "Hello QUIC World!";
     const aad = "some associated data";
-    
+
     inline for (std.meta.tags(traits.AeadAlgorithm)) |algo| {
         const key_len: usize = switch (algo) {
             .aes_128_gcm => 16,

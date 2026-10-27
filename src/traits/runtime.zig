@@ -15,13 +15,13 @@ pub const Runtime = struct {
     vtable: *const VTable,
 
     pub const VTable = struct {
-        init: *const fn (*anyopaque, config.Config) anyerror!void,           // 初始化运行时，加载配置
-        deinit: *const fn (*anyopaque) void,                                  // 反初始化运行时，释放全部资源
-        start: *const fn (*anyopaque) anyerror!void,                         // 启动运行时，开始处理网络事件
-        stop: *const fn (*anyopaque) void,                                    // 停止运行时
-        getWorker: *const fn (*anyopaque, usize) ?worker.Worker,             // 获取指定 ID 的 Worker
-        getWorkerCount: *const fn (*anyopaque) usize,                         // 获取 Worker 总数
-        getConfig: *const fn (*anyopaque) config.Config,                      // 获取当前运行时的配置
+        init: *const fn (*anyopaque, config.Config) anyerror!void, // 初始化运行时，加载配置
+        deinit: *const fn (*anyopaque) void, // 反初始化运行时，释放全部资源
+        start: *const fn (*anyopaque) anyerror!void, // 启动运行时，开始处理网络事件
+        stop: *const fn (*anyopaque) void, // 停止运行时
+        getWorker: *const fn (*anyopaque, usize) ?worker.Worker, // 获取指定 ID 的 Worker
+        getWorkerCount: *const fn (*anyopaque) usize, // 获取 Worker 总数
+        getConfig: *const fn (*anyopaque) config.Config, // 获取当前运行时的配置
     };
 
     /// 使用指定配置初始化运行时
@@ -62,13 +62,13 @@ pub const Runtime = struct {
 
 /// 运行时构建器，采用 Builder 模式组装运行时配置和组件
 pub const RuntimeBuilder = struct {
-    allocator: std.mem.Allocator,                                          // 内存分配器
-    config: ?config.Config = null,                                          // 运行时配置
-    logger: ?@import("logger.zig").Logger = null,                           // 日志记录器
-    resource_limit: ?@import("resource_limit.zig").ResourceLimit = null,   // 资源限制器
-    metrics: ?@import("metrics.zig").Metrics = null,                        // 监控指标收集器
-    stack_type: StackType = .userspace,                                     // 协议栈类型，默认用户态
-    buildFn: ?*const fn (*RuntimeBuilder) anyerror!Runtime = null,          // 自定义构建函数
+    allocator: std.mem.Allocator, // 内存分配器
+    config: ?config.Config = null, // 运行时配置
+    logger: ?@import("logger.zig").Logger = null, // 日志记录器
+    resource_limit: ?@import("resource_limit.zig").ResourceLimit = null, // 资源限制器
+    metrics: ?@import("metrics.zig").Metrics = null, // 监控指标收集器
+    stack_type: StackType = .userspace, // 协议栈类型，默认用户态
+    buildFn: ?*const fn (*RuntimeBuilder) anyerror!Runtime = null, // 自定义构建函数
 
     /// 创建新的运行时构建器
     pub fn init(allocator: std.mem.Allocator) RuntimeBuilder {

@@ -401,3 +401,56 @@ pub fn recvUdpZc(handle: UdpHandle) !@import("../../traits/socket.zig").UdpDatag
 
     return error.WouldBlock;
 }
+
+// ==== P1-3 盲区确定性单测：UDP 热日志采样 / socket 引用计数生命周期 ====
+
+test "P1-3: sampleHotLog emits first occurrence then every 1024th" {
+    const testing = std.testing;
+    var ctr = std.atomic.Value(u64).init(0);
+    try testing.expect(sampleHotLog(&ctr)); // n == 0
+    var i: u64 = 1;
+    while (i < 1024) : (i += 1) {
+        try testing.expect(!sampleHotLog(&ctr));
+    }
+    try testing.expect(sampleHotLog(&ctr)); // n == 1024
+}
+
+test "P1-3: udp sock refcount lifecycle across cached acquire paths" {
+    const testing = std.testing;
+    const handle: UdpHandle = 777001;
+
+    // handle 0 一律不可得。
+    try testing.expectEqual(@as(?*UdpSocket, null), acquireSock(0));
+
+    const sock = try UdpSocket.create(handle, 4444);
+    {
+        udp_mutex.lock();
+        defer udp_mutex.unlock();
+        try udp_sockets.put(handle, sock);
+    }
+
+    // 慢路径回填无锁缓存（refs 2），再取走快路径（refs 3）。
+    const a = acquireSock(handle) orelse return error.TestUnexpectedResult;
+    const b = acquireSock(handle) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(a, b);
+    try testing.expectEqual(@as(u32, 3), sock.refs.load(.acquire));
+    releaseSock(a);
+    releaseSock(b);
+    try testing.expectEqual(@as(u32, 1), sock.refs.load(.acquire));
+
+    // 从 map 摘除 + 置 closed：快路径被状态双检拦截，慢路径 map miss → 不可再获取。
+    {
+        udp_mutex.lock();
+        defer udp_mutex.unlock();
+        _ = udp_sockets.remove(handle);
+    }
+    sock.state.store(@intFromEnum(conn.ConnState.closed), .release);
+    try testing.expectEqual(@as(?*UdpSocket, null), acquireSock(handle));
+    try testing.expectEqual(@as(u32, 1), sock.refs.load(.acquire));
+
+    // 必须先失效缓存条目再释放最后一份引用，否则缓存悬挂已释放指针。
+    const idx = udpCacheIdx(handle);
+    g_udp_cache[idx].handle.store(0, .release);
+    g_udp_cache[idx].sock.store(0, .monotonic);
+    releaseSock(sock);
+}

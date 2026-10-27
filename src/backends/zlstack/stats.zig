@@ -69,6 +69,10 @@ pub const SocketStageSnapshot = struct {
     ipc_tx_push_fail: u64,
     ipc_tx_eventfd: u64,
     ipc_rx_pop: u64,
+    /// 主 UDS 因 daemon 断开而关闭的次数（session_lost 终态触发）。
+    ipc_session_lost: u64,
+    /// worker 注销本地侧调用次数（与 registerWorker 对账用）。
+    worker_unregister_calls: u64,
 };
 
 pub var g_poll_calls: std.atomic.Value(u64) = .{ .raw = 0 };
@@ -102,6 +106,8 @@ pub var g_ipc_close_lost: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var g_tx_truncated: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var g_tx_partial_writes: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var g_pending_rx_mismatch: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var g_ipc_session_lost: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var g_worker_unregister_calls: std.atomic.Value(u64) = .{ .raw = 0 };
 
 pub var ipc_send_calls: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var ipc_send_badfd: std.atomic.Value(u64) = .{ .raw = 0 };
@@ -171,6 +177,8 @@ pub fn getSocketStageSnapshot() SocketStageSnapshot {
         .ipc_tx_push_fail = ipc_tx_push_fail.load(.monotonic),
         .ipc_tx_eventfd = ipc_tx_eventfd_write.load(.monotonic),
         .ipc_rx_pop = ipc_rx_pop_count.load(.monotonic),
+        .ipc_session_lost = g_ipc_session_lost.load(.monotonic),
+        .worker_unregister_calls = g_worker_unregister_calls.load(.monotonic),
     };
 }
 

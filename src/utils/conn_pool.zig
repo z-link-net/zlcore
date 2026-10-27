@@ -16,7 +16,7 @@ pub fn TcpConnPool(comptime T: type) type {
     return struct {
         const Self = @This();
         const C = TcpConn(T);
-        
+
         conns: []C,
         free_stack: []usize,
         free_top: usize,
@@ -58,7 +58,7 @@ pub fn TcpConnPool(comptime T: type) type {
             const bytes_offset = addr - base;
             if (bytes_offset >= self.conns.len * @sizeOf(C)) return;
             if (bytes_offset % @sizeOf(C) != 0) return;
-            
+
             const idx = bytes_offset / @sizeOf(C);
             if (self.free_top >= self.free_stack.len) return;
 
@@ -68,7 +68,7 @@ pub fn TcpConnPool(comptime T: type) type {
             for (self.free_stack[0..self.free_top]) |existing| {
                 if (existing == idx) return;
             }
-            
+
             self.free_stack[self.free_top] = idx;
             self.free_top += 1;
         }

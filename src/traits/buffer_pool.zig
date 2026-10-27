@@ -7,11 +7,11 @@ pub const BufferPool = struct {
     vtable: *const VTable,
 
     pub const VTable = struct {
-        init: *const fn (*anyopaque, usize, usize) void,      // 初始化缓冲区池，指定缓冲区大小和池容量
-        deinit: *const fn (*anyopaque) void,                    // 销毁缓冲区池，释放所有缓冲区内存
-        acquire: *const fn (*anyopaque) ?[]u8,                 // 从池中获取一个缓冲区，池空时返回 null
-        release: *const fn (*anyopaque, []u8) void,            // 将缓冲区归还到池中
-        getStats: *const fn (*anyopaque) BufferPoolStats,      // 获取缓冲区池的统计信息
+        init: *const fn (*anyopaque, usize, usize) void, // 初始化缓冲区池，指定缓冲区大小和池容量
+        deinit: *const fn (*anyopaque) void, // 销毁缓冲区池，释放所有缓冲区内存
+        acquire: *const fn (*anyopaque) ?[]u8, // 从池中获取一个缓冲区，池空时返回 null
+        release: *const fn (*anyopaque, []u8) void, // 将缓冲区归还到池中
+        getStats: *const fn (*anyopaque) BufferPoolStats, // 获取缓冲区池的统计信息
     };
 
     /// 初始化缓冲区池
@@ -42,15 +42,15 @@ pub const BufferPool = struct {
     /// 编译时检查类型 T 是否符合缓冲区池接口
     pub fn isBufferPool(comptime T: type) bool {
         return @hasDecl(T, "acquire") and
-               @hasDecl(T, "release") and
-               @hasDecl(T, "getStats");
+            @hasDecl(T, "release") and
+            @hasDecl(T, "getStats");
     }
 };
 
 /// 缓冲区池统计信息
 pub const BufferPoolStats = struct {
-    total_buffers: usize,    // 缓冲区总数
-    free_buffers: usize,     // 空闲缓冲区数量
-    used_buffers: usize,     // 已使用缓冲区数量
-    hit_rate: f32,           // 缓冲区获取命中率
+    total_buffers: usize, // 缓冲区总数
+    free_buffers: usize, // 空闲缓冲区数量
+    used_buffers: usize, // 已使用缓冲区数量
+    hit_rate: f32, // 缓冲区获取命中率
 };

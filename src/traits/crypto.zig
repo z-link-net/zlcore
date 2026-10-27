@@ -7,31 +7,31 @@ pub const Crypto = struct {
     vtable: *const VTable,
 
     pub const VTable = struct {
-        init: *const fn (*anyopaque) anyerror!void,                  // 初始化加密模块
-        deinit: *const fn (*anyopaque) void,                         // 反初始化加密模块，清理敏感数据
+        init: *const fn (*anyopaque) anyerror!void, // 初始化加密模块
+        deinit: *const fn (*anyopaque) void, // 反初始化加密模块，清理敏感数据
 
-        aeadInit: *const fn (*anyopaque, AeadAlgorithm, []const u8, []const u8) anyerror!*AeadContext,    // 初始化 AEAD 加密上下文
+        aeadInit: *const fn (*anyopaque, AeadAlgorithm, []const u8, []const u8) anyerror!*AeadContext, // 初始化 AEAD 加密上下文
         aeadEncrypt: *const fn (*anyopaque, *AeadContext, []u8, []const u8, []const u8, []const u8) anyerror!usize, // AEAD 加密
         aeadDecrypt: *const fn (*anyopaque, *AeadContext, []u8, []const u8, []const u8, []const u8) anyerror!usize, // AEAD 解密
-        aeadDeinit: *const fn (*anyopaque, *AeadContext) void,       // 销毁 AEAD 上下文
+        aeadDeinit: *const fn (*anyopaque, *AeadContext) void, // 销毁 AEAD 上下文
 
-        hashInit: *const fn (*anyopaque, HashAlgorithm) anyerror!*HashContext,   // 初始化哈希上下文
-        hashUpdate: *const fn (*anyopaque, *HashContext, []const u8) void,       // 更新哈希输入数据
-        hashFinal: *const fn (*anyopaque, *HashContext, []u8) anyerror!usize,    // 完成哈希计算，输出摘要
-        hashDeinit: *const fn (*anyopaque, *HashContext) void,       // 销毁哈希上下文
+        hashInit: *const fn (*anyopaque, HashAlgorithm) anyerror!*HashContext, // 初始化哈希上下文
+        hashUpdate: *const fn (*anyopaque, *HashContext, []const u8) void, // 更新哈希输入数据
+        hashFinal: *const fn (*anyopaque, *HashContext, []u8) anyerror!usize, // 完成哈希计算，输出摘要
+        hashDeinit: *const fn (*anyopaque, *HashContext) void, // 销毁哈希上下文
 
         hmacInit: *const fn (*anyopaque, HashAlgorithm, []const u8) anyerror!*HmacContext, // 初始化 HMAC 上下文
-        hmacUpdate: *const fn (*anyopaque, *HmacContext, []const u8) void,                 // 更新 HMAC 输入数据
-        hmacFinal: *const fn (*anyopaque, *HmacContext, []u8) anyerror!usize,              // 完成 HMAC 计算
-        hmacDeinit: *const fn (*anyopaque, *HmacContext) void,       // 销毁 HMAC 上下文
+        hmacUpdate: *const fn (*anyopaque, *HmacContext, []const u8) void, // 更新 HMAC 输入数据
+        hmacFinal: *const fn (*anyopaque, *HmacContext, []u8) anyerror!usize, // 完成 HMAC 计算
+        hmacDeinit: *const fn (*anyopaque, *HmacContext) void, // 销毁 HMAC 上下文
 
         hkdfExtract: *const fn (*anyopaque, HashAlgorithm, []u8, []const u8, []const u8) anyerror!usize, // HKDF 提取阶段
         hkdfExpand: *const fn (*anyopaque, HashAlgorithm, []u8, []const u8, []const u8, usize) anyerror!usize, // HKDF 扩展阶段
 
-        keyExchangeGenerate: *const fn (*anyopaque, KeyExchangeAlgorithm, []u8, []u8) anyerror!void,     // 生成密钥交换密钥对
+        keyExchangeGenerate: *const fn (*anyopaque, KeyExchangeAlgorithm, []u8, []u8) anyerror!void, // 生成密钥交换密钥对
         keyExchangeCompute: *const fn (*anyopaque, KeyExchangeAlgorithm, []u8, []const u8, []const u8) anyerror!usize, // 计算共享密钥
 
-        randomBytes: *const fn (*anyopaque, []u8) void,              // 生成密码学安全的随机字节
+        randomBytes: *const fn (*anyopaque, []u8) void, // 生成密码学安全的随机字节
     };
 
     /// 初始化加密模块

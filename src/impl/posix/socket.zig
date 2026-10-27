@@ -266,19 +266,36 @@ pub fn registerWorker(config: WorkerConfig) !u32 {
 }
 
 // 等待指定数量的 Worker 完成注册
+/// Zig 0.16 移除了 std.time 的 milli 系列时钟 API，本地单调毫秒时钟走
+/// clock_gettime（与 zlcore 其余模块同款口径；MONOTONIC 免疫墙钟跳变，适合做 deadline）。
+fn nowMsMonotonic() i64 {
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
+}
+
 pub fn waitForWorkerCount(n: usize) void {
     const target: u32 = @intCast(n);
+    // P0-fix: 有界等待。worker 注册失败时计数永不到达 n，原实现无超时 futex
+    // 会让调用线程永久休眠。每次 futex WAIT 带 100ms 超时，整体 10s 预算，
+    // 超时打 err 日志后返回，由调用方决定后续动作。
+    const deadline = nowMsMonotonic() + 10_000;
     while (registered_worker_count.load(.acquire) < target) {
         const current = registered_worker_count.load(.acquire);
         if (current >= target) break;
+        const ts = std.os.linux.timespec{ .sec = 0, .nsec = 100_000_000 };
         _ = std.os.linux.futex(
             @ptrCast(&registered_worker_count),
             .{ .cmd = .WAIT, .private = true },
             current,
-            .{ .timeout = null },
+            .{ .timeout = &ts },
             null,
             0,
         );
+        if (nowMsMonotonic() > deadline) {
+            std.log.err("posix waitForWorkerCount: timed out after 10s (target={d} current={d})", .{ target, current });
+            return;
+        }
     }
 }
 
@@ -296,9 +313,9 @@ pub fn unregisterWorker(queue_id: u32) void {
         for (reg.worker_epfds.items, 0..) |w_epfd, idx| {
             if (w_epfd == epfd) {
                 // P3-13: 使用 orderedRemove 保持 worker_epfds 顺序（可诊断性优先）。
-        // swapRemove 虽 O(1) 但打乱顺序，导致日志中 worker 编号跳跃。
-        // worker_epfds 列表通常很短（< CPU 核数），O(n) 开销可忽略。
-        _ = reg.worker_epfds.orderedRemove(idx);
+                // swapRemove 虽 O(1) 但打乱顺序，导致日志中 worker 编号跳跃。
+                // worker_epfds 列表通常很短（< CPU 核数），O(n) 开销可忽略。
+                _ = reg.worker_epfds.orderedRemove(idx);
                 break;
             }
         }
@@ -310,12 +327,18 @@ fn createListenerSocket(port: u16, reuseport: bool) !std.posix.fd_t {
     // 优先尝试 IPv6 双栈 socket (IPV6_V6ONLY = 0)，可同时监听 IPv4 与 IPv6
     if (sys_socket(std.posix.AF.INET6, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC, 0)) |fd| {
         errdefer sys_close(fd);
-        _ = std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, &std.mem.toBytes(@as(c_int, 1))) catch { swallowed.note(.sockopt); };
+        _ = std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, &std.mem.toBytes(@as(c_int, 1))) catch {
+            swallowed.note(.sockopt);
+        };
         if (reuseport) {
-            _ = std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEPORT, &std.mem.toBytes(@as(c_int, 1))) catch { swallowed.note(.sockopt); };
+            _ = std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEPORT, &std.mem.toBytes(@as(c_int, 1))) catch {
+                swallowed.note(.sockopt);
+            };
         }
         // 关闭 IPV6_V6ONLY，允许同时接收 IPv4-mapped 流量
-        _ = std.posix.setsockopt(fd, std.posix.IPPROTO.IPV6, std.posix.IPV6.V6ONLY, &std.mem.toBytes(@as(c_int, 0))) catch { swallowed.note(.sockopt); };
+        _ = std.posix.setsockopt(fd, std.posix.IPPROTO.IPV6, std.posix.IPV6.V6ONLY, &std.mem.toBytes(@as(c_int, 0))) catch {
+            swallowed.note(.sockopt);
+        };
 
         var sin6 = std.posix.sockaddr.in6{
             .family = std.posix.AF.INET6,
@@ -417,6 +440,12 @@ pub fn accept(listener_id: u64) !u64 {
     var addr_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
     const conn_fd = try sys_accept(l_fd, &addr, &addr_len, std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC);
     errdefer sys_close(conn_fd);
+
+    // 尽力而为关闭 Nagle：posix 路径与用户态栈的时延口径保持一致（keep-alive
+    // 小响应场景避免 40ms 级停顿）；失败仅计入 sockopt 吞错计数，不阻塞 accept。
+    std.posix.setsockopt(conn_fd, std.os.linux.SOL.SOCKET, std.os.linux.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch {
+        swallowed.note(.sockopt);
+    };
 
     if (tl_epoll_fd != -1) {
         var ev = std.os.linux.epoll_event{
@@ -925,7 +954,9 @@ pub fn udpOpen(local_port: u16) !UdpHandle {
             .data = connEventData(fd),
         };
         // UDP fd 注册进本 worker epoll 失败会使其事件永久不可达，必须留痕。
-        sys_epoll_ctl(tl_epoll_fd, std.os.linux.EPOLL.CTL_ADD, fd, &ev) catch { swallowed.note(.epoll_register); };
+        sys_epoll_ctl(tl_epoll_fd, std.os.linux.EPOLL.CTL_ADD, fd, &ev) catch {
+            swallowed.note(.epoll_register);
+        };
     }
 
     return HandleCodec.encodePosixFd(fd);
@@ -1038,7 +1069,6 @@ pub fn globalStageStats() *StageStats {
 pub fn getXdpDebugInfo() ?anyopaque {
     return null;
 }
-
 
 comptime {
     if (!socket_traits.isSocketApi(@This())) {

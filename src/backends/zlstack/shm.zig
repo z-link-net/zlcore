@@ -300,6 +300,41 @@ pub fn txPush(desc: ShmDescriptor) bool {
     return txPushWithStatus(desc).ok;
 }
 
+/// P0-fix: 把调用线程本地 Magazine 持有的 buffer 全部归还全局 free_stack。
+/// 调用时机：worker 注销 / IPC 会话拆除等线程收尾路径。Magazine 内 buffer 的
+/// ref_count 恒为 1，对全局水位统计与其他线程不可见，不回收即永久丢失。
+/// 返回实际归还数量。
+pub fn shmDrainLocalMagazine() usize {
+    const header = g_pool_header orelse return 0;
+    const free_stack = g_free_stack orelse return 0;
+    const ref_counts = g_ref_counts orelse return 0;
+    if (tl_magazine.count == 0) return 0;
+
+    while (header.alloc_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
+    }
+    defer header.alloc_lock.store(false, .release);
+
+    var drained: usize = 0;
+    while (tl_magazine.count > 0) {
+        tl_magazine.count -= 1;
+        const idx = tl_magazine.buffers[tl_magazine.count];
+        if (idx == 0 or idx >= header.buffer_count) continue;
+        ref_counts[idx].store(0, .release);
+        if (header.free_stack_top < header.buffer_count - 1) {
+            free_stack[header.free_stack_top] = idx;
+            header.free_stack_top += 1;
+            drained += 1;
+        }
+    }
+    return drained;
+}
+
+/// 当前线程 Magazine 持有量（测试/诊断用）。
+pub fn localMagazineCount() usize {
+    return tl_magazine.count;
+}
+
 // ==========================================================================
 // P0-TASK15 2026-09-09: 直接 UMEM Chunk Lending（app 侧）
 //
@@ -814,4 +849,121 @@ pub fn poolClosePushBatch(conn_ids: []const u64) usize {
             return to_push;
         }
     }
+}
+
+// ==== P1-3 盲区确定性单测：合成池上的 Magazine 对账 / 水位门禁 / need_wakeup 协议 ====
+
+test "P1-3: shm magazine alloc release drain accounting with synthetic pool" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    const saved_header = g_pool_header;
+    const saved_free_stack = g_free_stack;
+    const saved_ref_counts = g_ref_counts;
+    const saved_buffers = g_buffers;
+    const saved_buffer_size = g_buffer_size;
+    const saved_buffer_count = g_buffer_count;
+
+    const header = try allocator.create(ShmPoolHeader);
+    const free_stack = try allocator.alloc(u32, 64);
+    const ref_counts = try allocator.alloc(std.atomic.Value(u32), 64);
+    const buffers = try allocator.alloc(u8, 64 * 512);
+    var completed = false;
+    defer {
+        if (!completed) _ = shmDrainLocalMagazine();
+        g_pool_header = saved_header;
+        g_free_stack = saved_free_stack;
+        g_ref_counts = saved_ref_counts;
+        g_buffers = saved_buffers;
+        g_buffer_size = saved_buffer_size;
+        g_buffer_count = saved_buffer_count;
+        allocator.destroy(header);
+        allocator.free(free_stack);
+        allocator.free(ref_counts);
+        allocator.free(buffers);
+    }
+
+    header.* = std.mem.zeroes(ShmPoolHeader);
+    header.buffer_count = 64;
+    header.buffer_size = 512;
+    header.ring_capacity = 16;
+    header.ring_mask = 15;
+    for (ref_counts) |*rc| rc.* = std.atomic.Value(u32).init(0);
+    // 全局空闲栈装填 1..63（0 保留为非法索引）。
+    var i: usize = 1;
+    while (i < 64) : (i += 1) {
+        free_stack[i - 1] = @intCast(i);
+    }
+    header.free_stack_top = 63;
+    @memset(buffers, 0);
+
+    g_pool_header = header;
+    g_free_stack = free_stack.ptr;
+    g_ref_counts = ref_counts.ptr;
+    g_buffers = buffers.ptr;
+    g_buffer_size = 512;
+    g_buffer_count = 64;
+
+    // 规范化线程 Magazine（干净测试线程应为空；非空也先清回本 fixture 池）。
+    _ = shmDrainLocalMagazine();
+    try testing.expectEqual(@as(usize, 0), localMagazineCount());
+
+    // 批量预充：首次分配一次性从全局栈取 MAGAZINE_BATCH_REFILL=32 进 Magazine。
+    var allocated: [5]u32 = undefined;
+    var seen = [_]bool{false} ** 64;
+    for (0..5) |k| {
+        const idx = shmAllocBuffer() orelse return error.TestUnexpectedResult;
+        allocated[k] = idx;
+        try testing.expect(idx > 0 and idx < 64);
+        try testing.expect(!seen[idx]);
+        seen[idx] = true;
+        try testing.expectEqual(@as(u32, 1), ref_counts[idx].load(.acquire));
+    }
+    try testing.expectEqual(@as(usize, 27), localMagazineCount());
+    try testing.expectEqual(@as(u32, 31), header.free_stack_top);
+
+    // 释放走快速路径回 Magazine：不触碰全局栈顶、ref 维持 1。
+    for (allocated) |idx| shmReleaseBuffer(idx);
+    try testing.expectEqual(@as(usize, 32), localMagazineCount());
+    try testing.expectEqual(@as(u32, 31), header.free_stack_top);
+
+    // P0-6 退出回收接口：Magazine 全部归还全局，引用计数清零。
+    try testing.expectEqual(@as(usize, 32), shmDrainLocalMagazine());
+    try testing.expectEqual(@as(usize, 0), localMagazineCount());
+    try testing.expectEqual(@as(u32, 63), header.free_stack_top);
+    for (allocated) |idx| {
+        try testing.expectEqual(@as(u32, 0), ref_counts[idx].load(.acquire));
+    }
+
+    // 水位门禁：剩余 5 ≤ 15% 预留(9) 时 allow_critical=false 拒绝，true 仍放行。
+    header.free_stack_top = 5;
+    try testing.expectEqual(@as(?u32, null), shmAllocBufferWithWatermark(false));
+    const crit = shmAllocBufferWithWatermark(true) orelse return error.TestUnexpectedResult;
+    try testing.expect(crit > 0 and crit < 64);
+    shmReleaseBuffer(crit);
+    _ = shmDrainLocalMagazine();
+
+    // Buffer 切片视图与越界防护。
+    const slice = shmGetBufferSlice(3) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 512), slice.len);
+    slice[0] = 0xAB;
+    try testing.expectEqual(@as(u8, 0xAB), buffers[3 * 512]);
+    try testing.expectEqual(@as(?[]u8, null), shmGetBufferSlice(64));
+
+    // need_wakeup 睡眠计数协议。
+    try testing.expect(!appIsSleeping());
+    markAppSleeping();
+    markAppSleeping();
+    try testing.expect(appIsSleeping());
+    try testing.expectEqual(@as(u32, 2), header.app_sleeping_count.load(.acquire));
+    clearAppSleeping();
+    clearAppSleeping();
+    try testing.expect(!appIsSleeping());
+
+    // RX 环双检。
+    try testing.expect(!rxRingHasPending());
+    header.rx_write_index.store(1, .release);
+    try testing.expect(rxRingHasPending());
+
+    completed = true;
 }

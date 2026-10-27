@@ -108,7 +108,8 @@ pub const KernelEventLoop = struct {
 
     // vtable：初始化事件循环
     fn vInit(ptr: *anyopaque, cpu_id: usize) anyerror!void {
-        _ = ptr; _ = cpu_id;
+        _ = ptr;
+        _ = cpu_id;
     }
 
     // vtable：销毁事件循环
@@ -129,6 +130,7 @@ pub const KernelEventLoop = struct {
 
     // vtable：投递事件（当前为空操作）
     fn vPost(ptr: *anyopaque, event: traits.Event) void {
-        _ = ptr; _ = event;
+        _ = ptr;
+        _ = event;
     }
 };

@@ -8,16 +8,16 @@ pub const Tls = struct {
     vtable: *const VTable,
 
     pub const VTable = struct {
-        init: *const fn (*anyopaque, TlsConfig) anyerror!void,  // 初始化 TLS 模块，加载配置
-        deinit: *const fn (*anyopaque) void,                     // 销毁 TLS 模块
+        init: *const fn (*anyopaque, TlsConfig) anyerror!void, // 初始化 TLS 模块，加载配置
+        deinit: *const fn (*anyopaque) void, // 销毁 TLS 模块
 
-        newServer: *const fn (*anyopaque) anyerror!TlsServer,   // 创建新的 TLS 服务端实例
+        newServer: *const fn (*anyopaque) anyerror!TlsServer, // 创建新的 TLS 服务端实例
 
-        newClient: *const fn (*anyopaque) anyerror!TlsClient,   // 创建新的 TLS 客户端实例
+        newClient: *const fn (*anyopaque) anyerror!TlsClient, // 创建新的 TLS 客户端实例
 
-        getSession: *const fn (*anyopaque, []const u8) ?*TlsSession,  // 根据会话 ID 获取缓存的 TLS 会话
-        saveSession: *const fn (*anyopaque, *TlsSession) void,        // 保存 TLS 会话到缓存
-        clearSessions: *const fn (*anyopaque) void,             // 清除所有缓存的 TLS 会话
+        getSession: *const fn (*anyopaque, []const u8) ?*TlsSession, // 根据会话 ID 获取缓存的 TLS 会话
+        saveSession: *const fn (*anyopaque, *TlsSession) void, // 保存 TLS 会话到缓存
+        clearSessions: *const fn (*anyopaque) void, // 清除所有缓存的 TLS 会话
     };
 
     /// 使用指定配置初始化 TLS 模块
@@ -55,14 +55,14 @@ pub const Tls = struct {
 pub const TlsConfig = struct {
     crypto: crypto.Crypto,
 
-    cert_file: ?[]const u8 = null,                  // 服务端证书文件路径
-    key_file: ?[]const u8 = null,                   // 私钥文件路径
-    ca_file: ?[]const u8 = null,                    // CA 证书文件路径
+    cert_file: ?[]const u8 = null, // 服务端证书文件路径
+    key_file: ?[]const u8 = null, // 私钥文件路径
+    ca_file: ?[]const u8 = null, // CA 证书文件路径
 
-    min_version: TlsVersion = .tls_1_3,             // 最低 TLS 版本
-    max_version: TlsVersion = .tls_1_3,             // 最高 TLS 版本
+    min_version: TlsVersion = .tls_1_3, // 最低 TLS 版本
+    max_version: TlsVersion = .tls_1_3, // 最高 TLS 版本
 
-    cipher_suites: []const CipherSuite = &.{        // 支持的加密套件列表
+    cipher_suites: []const CipherSuite = &.{ // 支持的加密套件列表
         .tls_aes_128_gcm_sha256,
         .tls_aes_256_gcm_sha384,
         .tls_chacha20_poly1305_sha256,
@@ -70,13 +70,13 @@ pub const TlsConfig = struct {
         .tls_mlkem768_x25519_sha256,
     },
 
-    alpn_protocols: ?[]const []const u8 = null,     // ALPN 协议列表
+    alpn_protocols: ?[]const []const u8 = null, // ALPN 协议列表
 
-    session_timeout: u32 = 86400,                   // 会话超时时间（秒），默认 24 小时
-    max_sessions: usize = 10000,                    // 最大会话缓存数量
+    session_timeout: u32 = 86400, // 会话超时时间（秒），默认 24 小时
+    max_sessions: usize = 10000, // 最大会话缓存数量
 
-    enable_0rtt: bool = false,                      // 是否启用 0-RTT 快速握手
-    max_early_data: u32 = 0,                        // 最大早期数据大小
+    enable_0rtt: bool = false, // 是否启用 0-RTT 快速握手
+    max_early_data: u32 = 0, // 最大早期数据大小
 };
 
 /// TLS 协议版本
@@ -102,12 +102,12 @@ pub const TlsServer = struct {
     vtable: *const ServerVTable,
 
     pub const ServerVTable = struct {
-        handshake: *const fn (*anyopaque, []const u8, []u8) anyerror!HandshakeResult,  // 执行 TLS 握手
-        read: *const fn (*anyopaque, []u8) anyerror!usize,                              // 从 TLS 连接读取解密数据
-        write: *const fn (*anyopaque, []const u8) anyerror!usize,                       // 向 TLS 连接写入加密数据
-        close: *const fn (*anyopaque) void,                                             // 关闭 TLS 连接
-        getPeerCertificate: *const fn (*anyopaque) ?Certificate,                        // 获取对端证书
-        getNegotiatedCipherSuite: *const fn (*anyopaque) CipherSuite,                   // 获取协商后的加密套件
+        handshake: *const fn (*anyopaque, []const u8, []u8) anyerror!HandshakeResult, // 执行 TLS 握手
+        read: *const fn (*anyopaque, []u8) anyerror!usize, // 从 TLS 连接读取解密数据
+        write: *const fn (*anyopaque, []const u8) anyerror!usize, // 向 TLS 连接写入加密数据
+        close: *const fn (*anyopaque) void, // 关闭 TLS 连接
+        getPeerCertificate: *const fn (*anyopaque) ?Certificate, // 获取对端证书
+        getNegotiatedCipherSuite: *const fn (*anyopaque) CipherSuite, // 获取协商后的加密套件
     };
 
     /// 执行服务端 TLS 握手
@@ -148,12 +148,12 @@ pub const TlsClient = struct {
 
     pub const ClientVTable = struct {
         connect: *const fn (*anyopaque, []const u8, u16, []u8) anyerror!HandshakeResult, // 发起 TLS 连接握手
-        read: *const fn (*anyopaque, []u8) anyerror!usize,                                // 从 TLS 连接读取解密数据
-        write: *const fn (*anyopaque, []const u8) anyerror!usize,                         // 向 TLS 连接写入加密数据
-        close: *const fn (*anyopaque) void,                                               // 关闭 TLS 连接
-        getPeerCertificate: *const fn (*anyopaque) ?Certificate,                          // 获取服务端证书
-        getNegotiatedCipherSuite: *const fn (*anyopaque) CipherSuite,                     // 获取协商后的加密套件
-        getSession: *const fn (*anyopaque) ?*TlsSession,                                  // 获取当前 TLS 会话
+        read: *const fn (*anyopaque, []u8) anyerror!usize, // 从 TLS 连接读取解密数据
+        write: *const fn (*anyopaque, []const u8) anyerror!usize, // 向 TLS 连接写入加密数据
+        close: *const fn (*anyopaque) void, // 关闭 TLS 连接
+        getPeerCertificate: *const fn (*anyopaque) ?Certificate, // 获取服务端证书
+        getNegotiatedCipherSuite: *const fn (*anyopaque) CipherSuite, // 获取协商后的加密套件
+        getSession: *const fn (*anyopaque) ?*TlsSession, // 获取当前 TLS 会话
     };
 
     /// 连接到远程 TLS 服务端
@@ -194,18 +194,18 @@ pub const TlsClient = struct {
 
 /// TLS 握手结果，可能是已完成、需要继续读/写或发生错误
 pub const HandshakeResult = union(enum) {
-    completed,               // 握手完成
-    need_read: usize,        // 需要读取更多数据
-    need_write: usize,       // 需要写入数据
-    err: anyerror,           // 握手出错
+    completed, // 握手完成
+    need_read: usize, // 需要读取更多数据
+    need_write: usize, // 需要写入数据
+    err: anyerror, // 握手出错
 };
 
 /// 证书信息，包含主题、颁发者、有效期
 pub const Certificate = struct {
-    subject: []const u8,     // 证书主题（Common Name）
-    issuer: []const u8,      // 证书颁发者
-    not_before: i64,         // 证书生效时间
-    not_after: i64,          // 证书过期时间
+    subject: []const u8, // 证书主题（Common Name）
+    issuer: []const u8, // 证书颁发者
+    not_before: i64, // 证书生效时间
+    not_after: i64, // 证书过期时间
 };
 
 /// TLS 会话（不透明类型）

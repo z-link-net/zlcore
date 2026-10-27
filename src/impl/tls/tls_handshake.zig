@@ -278,6 +278,11 @@ pub const DEFAULT_CERT_DER: [385]u8 = .{
     0xe1,
 };
 
+/// 内置自签证书到期时刻（2027-10-07 12:38:45 UTC 的 Unix 时间戳）。
+/// 单一真源：default() 运行时检查与 CI 到期预警门禁测试（文件末尾）共同引用；
+/// 换证时必须同步更新 DEFAULT_KEY_SCALAR / DEFAULT_CERT_DER / 本常量。
+pub const DEFAULT_CERT_EXPIRY_TS: i64 = 1812896325;
+
 /// 服务端 X.509 证书与 ECDSA 签名密钥对
 pub const CertificateCredentials = struct {
     cert_der: []const u8,
@@ -290,8 +295,7 @@ pub const CertificateCredentials = struct {
         var ts: std.os.linux.timespec = undefined;
         _ = std.os.linux.clock_gettime(.REALTIME, &ts);
         const now_ts: i64 = @as(i64, @intCast(ts.sec));
-        // 2027-10-07 12:38:45 UTC 的 Unix 时间戳
-        const expiry_ts: i64 = 1812896325;
+        const expiry_ts: i64 = DEFAULT_CERT_EXPIRY_TS;
         if (now_ts > expiry_ts) {
             // P3-14: Release 模式下 fail-closed，禁止使用过期证书继续握手。
             // Debug 模式仅 warn，便于开发测试环境使用内置证书。
@@ -592,32 +596,32 @@ fn extractKeyShare(keys: *HandshakeKeys, extensions: []const u8) void {
                 const alpn_list_len = std.mem.readInt(u16, ext_data[0..2][0..2], .big);
                 var a_pos: usize = 2;
                 const limit = @min(ext_data.len, 2 + alpn_list_len);
-                    var found_h2 = false;
-                    var found_h3 = false;
-                    var found_http11 = false;
-                    while (a_pos < limit) {
-                        const proto_len = ext_data[a_pos];
-                        a_pos += 1;
-                        if (a_pos + proto_len > limit) break;
-                        const proto = ext_data[a_pos .. a_pos + proto_len];
-                        if (std.mem.eql(u8, proto, "h2")) {
-                            found_h2 = true;
-                        } else if (std.mem.eql(u8, proto, "h3")) {
-                            found_h3 = true;
-                        } else if (std.mem.eql(u8, proto, "http/1.1")) {
-                            found_http11 = true;
-                        }
-                        a_pos += proto_len;
+                var found_h2 = false;
+                var found_h3 = false;
+                var found_http11 = false;
+                while (a_pos < limit) {
+                    const proto_len = ext_data[a_pos];
+                    a_pos += 1;
+                    if (a_pos + proto_len > limit) break;
+                    const proto = ext_data[a_pos .. a_pos + proto_len];
+                    if (std.mem.eql(u8, proto, "h2")) {
+                        found_h2 = true;
+                    } else if (std.mem.eql(u8, proto, "h3")) {
+                        found_h3 = true;
+                    } else if (std.mem.eql(u8, proto, "http/1.1")) {
+                        found_http11 = true;
                     }
-                    if (found_h2) {
-                        keys.negotiated_alpn = .h2;
-                    } else if (found_h3) {
-                        keys.negotiated_alpn = .h3;
-                    } else if (found_http11) {
-                        keys.negotiated_alpn = .http_1_1;
-                    } else {
-                        keys.negotiated_alpn = .none;
-                    }
+                    a_pos += proto_len;
+                }
+                if (found_h2) {
+                    keys.negotiated_alpn = .h2;
+                } else if (found_h3) {
+                    keys.negotiated_alpn = .h3;
+                } else if (found_http11) {
+                    keys.negotiated_alpn = .http_1_1;
+                } else {
+                    keys.negotiated_alpn = .none;
+                }
             }
         } else if (ext_type == 0x0039 or ext_type == 0xffa5) { // quic_transport_parameters (RFC 9001 §8.2)
             keys.client_transport_params = ext_data;
@@ -634,10 +638,13 @@ pub fn buildServerHelloResponse(keys: *HandshakeKeys, out: []u8) !usize {
     return buildServerHelloResponseWithCreds(keys, &creds, out);
 }
 
-/// 使用调用方提供的证书/私钥构建服务端握手飞行。
-/// 供 sw_engine 等上层注入 TlsConfig.cert_file/key_file 加载的凭据，
-/// 避免"配置了证书却始终使用内置自签名证书"的行为偏差。
-pub fn buildServerHelloResponseWithCreds(keys: *HandshakeKeys, creds: *const CertificateCredentials, out: []u8) !usize {
+// ==== P1 拆分：以下 helper 全部由 buildServerHelloResponseWithCreds 机械搬移 ====
+// 拆分原则：按 RFC 8446 服务端飞行（ServerHello / Handshake Secrets / EE / Cert /
+// CertificateVerify / Finished / Application Secrets）划分边界，代码段字节级不变，
+// 仅函数化并参数化跨段引用的局部量；transcript.update 调用点与顺序保持原样。
+
+/// Record 1: ServerHello 明文记录（含扩展与三级长度回填），并累积 Transcript。
+fn writeServerHelloRecord(keys: *HandshakeKeys, out: []u8) !usize {
     var tx_p: usize = 0;
 
     // === Record 1: ServerHello ===
@@ -724,16 +731,22 @@ pub fn buildServerHelloResponseWithCreds(keys: *HandshakeKeys, creds: *const Cer
 
     // 累积 Transcript Hash: ServerHello (从 0x02 开始)
     keys.transcript.update(out[sh_body_start..tx_p]);
+    return tx_p;
+}
 
-    // === Record 2: ChangeCipherSpec ===
-    out[tx_p] = 0x14;
-    out[tx_p + 1] = 0x03;
-    out[tx_p + 2] = 0x03;
-    out[tx_p + 3] = 0x00;
-    out[tx_p + 4] = 0x01;
-    out[tx_p + 5] = 0x01;
-    tx_p += 6;
+/// 服务端飞行密码学上下文的跨段共享量（派生函数产出，后续消息构建消费）。
+const ServerFlightCrypto = struct {
+    kind: HashKind,
+    hlen: usize,
+    key_len: usize,
+    handshake_secret: [48]u8,
+    empty_hash: [48]u8,
+    zeros: [48]u8,
+    s_finished_key: [48]u8,
+};
 
+/// 派生 Handshake 流量密钥并写入 keys（RFC 8446 §7.1）。
+fn deriveHandshakeCrypto(keys: *HandshakeKeys) ServerFlightCrypto {
     // === 派生 Handshake Secrets (RFC 8446 §7.1) ===
     // 哈希算法由协商套件决定：0x1302(AES-256-GCM-SHA384) → SHA-384，其余 → SHA-256。
     // 所有秘密长度均取 Hash.length，禁止硬编码 32。
@@ -789,11 +802,20 @@ pub fn buildServerHelloResponseWithCreds(keys: *HandshakeKeys, creds: *const Cer
     @memset(keys.s_finished_key[0..], 0);
     @memcpy(keys.c_finished_key[0..hlen], c_finished_key[0..hlen]);
     @memcpy(keys.s_finished_key[0..hlen], s_finished_key[0..hlen]);
+    return .{
+        .kind = kind,
+        .hlen = hlen,
+        .key_len = key_len,
+        .handshake_secret = handshake_secret,
+        .empty_hash = empty_hash,
+        .zeros = zeros,
+        .s_finished_key = s_finished_key,
+    };
+}
 
-    // === 构建 Encrypted Handshake Payload (EE + Cert + CV + Finished) ===
-    var enc_plain: [8192]u8 = undefined;
+/// 加密载荷消息 1: EncryptedExtensions（含 ALPN 协商结果），并累积 Transcript。
+fn appendEncryptedExtensions(keys: *HandshakeKeys, enc_plain: []u8) usize {
     var ep: usize = 0;
-
     // 1. EncryptedExtensions (0x08)
     const ee_start = ep;
     enc_plain[ep] = 0x08;
@@ -865,7 +887,12 @@ pub fn buildServerHelloResponseWithCreds(keys: *HandshakeKeys, creds: *const Cer
         },
     }
     keys.transcript.update(enc_plain[ee_start..ep]);
+    return ep;
+}
 
+/// 加密载荷消息 2: Certificate（单证书 entry），并累积 Transcript。
+fn appendCertificateMessage(keys: *HandshakeKeys, creds: *const CertificateCredentials, enc_plain: []u8, start_ep: usize) !usize {
+    var ep = start_ep;
     // 2. Certificate (0x0b)
     const cert_start = ep;
     enc_plain[ep] = 0x0b;
@@ -903,7 +930,12 @@ pub fn buildServerHelloResponseWithCreds(keys: *HandshakeKeys, creds: *const Cer
     enc_plain[cert_start + 2] = @intCast((cert_msg_len >> 8) & 0xff);
     enc_plain[cert_start + 3] = @intCast(cert_msg_len & 0xff);
     keys.transcript.update(enc_plain[cert_start..ep]);
+    return ep;
+}
 
+/// 加密载荷消息 3: CertificateVerify（ECDSA-P256 over 握手摘要），并累积 Transcript。
+fn appendCertificateVerify(keys: *HandshakeKeys, creds: *const CertificateCredentials, enc_plain: []u8, start_ep: usize, hlen: usize) !usize {
+    var ep = start_ep;
     // 3. CertificateVerify (0x0f) — 签名输入含 64 空格 + 上下文串 + 0x00 + Transcript-Hash
     var cv_hash: [48]u8 = undefined;
     keys.transcript.final(cv_hash[0..hlen]);
@@ -935,7 +967,12 @@ pub fn buildServerHelloResponseWithCreds(keys: *HandshakeKeys, creds: *const Cer
     enc_plain[cv_start + 2] = @intCast((cv_body_len >> 8) & 0xff);
     enc_plain[cv_start + 3] = @intCast(cv_body_len & 0xff);
     keys.transcript.update(enc_plain[cv_start..ep]);
+    return ep;
+}
 
+/// 加密载荷消息 4: server Finished，并锁定 client Finished 验证摘要。
+fn appendServerFinished(keys: *HandshakeKeys, enc_plain: []u8, start_ep: usize, kind: HashKind, hlen: usize, s_finished_key: []const u8) usize {
+    var ep = start_ep;
     // 4. Server Finished (0x14) — verify_data 长度与 HMAC 均取 Hash.length
     var sf_hash: [48]u8 = undefined;
     keys.transcript.final(sf_hash[0..hlen]);
@@ -956,7 +993,17 @@ pub fn buildServerHelloResponseWithCreds(keys: *HandshakeKeys, creds: *const Cer
     // 锁定 Client Finished 验证摘要（长度随协商哈希变化）
     @memset(keys.transcript_after_sf[0..], 0);
     keys.transcript.final(keys.transcript_after_sf[0..hlen]);
+    return ep;
+}
 
+/// 基于 server Finished 后摘要派生 Application Traffic 密钥并写入 keys。
+fn deriveApplicationCrypto(keys: *HandshakeKeys, flight: *const ServerFlightCrypto) void {
+    const kind = flight.kind;
+    const hlen = flight.hlen;
+    const key_len = flight.key_len;
+    var handshake_secret = flight.handshake_secret;
+    var empty_hash = flight.empty_hash;
+    var zeros = flight.zeros;
     // 派生 Application Traffic Secrets (RFC 8446 §7.1)
     var derived_hs: [48]u8 = undefined;
     expandLabel(kind, handshake_secret[0..hlen], "derived", empty_hash[0..hlen], derived_hs[0..hlen]);
@@ -983,10 +1030,41 @@ pub fn buildServerHelloResponseWithCreds(keys: *HandshakeKeys, creds: *const Cer
     @memcpy(keys.app_rx_key[0..key_len], c_ap_key[0..key_len]);
     @memcpy(&keys.app_tx_iv, &s_ap_iv);
     @memcpy(&keys.app_rx_iv, &c_ap_iv);
+}
+
+/// 使用调用方提供的证书/私钥构建服务端握手飞行。
+/// 供 sw_engine 等上层注入 TlsConfig.cert_file/key_file 加载的凭据，
+/// 避免"配置了证书却始终使用内置自签名证书"的行为偏差。
+/// P1 重构：原 374 行巨型函数按 RFC 8446 消息边界拆分为上方 helper，
+/// 输出字节流与 transcript 累积顺序与原实现完全一致。
+pub fn buildServerHelloResponseWithCreds(keys: *HandshakeKeys, creds: *const CertificateCredentials, out: []u8) !usize {
+    var tx_p: usize = try writeServerHelloRecord(keys, out);
+
+    // === Record 2: ChangeCipherSpec ===
+    out[tx_p] = 0x14;
+    out[tx_p + 1] = 0x03;
+    out[tx_p + 2] = 0x03;
+    out[tx_p + 3] = 0x00;
+    out[tx_p + 4] = 0x01;
+    out[tx_p + 5] = 0x01;
+    tx_p += 6;
+
+    const flight = deriveHandshakeCrypto(keys);
+
+    // === 构建 Encrypted Handshake Payload (EE + Cert + CV + Finished) ===
+    var enc_plain: [8192]u8 = undefined;
+    var ep: usize = appendEncryptedExtensions(keys, &enc_plain);
+    ep = try appendCertificateMessage(keys, creds, &enc_plain, ep);
+    ep = try appendCertificateVerify(keys, creds, &enc_plain, ep, flight.hlen);
+    ep = appendServerFinished(keys, &enc_plain, ep, flight.kind, flight.hlen, flight.s_finished_key[0..flight.hlen]);
+
+    deriveApplicationCrypto(keys, &flight);
 
     // 追加 1 字节真实 inner ContentType: 0x16 (handshake)
     enc_plain[ep] = 0x16;
     const total_plain = ep + 1;
+
+    const key_len = flight.key_len;
 
     // === Record 3: Encrypted Handshake Record (0x17) ===
     out[tx_p] = 0x17;
@@ -1468,4 +1546,22 @@ test "TLS 1.3 client hello without any supported cipher suite fails closed" {
 
     var keys: HandshakeKeys = .{};
     try testing.expectError(error.NoSupportedCipherSuite, processClientHello(&keys, ch_buf[0..49]));
+}
+
+// P2: 内置证书到期预警门禁（确定性时间炸弹，fail-closed）。
+// 剩余有效期不足 90 天时测试失败：Debug 模式 default() 对过期证书只 warn，
+// 若无此门禁，内置证书会无声地在生产里走到 Release fail-closed 才暴露。
+// 换证流程：重新生成 DEFAULT_KEY_SCALAR + DEFAULT_CERT_DER，并同步
+// DEFAULT_CERT_EXPIRY_TS 为新证书的 notAfter 时间戳。
+test "builtin certificate keeps >= 90 days remaining validity (expiry warning gate)" {
+    const testing = std.testing;
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.REALTIME, &ts);
+    const now: i64 = ts.sec;
+    const horizon: i64 = 90 * 24 * 60 * 60;
+    const remaining = DEFAULT_CERT_EXPIRY_TS - now;
+    if (remaining < horizon) {
+        std.log.err("内置默认证书剩余有效期不足 90 天（剩余 {d} 天），请在门禁变红前轮换内置证书", .{@divTrunc(remaining, 86400)});
+    }
+    try testing.expect(remaining >= horizon);
 }

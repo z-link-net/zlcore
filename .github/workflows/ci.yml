@@ -1,0 +1,75 @@
+name: ci
+
+# 门禁目标（fail-closed，唯一入口 scripts/ci_gate.sh）：
+#   1. zig fmt --check 全仓格式
+#   2. 模块边界静态审计（禁止 @import("zlink")）
+#   3. POSIX 后端全量测试（zig build test）
+#   4. zlstack 用户态后端全量测试（zig build test -Dbackend=zlstack）
+#   5. ReleaseFast 生产构建
+#
+# build.zig.zon 通过相对路径依赖同级仓库 zlstack-abi / zlquic，
+# 三者必须 checkout 到同一父目录。
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: Dual-backend tests + ReleaseFast build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout zlcore
+        uses: actions/checkout@v4
+        with:
+          path: zlcore
+
+      - name: Checkout zlstack-abi (path dependency)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/zlstack-abi
+          path: zlstack-abi
+          token: ${{ secrets.WORKSPACE_PAT || github.token }}
+
+      - name: Checkout zlquic (path dependency)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/zlquic
+          path: zlquic
+          token: ${{ secrets.WORKSPACE_PAT || github.token }}
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - name: Install build dependencies
+        # libngtcp2-dev：zlquic hybrid 引擎的 C 库与头文件（-lngtcp2）。
+        # runner 发行版无该包时回退源码构建（fail-closed：两条路径都必须成功）。
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libc6-dev
+          if ! sudo apt-get install -y --no-install-recommends libngtcp2-dev; then
+              echo "libngtcp2-dev unavailable; building ngtcp2 from source"
+              sudo apt-get install -y --no-install-recommends autoconf automake libtool pkg-config
+              git clone --depth 1 https://github.com/ngtcp2/ngtcp2 /tmp/ngtcp2
+              cd /tmp/ngtcp2
+              ./autogen.sh
+              ./configure --enable-lib-only
+              make -j"$(nproc)" install
+          fi
+
+      - name: Local gate (fmt + audit + dual-backend tests + ReleaseFast, fail-closed)
+        working-directory: zlcore
+        run: ./scripts/ci_gate.sh

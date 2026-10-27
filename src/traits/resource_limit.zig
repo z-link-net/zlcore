@@ -7,14 +7,14 @@ pub const ResourceLimit = struct {
     vtable: *const VTable,
 
     pub const VTable = struct {
-        init: *const fn (*anyopaque) anyerror!void,              // 初始化资源限制器
-        deinit: *const fn (*anyopaque) void,                      // 反初始化资源限制器
-        setMaxConnections: *const fn (*anyopaque, usize) void,    // 设置最大连接数限制
-        setMaxMemory: *const fn (*anyopaque, usize) void,         // 设置最大内存使用限制（字节）
-        setMaxCpuPercent: *const fn (*anyopaque, u8) void,        // 设置最大 CPU 使用率限制（百分比）
-        checkConnection: *const fn (*anyopaque) bool,             // 检查是否达到连接数上限
-        checkMemory: *const fn (*anyopaque, usize) bool,          // 检查新增指定大小内存后是否超出限制
-        checkCpu: *const fn (*anyopaque) bool,                    // 检查是否达到 CPU 使用率上限
+        init: *const fn (*anyopaque) anyerror!void, // 初始化资源限制器
+        deinit: *const fn (*anyopaque) void, // 反初始化资源限制器
+        setMaxConnections: *const fn (*anyopaque, usize) void, // 设置最大连接数限制
+        setMaxMemory: *const fn (*anyopaque, usize) void, // 设置最大内存使用限制（字节）
+        setMaxCpuPercent: *const fn (*anyopaque, u8) void, // 设置最大 CPU 使用率限制（百分比）
+        checkConnection: *const fn (*anyopaque) bool, // 检查是否达到连接数上限
+        checkMemory: *const fn (*anyopaque, usize) bool, // 检查新增指定大小内存后是否超出限制
+        checkCpu: *const fn (*anyopaque) bool, // 检查是否达到 CPU 使用率上限
     };
 
     /// 初始化资源限制器

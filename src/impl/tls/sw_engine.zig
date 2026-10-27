@@ -90,8 +90,8 @@ pub const SoftwareServerConn = struct {
             .server_write_key = [_]u8{0xbb} ** 32,
             .client_write_iv = [_]u8{0x11} ** 16,
             .server_write_iv = [_]u8{0x22} ** 16,
-            .client_salt = [_]u8{0x01, 0x02, 0x03, 0x04},
-            .server_salt = [_]u8{0x05, 0x06, 0x07, 0x08},
+            .client_salt = [_]u8{ 0x01, 0x02, 0x03, 0x04 },
+            .server_salt = [_]u8{ 0x05, 0x06, 0x07, 0x08 },
             .rx_seq = 0,
             .tx_seq = 0,
         };

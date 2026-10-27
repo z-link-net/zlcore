@@ -9,7 +9,7 @@ const traits = @import("../../traits/buffer_pool.zig");
 pub const KernelBufferPool = struct {
     allocator: std.mem.Allocator,
     buffer_size: usize,
-    
+
     // 初始化内核缓冲区池
     pub fn init(allocator: std.mem.Allocator, buffer_size: usize, pool_size: usize) KernelBufferPool {
         _ = pool_size;
@@ -44,7 +44,9 @@ pub const KernelBufferPool = struct {
     }
 
     fn vInit(ptr: *anyopaque, buf_size: usize, pool_size: usize) void {
-        _ = ptr; _ = buf_size; _ = pool_size;
+        _ = ptr;
+        _ = buf_size;
+        _ = pool_size;
     }
 
     fn vDeinit(ptr: *anyopaque) void {

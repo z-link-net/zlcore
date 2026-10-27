@@ -7,9 +7,9 @@ pub const Metrics = struct {
     vtable: *const VTable,
 
     pub const VTable = struct {
-        counterInc: *const fn (*anyopaque, []const u8, u64) void,                  // 递增指定计数器的值
-        gaugeSet: *const fn (*anyopaque, []const u8, i64) void,                    // 设置指定仪表盘的当前值
-        histogramRecord: *const fn (*anyopaque, []const u8, f64) void,             // 记录直方图的一个采样值
+        counterInc: *const fn (*anyopaque, []const u8, u64) void, // 递增指定计数器的值
+        gaugeSet: *const fn (*anyopaque, []const u8, i64) void, // 设置指定仪表盘的当前值
+        histogramRecord: *const fn (*anyopaque, []const u8, f64) void, // 记录直方图的一个采样值
         getSnapshot: *const fn (*anyopaque, std.mem.Allocator) anyerror![]const MetricFamily, // 获取当前所有指标的快照
     };
 
@@ -40,7 +40,7 @@ pub const StatsCollector = struct {
     vtable: *const VTable,
 
     pub const VTable = struct {
-        register: *const fn (*anyopaque, []const u8, MetricsSource) anyerror!void,   // 注册一个指标源
+        register: *const fn (*anyopaque, []const u8, MetricsSource) anyerror!void, // 注册一个指标源
         collectAll: *const fn (*anyopaque, std.mem.Allocator) anyerror![]const MetricFamily, // 采集所有已注册指标
     };
 
@@ -58,7 +58,7 @@ pub const StatsCollector = struct {
 /// 指标数据源，提供 collect 方法将指标写入目标收集器
 pub const MetricsSource = struct {
     ptr: *anyopaque,
-    collectFn: *const fn (*anyopaque, *Metrics) void,  // 采集函数，将指标写入指定收集器
+    collectFn: *const fn (*anyopaque, *Metrics) void, // 采集函数，将指标写入指定收集器
 
     /// 执行数据采集，将指标写入目标 Metrics
     pub fn collect(self: MetricsSource, target: *Metrics) void {
@@ -68,9 +68,9 @@ pub const MetricsSource = struct {
 
 /// 指标族，包含一组同类型的指标样本
 pub const MetricFamily = struct {
-    name: []const u8,           // 指标名称
-    help: []const u8,           // 指标说明
-    type: MetricType,            // 指标类型
+    name: []const u8, // 指标名称
+    help: []const u8, // 指标说明
+    type: MetricType, // 指标类型
     metrics: []const MetricSample, // 指标样本列表
 };
 
@@ -79,12 +79,12 @@ pub const MetricType = enum { counter, gauge, histogram };
 
 /// 指标样本，包含一个采样值和对应的标签
 pub const MetricSample = struct {
-    value: f64,                // 采样值
+    value: f64, // 采样值
     labels: []const Label = &.{}, // 标签列表
 };
 
 /// 标签键值对，用于对指标进行多维分类
 pub const Label = struct {
-    name: []const u8,   // 标签名
-    value: []const u8,  // 标签值
+    name: []const u8, // 标签名
+    value: []const u8, // 标签值
 };

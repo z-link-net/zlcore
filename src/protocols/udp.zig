@@ -11,7 +11,7 @@
 //   - 本模块只做类型 re-export 和接口转发，不含业务逻辑
 //   - 后端实现由 backend_socket (posix/zlstack) 提供
 //   - 上层（zlquic）通过 traits.socket.BufferView 获取零拷贝缓冲区视图
-//   - 禁止 @import("zlink")（模块边界审计: scripts/audit_app_ipc_deps.sh）
+//   - 禁止 @import("zlink")（模块边界审计: scripts/ci_gate.sh Step 2）
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -94,4 +94,3 @@ pub inline fn flushPendingTxNotify() void {
         backend_socket.flushPendingTxNotify();
     }
 }
-

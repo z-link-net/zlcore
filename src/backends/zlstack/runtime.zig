@@ -3,11 +3,21 @@ const zabi = @import("zlstack_abi");
 const Mutex = @import("../../utils/mutex.zig").Mutex;
 const stats = @import("stats.zig");
 
-pub const InitState = enum(u8) { uninit = 0, initing = 1, ready = 2, failed = 3 };
+/// 初始化状态机。
+/// - `.failed`：首次握手失败（daemon 尚未就绪等），允许后续重试（启动竞态容忍）。
+/// - `.session_lost`：曾经 ready 后 daemon 断开（EOF/EPIPE）。本地 listener_id /
+///   conn_id 已在 daemon 侧被级联清理，盲目重连会产生半失效会话；
+///   恢复语义 = 进程重启（restart_clean.sh），initRuntime 对此状态直接失败。
+pub const InitState = enum(u8) { uninit = 0, initing = 1, ready = 2, failed = 3, session_lost = 4 };
 pub var init_state = std.atomic.Value(u8).init(@intFromEnum(InitState.uninit));
 
 pub inline fn isReady() bool {
     return init_state.load(.acquire) == @intFromEnum(InitState.ready);
+}
+
+/// daemon 断开会话后返回 true（上层 worker 循环据此快速失败而非静默空转）。
+pub inline fn isSessionLost() bool {
+    return init_state.load(.acquire) == @intFromEnum(InitState.session_lost);
 }
 
 pub var control_mutex = Mutex{};
@@ -168,4 +178,91 @@ pub fn loadRuntimeConfig(allocator: std.mem.Allocator) void {
     g_worker_count = getWorkersCount(allocator);
     g_is_many_to_many = isManyToManyFromFile(allocator);
     g_queue_count = getQueueCountFromFile(allocator);
+}
+
+// ==== P1-3 盲区确定性单测：runtime 状态机 / 时钟 / worker 映射 / 配置加载 ====
+
+// Zig 0.16 std.c 不再导出 setenv/unsetenv；测试直接声明 libc extern（libc 已链接）。
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "P1-3: init state machine exposes ready and session_lost distinctly" {
+    const testing = std.testing;
+    const saved = init_state.load(.monotonic);
+    defer init_state.store(saved, .release);
+
+    init_state.store(@intFromEnum(InitState.ready), .release);
+    try testing.expect(isReady());
+    try testing.expect(!isSessionLost());
+
+    init_state.store(@intFromEnum(InitState.session_lost), .release);
+    try testing.expect(!isReady());
+    try testing.expect(isSessionLost());
+}
+
+test "P1-3: monotonic clock watermark and accept activity recording" {
+    const testing = std.testing;
+    const saved = g_last_accept_ms.load(.monotonic);
+    defer g_last_accept_ms.store(saved, .release);
+
+    const t0 = monotonicNowMs();
+    recordAcceptActivity();
+    const logged = g_last_accept_ms.load(.acquire);
+    try testing.expect(logged >= t0);
+    try testing.expect(monotonicNowMs() >= t0);
+}
+
+test "P1-3: getActualWorkerId identity vs many-to-many queue offset" {
+    const testing = std.testing;
+    const saved_m2m = g_is_many_to_many;
+    const saved_qc = g_queue_count;
+    defer {
+        g_is_many_to_many = saved_m2m;
+        g_queue_count = saved_qc;
+    }
+
+    g_is_many_to_many = false;
+    try testing.expectEqual(@as(u16, 5), getActualWorkerId(5));
+
+    g_is_many_to_many = true;
+    g_queue_count = 3;
+    try testing.expectEqual(@as(u16, 8), getActualWorkerId(5));
+}
+
+test "P1-3: loadRuntimeConfig env overrides take precedence deterministically" {
+    const testing = std.testing;
+    const saved_workers = g_worker_count;
+    const saved_m2m = g_is_many_to_many;
+    const saved_qc = g_queue_count;
+    defer {
+        g_worker_count = saved_workers;
+        g_is_many_to_many = saved_m2m;
+        g_queue_count = saved_qc;
+        _ = unsetenv("ZLWEBSERVER_WORKERS");
+        _ = unsetenv("ZLSTACK_WORKERS");
+        _ = unsetenv("ZLSTACK_AF_XDP_QUEUE_COUNT");
+        _ = unsetenv("ZLSTACK_CONFIG_FILE");
+    }
+
+    // 与真实配置文件隔离：指向不存在路径，文件读取全部回退默认值。
+    _ = setenv("ZLSTACK_CONFIG_FILE", "/nonexistent/zlstack.p13-test.toml", 1);
+    _ = unsetenv("ZLSTACK_WORKERS");
+
+    _ = setenv("ZLWEBSERVER_WORKERS", "4", 1);
+    loadRuntimeConfig(std.heap.c_allocator);
+    try testing.expectEqual(@as(usize, 4), g_worker_count);
+    try testing.expect(!g_is_many_to_many);
+    try testing.expectEqual(@as(usize, 1), g_queue_count);
+
+    // 非法数值 fail 到 1（而非崩溃或残留旧值）。
+    _ = setenv("ZLWEBSERVER_WORKERS", "not-a-number", 1);
+    try testing.expectEqual(@as(usize, 1), getWorkersCount(std.heap.c_allocator));
+
+    _ = unsetenv("ZLWEBSERVER_WORKERS");
+    _ = setenv("ZLSTACK_WORKERS", "6", 1);
+    try testing.expectEqual(@as(usize, 6), getWorkersCount(std.heap.c_allocator));
+
+    _ = setenv("ZLSTACK_AF_XDP_QUEUE_COUNT", "8", 1);
+    loadRuntimeConfig(std.heap.c_allocator);
+    try testing.expectEqual(@as(usize, 8), g_queue_count);
 }

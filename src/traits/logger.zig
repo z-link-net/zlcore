@@ -7,11 +7,11 @@ pub const Logger = struct {
     vtable: *const VTable,
 
     pub const VTable = struct {
-        init: *const fn (*anyopaque) anyerror!void,          // 初始化日志记录器
-        deinit: *const fn (*anyopaque) void,                  // 销毁日志记录器
+        init: *const fn (*anyopaque) anyerror!void, // 初始化日志记录器
+        deinit: *const fn (*anyopaque) void, // 销毁日志记录器
         log: *const fn (*anyopaque, LogLevel, []const u8) void, // 输出一条指定级别的日志
-        flush: *const fn (*anyopaque) void,                  // 刷新日志缓冲区，确保日志被写入
-        setLevel: *const fn (*anyopaque, LogLevel) void,     // 设置日志输出级别
+        flush: *const fn (*anyopaque) void, // 刷新日志缓冲区，确保日志被写入
+        setLevel: *const fn (*anyopaque, LogLevel) void, // 设置日志输出级别
     };
 
     /// 初始化日志记录器

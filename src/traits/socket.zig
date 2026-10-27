@@ -469,4 +469,3 @@ test "BufferView zero-copy detection" {
     var bv_std = BufferView{ .data = "world", .lease_handle = null };
     try testing.expect(!bv_std.isZeroCopy());
 }
-

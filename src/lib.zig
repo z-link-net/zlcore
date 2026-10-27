@@ -170,6 +170,7 @@ test {
     _ = @import("impl/tls/tls_record.zig");
     _ = @import("impl/tls/tls_handshake.zig");
     _ = @import("impl/quic/quic_crypto.zig");
+    _ = @import("impl/quic/quic_tls_handshake.zig");
     _ = @import("utils/secure_random.zig");
     _ = @import("utils/prometheus.zig");
     _ = @import("traits/socket.zig");
@@ -182,5 +183,13 @@ test {
     _ = @import("impl/default/default_traits_test.zig");
     _ = @import("utils/ring_buffer.zig");
     _ = @import("utils/swallowed.zig");
+    // 防御性链接：zlquic 模块以 engine=hybrid 时无条件编入 log_helper.c，
+    // 该 C 文件回调 engine.zig 的 pub export 符号（zlquic_ngtcp2_log_sink）。
+    // Zig 懒分析下若本编译单元没有任何代码解析 engine.ngtcp2 的导出，符号
+    // 不会发出，链接期报 undefined symbol。测试块显式引用一次；@hasDecl
+    // 兜底兼容尚未引入该回调的旧版 zlquic。
+    const ngtcp2_engine = quic.zlquic.engine.ngtcp2;
+    if (@hasDecl(ngtcp2_engine, "zlquic_ngtcp2_log_sink")) {
+        _ = &ngtcp2_engine.zlquic_ngtcp2_log_sink;
+    }
 }
-

@@ -396,3 +396,87 @@ pub fn getConnWorker(conn_id: u64) ?u16 {
     }
     return null;
 }
+
+// ==== P1-3 盲区确定性单测：连接表 / 线程本地缓存 / pending RX 错误生命周期 ====
+
+test "P1-3: local conn cache roundtrip, pool double-check and worker migration" {
+    const testing = std.testing;
+    const id: u64 = 9101;
+    const c = try allocConn();
+    @atomicStore(u64, &c.conn_id, id, .release);
+    c.setState(.connected);
+    try putConnCached(id, c);
+
+    try testing.expectEqual(c, getConnCached(id).?);
+    try testing.expectEqual(@as(ConnState, .connected), getStateById(id));
+    try testing.expect(!isIpcOwned(id));
+    try testing.expectEqual(@as(u16, 0), getConnWorker(id).?);
+
+    // rx_eventfd = -1：迁移只改 owner，不触碰任何 epoll。
+    setConnWorker(id, 9);
+    try testing.expectEqual(@as(u16, 9), getConnWorker(id).?);
+    try testing.expectEqual(@as(u16, 9), eventQueueProjection(id));
+
+    const removed = removeConnCached(id);
+    try testing.expectEqual(c, removed.?);
+    try testing.expectEqual(@as(?*Connection, null), getConnCached(id));
+    try testing.expectEqual(@as(ConnState, .closed), getStateById(id));
+
+    releaseConn(c);
+    // 对象回池（conn_id 原子清零）后：本线程缓存条目虽未失效，双检必须 miss。
+    try testing.expectEqual(@as(?*Connection, null), getConnCached(id));
+
+    // 池化复用对象必须以 conn_id=0 起步（缓存双检安全的前提）。
+    const c2 = try allocConn();
+    try testing.expectEqual(@as(u64, 0), c2.conn_id);
+    releaseConn(c2);
+}
+
+test "P1-3: pending rx error mark/take ownership and overwrite release" {
+    const testing = std.testing;
+    const id: u64 = 9202;
+    const c = try allocConn();
+    @atomicStore(u64, &c.conn_id, id, .release);
+    try putConnCached(id, c);
+
+    try testing.expect(markPendingRxError(id, 3));
+    try testing.expect(!markPendingRxError(id, 3));
+    try testing.expectEqual(id, takePendingRxError(3).?);
+    try testing.expectEqual(@as(?u64, null), takePendingRxError(3));
+
+    // 非 owner worker 轮询不得窃取归属 owner 3 的事件（FIFO 目的地保持语义）。
+    try testing.expect(markPendingRxError(id, 3));
+    try testing.expectEqual(@as(?u64, null), takePendingRxError(4));
+    try testing.expectEqual(id, takePendingRxError(3).?);
+
+    // putConn 覆盖旧条目必须释放旧对象的 pending 标记，防止全局计数泄漏。
+    try testing.expect(markPendingRxError(id, 3));
+    const c2 = try allocConn();
+    @atomicStore(u64, &c2.conn_id, id, .release);
+    try putConn(id, c2);
+    try testing.expect(!c.rx_error_pending);
+    try testing.expectEqual(@as(?u64, null), takePendingRxError(3));
+
+    const removed = removeConnCached(id);
+    try testing.expectEqual(c2, removed.?);
+    releaseConn(c);
+    releaseConn(c2);
+}
+
+test "P1-3: eventQueueProjection app-token hashing stays in worker range" {
+    const testing = std.testing;
+    const saved = runtime.g_worker_count;
+    runtime.g_worker_count = 4;
+    defer runtime.g_worker_count = saved;
+
+    // 0xFFFF 前缀 AppRuntime token：注册表键而非物理 shard，走混合哈希投影。
+    const token: u64 = 0xFFFF_0000_0000_0001;
+    const q = eventQueueProjection(token);
+    try testing.expect(q < 4);
+    var mixed = token ^ (token >> 29) ^ (token >> 47);
+    mixed ^= mixed >> 17;
+    try testing.expectEqual(@as(u16, @intCast(mixed % 4)), q);
+
+    // 普通 handle 走 decodeShard 分支：结果同样落在 worker 区间。
+    try testing.expect(eventQueueProjection(7) < 4);
+}

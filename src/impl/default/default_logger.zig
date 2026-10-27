@@ -9,7 +9,7 @@ pub const DefaultLogger = struct {
     // 输出日志：低于当前级别则跳过，否则打印带前缀的消息
     pub fn log(self: *DefaultLogger, level: traits.LogLevel, msg: []const u8) void {
         if (@intFromEnum(level) < @intFromEnum(self.level)) return;
-        
+
         const prefix = switch (level) {
             .debug => "DEBUG",
             .info => "INFO",
@@ -17,7 +17,7 @@ pub const DefaultLogger = struct {
             .err => "ERROR",
             .fatal => "FATAL",
         };
-        
+
         std.debug.print("[{s}] {s}\n", .{ prefix, msg });
     }
 
@@ -36,16 +36,22 @@ pub const DefaultLogger = struct {
     }
 
     // vtable：初始化日志记录器
-    fn vInit(ptr: *anyopaque) anyerror!void { _ = ptr; }
+    fn vInit(ptr: *anyopaque) anyerror!void {
+        _ = ptr;
+    }
     // vtable：销毁日志记录器
-    fn vDeinit(ptr: *anyopaque) void { _ = ptr; }
+    fn vDeinit(ptr: *anyopaque) void {
+        _ = ptr;
+    }
     // vtable：输出日志
     fn vLog(ptr: *anyopaque, level: traits.LogLevel, msg: []const u8) void {
         const self = @as(*DefaultLogger, @ptrCast(@alignCast(ptr)));
         self.log(level, msg);
     }
     // vtable：刷新日志
-    fn vFlush(ptr: *anyopaque) void { _ = ptr; }
+    fn vFlush(ptr: *anyopaque) void {
+        _ = ptr;
+    }
     // vtable：设置日志级别
     fn vSetLevel(ptr: *anyopaque, level: traits.LogLevel) void {
         const self = @as(*DefaultLogger, @ptrCast(@alignCast(ptr)));

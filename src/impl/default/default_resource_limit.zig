@@ -26,9 +26,13 @@ pub const DefaultResourceLimit = struct {
     }
 
     // vtable：初始化资源限制
-    fn vInit(ptr: *anyopaque) anyerror!void { _ = ptr; }
+    fn vInit(ptr: *anyopaque) anyerror!void {
+        _ = ptr;
+    }
     // vtable：销毁资源限制
-    fn vDeinit(ptr: *anyopaque) void { _ = ptr; }
+    fn vDeinit(ptr: *anyopaque) void {
+        _ = ptr;
+    }
     // vtable：设置最大连接数
     fn vSetMaxConnections(ptr: *anyopaque, max: usize) void {
         const self = @as(*DefaultResourceLimit, @ptrCast(@alignCast(ptr)));
@@ -46,13 +50,17 @@ pub const DefaultResourceLimit = struct {
     }
     // vtable：检查连接数是否超限（始终返回 true）
     fn vCheckConnection(ptr: *anyopaque) bool {
-        _ = ptr; return true;
+        _ = ptr;
+        return true;
     }
     fn vCheckMemory(ptr: *anyopaque, size: usize) bool {
-        _ = ptr; _ = size; return true;
+        _ = ptr;
+        _ = size;
+        return true;
     }
     // vtable：检查 CPU 是否超限（始终返回 true）
     fn vCheckCpu(ptr: *anyopaque) bool {
-        _ = ptr; return true;
+        _ = ptr;
+        return true;
     }
 };

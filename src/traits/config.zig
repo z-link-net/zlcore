@@ -7,12 +7,12 @@ pub const Config = struct {
     vtable: *const VTable,
 
     pub const VTable = struct {
-        load: *const fn (*anyopaque, []const u8) anyerror!void,          // 从指定路径加载配置文件
-        save: *const fn (*anyopaque, []const u8) anyerror!void,          // 将配置保存到指定路径
-        get: *const fn (*anyopaque, []const u8) ?[]const u8,             // 根据键获取配置值
+        load: *const fn (*anyopaque, []const u8) anyerror!void, // 从指定路径加载配置文件
+        save: *const fn (*anyopaque, []const u8) anyerror!void, // 将配置保存到指定路径
+        get: *const fn (*anyopaque, []const u8) ?[]const u8, // 根据键获取配置值
         set: *const fn (*anyopaque, []const u8, []const u8) anyerror!void, // 设置指定键的配置值
-        reload: *const fn (*anyopaque) anyerror!void,                     // 重新加载配置文件
-        watch: *const fn (*anyopaque, []const u8, ConfigCallback) void,  // 监听指定键的配置变更
+        reload: *const fn (*anyopaque) anyerror!void, // 重新加载配置文件
+        watch: *const fn (*anyopaque, []const u8, ConfigCallback) void, // 监听指定键的配置变更
     };
 
     /// 从文件路径加载配置
@@ -79,7 +79,7 @@ pub const Config = struct {
 /// 配置变更回调对象，当配置项发生变化时触发
 pub const ConfigCallback = struct {
     ptr: *anyopaque,
-    onUpdate: *const fn (*anyopaque, key: []const u8, value: []const u8) void,  // 配置更新回调函数
+    onUpdate: *const fn (*anyopaque, key: []const u8, value: []const u8) void, // 配置更新回调函数
 
     /// 执行配置变更回调
     pub fn call(self: ConfigCallback, key: []const u8, value: []const u8) void {

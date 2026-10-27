@@ -152,6 +152,19 @@ pub fn closeIpcConnection() void {
     ipc.ipc_connected = false;
     ipc.ipc_connection_count = 0;
     if (peekInFlight()) |pending| pending.discardResponse();
+
+    // P0-fix: 会话终止收口。ready → session_lost 后 initRuntime 不再静默返回成功
+    // （否则 worker 以僵尸态空转且无法感知 daemon 重启）；恢复语义 = 进程重启。
+    _ = shm.shmDrainLocalMagazine();
+    if (runtime.init_state.cmpxchgStrong(
+        @intFromEnum(runtime.InitState.ready),
+        @intFromEnum(runtime.InitState.session_lost),
+        .release,
+        .monotonic,
+    ) == null) {
+        _ = stats.g_ipc_session_lost.fetchAdd(1, .monotonic);
+        std.log.err("ZLCORE_SESSION_LOST: main UDS closed; control plane disabled until process restart", .{});
+    }
 }
 
 fn rollbackPreReadyInit() void {
@@ -197,6 +210,7 @@ pub fn initRuntime() !void {
         const raw_state = runtime.init_state.load(.acquire);
         switch (@as(runtime.InitState, @enumFromInt(raw_state))) {
             .ready => return,
+            .session_lost => return error.IpcSessionLost,
             .initing => {
                 waited_for_initializer = true;
                 std.Thread.yield() catch {};
@@ -378,9 +392,7 @@ pub fn initRuntime() !void {
     runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
     // Task 5.1: 记录协商后的控制环 ABI 信息，便于运维诊断容量是否匹配预期
     if (shm.g_control_shm != null) {
-        std.log.info("SDK client initialized: pool_size={} MB, buffers={d}, control_ring abi=v{} cap={} caps=0x{x}", .{
-            resp.pool_size / (1024 * 1024), buffer_count, resp.negotiated_abi_version, resp.negotiated_ring_capacity, resp.negotiated_capabilities
-        });
+        std.log.info("SDK client initialized: pool_size={} MB, buffers={d}, control_ring abi=v{} cap={} caps=0x{x}", .{ resp.pool_size / (1024 * 1024), buffer_count, resp.negotiated_abi_version, resp.negotiated_ring_capacity, resp.negotiated_capabilities });
     } else {
         std.log.info("SDK client initialized: pool_size={} MB, buffers={d}", .{ resp.pool_size / (1024 * 1024), buffer_count });
     }
@@ -525,7 +537,7 @@ fn issueIpcCommandOnConn(
     var pending = PendingCommand{ .expected_type = msg_type };
     ipc.sendIpcRecord(c.uds_fd, msg_type, std.mem.asBytes(&req)) catch |err| {
         if (err == error.SendFailed) {
-            std.log.warn("issueIpcCommandOnConn: send failed (EPIPE?): {any}", .{err});
+            std.log.warn("issueIpcCommandOnConn: UDS send failed err={any}; invalidating accept connection", .{err});
         }
         if (err == error.Eof or err == error.ReceiveFailed or err == error.SendFailed or err == error.IpcWaitFailed) {
             invalidateAcceptConnection(c);
@@ -607,7 +619,9 @@ fn issueAcceptConn(req: AcceptConnReq, rx_fd_out: *i32, tx_fd_out: *i32) !Accept
 pub fn issueIpcCommand(fd: i32, comptime Resp: type, msg_type: IpcMsgType, req: anytype, rx_fd_out: ?*i32, tx_fd_out: ?*i32) !Resp {
     if (!ipc.ipc_connected or !isUdsFd(fd)) return error.NotConnected;
     var pending = PendingCommand{ .expected_type = msg_type };
-    if (!claimInFlight(&pending)) return error.NotConnected;
+    // P0-fix: 槽位被占用是"控制面繁忙"，不是"未连接"；错误类型混淆会让
+    // 上层把瞬态竞争当断连处理。
+    if (!claimInFlight(&pending)) return error.IpcBusy;
     defer {
         pending.discardResponse();
         releaseInFlight();
@@ -622,7 +636,7 @@ pub fn issueIpcCommand(fd: i32, comptime Resp: type, msg_type: IpcMsgType, req: 
         // WouldBlock/PartialRecord 等瞬态错误只返回错误，连接保持打开。
         // 真正的断连会被 pumpIpc 的 recv EOF 路径检测到并正确处理。
         if (err == error.SendFailed) {
-            std.log.warn("issueIpcCommand: send failed (EPIPE?), closing UDS connection: {any}", .{err});
+            std.log.err("issueIpcCommand: UDS send failed err={any}; closing session (daemon likely restarted)", .{err});
             closeIpcConnection();
         }
         return err;
@@ -782,8 +796,10 @@ pub fn registerWorker(config: WorkerConfig) !u32 {
     const resp = try issueIpcCommand(ipc.uds_fd, zabi.ipc.RegisterWorkerResp, .register_worker, req, null, null);
 
     if (resp.status != 0) {
-        std.log.err("registerWorker: IPC failed, status={d}", .{resp.status});
-        return 0;
+        // P0-fix: 原实现失败时返回 0——0 恰是合法 queue_id，调用方无法识别，
+        // worker 会带着错误队列 id 上线。改为 fail-closed 透传 daemon 错误。
+        std.log.err("registerWorker: daemon rejected registration, status={d}", .{resp.status});
+        return mapIpcError(resp.status);
     }
     _ = runtime.registered_worker_count.fetchAdd(1, .release);
     runtime.g_worker_count = @max(runtime.g_worker_count, @as(usize, @intCast(config.worker_id)) + 1);
@@ -795,13 +811,39 @@ pub fn registerWorker(config: WorkerConfig) !u32 {
 /// otherwise listenOnAllShards competes with register_worker for the process
 /// control mutex during startup.
 pub fn waitForWorkerCount(n: usize) void {
-    while (runtime.registered_worker_count.load(.acquire) < n) {
-        std.Thread.yield() catch {};
-    }
+    _ = waitForWorkerCountTimeout(n, 10_000);
 }
 
+/// P0-fix: 有界等待。worker 注册失败时计数永不到达 n，原实现永久 yield 自旋。
+/// 返回 true 表示达标；false 表示超时（已打 err 日志，调用方可决定是否继续启动）。
+pub fn waitForWorkerCountTimeout(n: usize, timeout_ms: u64) bool {
+    const deadline = runtime.monotonicNowMs() + @as(i64, @intCast(timeout_ms));
+    while (runtime.registered_worker_count.load(.acquire) < n) {
+        if (runtime.monotonicNowMs() > deadline) {
+            std.log.err("waitForWorkerCount: timed out after {d}ms waiting for {d} workers (registered={d})", .{
+                timeout_ms, n, runtime.registered_worker_count.load(.acquire),
+            });
+            return false;
+        }
+        std.Thread.yield() catch {};
+    }
+    return true;
+}
+
+/// worker 本地侧注销。zlstack-abi 尚无 worker_unregister 消息（daemon 侧队列
+/// 随 app 会话终止回收，落实真正的注销协议需要 abi + daemon 跨仓协同）。
+/// 本函数完成本地可控部分：饱和递减注册计数（恢复与 registerWorker 的对称，
+/// 使 waitForWorkerCount 语义正确）、回收本线程 SHM Magazine、留观测计数。
 pub fn unregisterWorker(queue_id: u32) void {
     _ = queue_id;
+    _ = stats.g_worker_unregister_calls.fetchAdd(1, .monotonic);
+    while (true) {
+        const cur = runtime.registered_worker_count.load(.acquire);
+        if (cur == 0) break;
+        if (runtime.registered_worker_count.cmpxchgStrong(cur, cur - 1, .acq_rel, .monotonic) != null) continue;
+        break;
+    }
+    _ = shm.shmDrainLocalMagazine();
 }
 
 pub fn listen(port: u16) !u64 {
@@ -821,7 +863,9 @@ pub fn listen(port: u16) !u64 {
     const c = std.heap.c_allocator.create(conn.Connection) catch |err| {
         // 本地分配失败时回滚 daemon 侧 listener，避免孤儿监听占用端口
         const rollback = zabi.ipc.CloseConnReq{ .conn_id = resp.listener_id };
-        _ = issueIpcCommand(ipc.uds_fd, zabi.ipc.CloseConnResp, .close_conn, rollback, null, null) catch { swallowed.note(.ipc_best_effort); };
+        _ = issueIpcCommand(ipc.uds_fd, zabi.ipc.CloseConnResp, .close_conn, rollback, null, null) catch {
+            swallowed.note(.ipc_best_effort);
+        };
         return err;
     };
     errdefer conn.releaseConn(c);
@@ -838,7 +882,9 @@ pub fn listen(port: u16) !u64 {
     conn.putConnCached(resp.listener_id, c) catch |err| {
         // putConnCached 失败（shard map OOM）同样回滚 daemon 侧 listener
         const rollback = zabi.ipc.CloseConnReq{ .conn_id = resp.listener_id };
-        _ = issueIpcCommand(ipc.uds_fd, zabi.ipc.CloseConnResp, .close_conn, rollback, null, null) catch { swallowed.note(.ipc_best_effort); };
+        _ = issueIpcCommand(ipc.uds_fd, zabi.ipc.CloseConnResp, .close_conn, rollback, null, null) catch {
+            swallowed.note(.ipc_best_effort);
+        };
         return err;
     };
     return resp.listener_id;
@@ -1253,7 +1299,7 @@ fn issueAcceptBatchOnConn(c: *ipc.IpcConnection, req: AcceptBatchReq) !ipc.IpcRe
     var pending = PendingCommand{ .expected_type = .accept_conn_batch };
     ipc.sendIpcRecord(c.uds_fd, .accept_conn_batch, std.mem.asBytes(&req)) catch |err| {
         if (err == error.SendFailed) {
-            std.log.warn("issueAcceptBatchOnConn: send failed (EPIPE?): {any}", .{err});
+            std.log.warn("issueAcceptBatchOnConn: UDS send failed err={any}; invalidating accept connection", .{err});
         }
         if (err == error.Eof or err == error.ReceiveFailed or err == error.SendFailed or err == error.IpcWaitFailed) {
             invalidateAcceptConnection(c);
@@ -1277,14 +1323,16 @@ fn issueAcceptBatchOnConn(c: *ipc.IpcConnection, req: AcceptBatchReq) !ipc.IpcRe
 fn issueAcceptBatchMain(req: AcceptBatchReq) !ipc.IpcRecord {
     if (!ipc.ipc_connected or !isUdsFd(ipc.uds_fd)) return error.NotConnected;
     var pending = PendingCommand{ .expected_type = .accept_conn_batch };
-    if (!claimInFlight(&pending)) return error.NotConnected;
+    // P0-fix: 槽位被占用是"控制面繁忙"，不是"未连接"；错误类型混淆会让
+    // 上层把瞬态竞争当断连处理。
+    if (!claimInFlight(&pending)) return error.IpcBusy;
     defer {
         pending.discardResponse();
         releaseInFlight();
     }
     ipc.sendIpcRecord(ipc.uds_fd, .accept_conn_batch, std.mem.asBytes(&req)) catch |err| {
         if (err == error.SendFailed) {
-            std.log.warn("issueAcceptBatchMain: send failed (EPIPE?), closing UDS connection: {any}", .{err});
+            std.log.err("issueAcceptBatchMain: UDS send failed err={any}; closing session (daemon likely restarted)", .{err});
             closeIpcConnection();
         }
         return err;

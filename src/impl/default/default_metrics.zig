@@ -115,7 +115,9 @@ pub const DefaultMetrics = struct {
 
     // vtable：记录直方图（当前为空操作）
     fn vHistogramRecord(ptr: *anyopaque, name: []const u8, value: f64) void {
-        _ = ptr; _ = name; _ = value;
+        _ = ptr;
+        _ = name;
+        _ = value;
     }
 
     // 追加一个单样本指标族；失败时只回收本次自己的分配，

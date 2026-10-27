@@ -75,7 +75,9 @@ pub const DefaultWorker = struct {
 
     // vtable：初始化 Worker
     fn vInit(ptr: *anyopaque, cpu_id: usize, capacity: usize) anyerror!void {
-        _ = ptr; _ = cpu_id; _ = capacity;
+        _ = ptr;
+        _ = cpu_id;
+        _ = capacity;
     }
 
     // vtable：销毁 Worker

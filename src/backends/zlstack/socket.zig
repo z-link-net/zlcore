@@ -118,4 +118,3 @@ comptime {
         @compileError("backends/zlstack/socket.zig violates isSocketApi contract");
     }
 }
-

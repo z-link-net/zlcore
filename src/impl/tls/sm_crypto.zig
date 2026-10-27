@@ -394,7 +394,6 @@ pub const Sm4Gcm = struct {
         out_ct: []u8,
         out_tag: *[16]u8,
     ) !void {
-
         var j0: [16]u8 = undefined;
         @memcpy(j0[0..12], nonce);
         j0[12] = 0;
