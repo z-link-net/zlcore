@@ -338,7 +338,7 @@ pub fn initRuntime() !void {
     // （原写法 max_lend_entries 未取 @max(buffer_count,...)，与 ABI 存在潜在分歧）。
     // control_capacity 只影响 .total_size/.control_shm（本处不消费，控制环位置直接取
     // resp.control_shm_offset），传入 v1 默认值不影响 rx..buffers 各偏移。
-    const reg = zabi.shm_pool.poolRegionOffsets(buffer_count, shm.g_pool_header.?.buffer_size, ring_capacity, zabi.AppControlShm.RING_CAPACITY);
+    const reg = zabi.shm_pool.ShmPool.poolRegionOffsets(buffer_count, shm.g_pool_header.?.buffer_size, ring_capacity, zabi.AppControlShm.RING_CAPACITY);
     const max_lend_entries = reg.max_lend_entries;
 
     shm.g_rx_ring = @as([*]shm.ShmSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + reg.rx_ring)))));
