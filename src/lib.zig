@@ -120,7 +120,6 @@ pub const utils = struct {
     // CPU 亲和性绑定工具
     pub const cpu_affinity = @import("utils/cpu_affinity.zig");
     // 全局共享状态（带缓存行对齐）
-    pub const shared_state = @import("utils/shared_state.zig");
     // 缓存行对齐包装器
     pub const cache_align = @import("utils/cache_align.zig");
     // 无锁 SPSC 环形缓冲区
@@ -171,6 +170,7 @@ test {
     _ = @import("impl/tls/tls_handshake.zig");
     _ = @import("impl/quic/quic_crypto.zig");
     _ = @import("impl/quic/quic_tls_handshake.zig");
+    _ = @import("impl/quic/quic_transport.zig");
     _ = @import("utils/secure_random.zig");
     _ = @import("utils/prometheus.zig");
     _ = @import("traits/socket.zig");

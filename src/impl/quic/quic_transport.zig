@@ -65,6 +65,9 @@ pub const QuicTransportProvider = struct {
         return udp_api.sendTo(handle, dst_ip, dst_port, data);
     }
 
+    /// 契约：当前 UDP 抽象面（zlstack daemon 控制命令与 posix sendTo）只携带
+    /// IPv4 u32 目的地址，非 IPv4 一律显式报 AddressFamilyNotSupported（绝不回落
+    /// 到其他通路）。完整 IPv6 支持需联动扩展 daemon IPC 命令布局，属跨仓工作。
     fn sendToAddr(ptr: *anyopaque, handle: tp.UdpHandle, addr: tp.RemoteAddr, data: []const u8) anyerror!usize {
         _ = ptr;
         if (addr.family != .ipv4) return error.AddressFamilyNotSupported;

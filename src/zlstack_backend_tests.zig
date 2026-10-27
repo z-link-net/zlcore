@@ -13,4 +13,5 @@ test {
     _ = @import("backends/zlstack/runtime.zig");
     _ = @import("backends/zlstack/shm.zig");
     _ = @import("backends/zlstack/udp.zig");
+    _ = @import("backends/zlstack/abi_layout_test.zig");
 }

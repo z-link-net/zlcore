@@ -327,6 +327,14 @@ fn incCounter(counter: *[16]u8) void {
     std.mem.writeInt(u32, counter[12..16], c, .big);
 }
 
+/// 尽力而为清零敏感材料：经 volatile 指针逐字节写入，阻止编译器把这次
+/// memset 当死存储优化掉（否则轮密钥/H 会残留在已释放的栈帧里）。
+inline fn secureWipe(comptime T: type, value: *T) void {
+    const bytes: [*]volatile u8 = @ptrCast(value);
+    var i: usize = 0;
+    while (i < @sizeOf(T)) : (i += 1) bytes[i] = 0;
+}
+
 pub const Sm4Gcm = struct {
     pub const key_length: usize = 16;
     pub const nonce_length: usize = 12;
@@ -338,8 +346,15 @@ pub const Sm4Gcm = struct {
         rk: [32]u32,
         h: [16]u8,
 
+        /// 清零预计算密钥材料。长会话 Ctx 在销毁时必须调用，
+        /// 避免轮密钥随对象内存复用而残留。
+        pub fn wipe(self: *Ctx) void {
+            secureWipe(Ctx, self);
+        }
+
         pub fn init(key: *const [16]u8) Ctx {
-            const rk = sm4KeyExpansion(key);
+            var rk = sm4KeyExpansion(key);
+            defer secureWipe(@TypeOf(rk), &rk);
             var zero_block: [16]u8 = [_]u8{0} ** 16;
             var h: [16]u8 = undefined;
             sm4EncryptBlock(&rk, &zero_block, &h);
@@ -378,9 +393,12 @@ pub const Sm4Gcm = struct {
         out_tag: *[16]u8,
     ) !void {
         // P2-9: 提取内部函数，支持 Ctx 复用预计算的轮密钥和 H 值
-        const rk = sm4KeyExpansion(key);
+        var rk = sm4KeyExpansion(key);
         var zero_block: [16]u8 = [_]u8{0} ** 16;
         var h: [16]u8 = undefined;
+        // 密钥卫生：一次性调用后清零栈上轮密钥与 H（P2-1）。
+        defer secureWipe(@TypeOf(rk), &rk);
+        defer secureWipe(@TypeOf(h), &h);
         sm4EncryptBlock(&rk, &zero_block, &h);
         return encryptWithRkAndH(&rk, &h, nonce, plaintext, aad, out_ct, out_tag);
     }
@@ -442,9 +460,12 @@ pub const Sm4Gcm = struct {
         out_pt: []u8,
     ) !usize {
         // P2-9: 提取内部函数，支持 Ctx 复用预计算的轮密钥和 H 值
-        const rk = sm4KeyExpansion(key);
+        var rk = sm4KeyExpansion(key);
         var zero_block: [16]u8 = [_]u8{0} ** 16;
         var h: [16]u8 = undefined;
+        // 密钥卫生：一次性调用后清零栈上轮密钥与 H（P2-1）。
+        defer secureWipe(@TypeOf(rk), &rk);
+        defer secureWipe(@TypeOf(h), &h);
         sm4EncryptBlock(&rk, &zero_block, &h);
         return decryptWithRkAndH(&rk, &h, nonce, ciphertext, tag, aad, out_pt);
     }

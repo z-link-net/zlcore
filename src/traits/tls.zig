@@ -91,6 +91,9 @@ pub const CipherSuite = enum {
     tls_aes_256_gcm_sha384,
     tls_chacha20_poly1305_sha256,
     // 国密套件 (GB/T 38636-2020 TLS 1.3 国密扩展)
+    // 能力边界：仅记录层 SM4-GCM（GB/T 32907）落地；握手签名仍为 ECDSA P-256
+    // 内置证书（非 SM2），KDF/摘要沿用 SHA-256（非 SM3）。与严格按
+    // GB/T 38636 实现的对端无法互操作，仅限内部闭环使用。
     tls_sm4_gcm_sm3,
     // 后量子混合套件 (X25519 + ML-KEM-768)
     tls_mlkem768_x25519_sha256,
