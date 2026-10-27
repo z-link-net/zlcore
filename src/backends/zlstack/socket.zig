@@ -49,6 +49,13 @@ pub const handoffTakeover = ipc_client.handoffTakeover;
 pub const accept = ipc_client.accept;
 pub const acceptOn = ipc_client.acceptOn;
 pub const acceptBatch = ipc_client.acceptBatch;
+
+/// 一期桩：zlstack（AF_XDP 用户态栈）后端暂未透传对端地址——需 daemon + ABI v2
+/// 供数（见 zlstack/docs/waf-peer-passthrough-abii-plan.md）。返回 null → WAF 按“身份未知”放行，
+/// 不误杀。posix 后端则返回真实 IPv4。
+pub fn peerAddr(_: u64) ?socket_traits.PeerAddr {
+    return null;
+}
 pub const hasPendingAccepts = ipc_client.hasPendingAccepts;
 pub const connect = ipc_client.connect;
 

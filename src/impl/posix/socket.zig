@@ -458,6 +458,19 @@ pub fn accept(listener_id: u64) !u64 {
     return HandleCodec.encodePosixFd(conn_fd);
 }
 
+/// WAF：返回 TCP 连接对端 IPv4。仅 AF_INET 有效；IPv6/未知/非 fd → null。
+/// 每连接至多在 accept 后调用一次（非数据面热路径）：惰性 getpeername，无缓存/无生命周期负担。
+pub fn peerAddr(conn_id: u64) ?socket_traits.PeerAddr {
+    const fd: std.posix.socket_t = HandleCodec.decodePosixFd(conn_id) orelse return null;
+    var sa: std.posix.sockaddr = undefined;
+    var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr);
+    std.posix.getpeername(fd, &sa, &len) catch return null;
+    if (sa.family != std.posix.AF.INET) return null; // 一期仅 IPv4
+    // sockaddr(family u16 + data[14]=16B) 与 sockaddr.in(16B) 位布局一致
+    const in: std.posix.sockaddr.in = @bitCast(sa);
+    return .{ .ip4 = in.addr, .port = in.port, .family = sa.family, .generation = 0 };
+}
+
 pub fn acceptOn(listener_id: u64, worker_id: u16) !u64 {
     _ = worker_id;
     return accept(listener_id);

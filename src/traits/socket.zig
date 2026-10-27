@@ -18,6 +18,18 @@ pub const SocketEvent = struct {
     data_len: usize = 0, // 数据长度
 };
 
+/// TCP 对端地址（WAF L3/L4 身份维度）。由后端 peerAddr(conn_id) 透传给应用层。
+/// 一期仅 IPv4：family==AF.INET(2) 时 ip4 有效；IPv6/未知返回 null（身份未知 → 上层放行）。
+/// 注意：peerAddr 是后端的“可选能力方法”，不纳入 isSocketApi 最小契约；
+/// 应用层须用 comptime @hasDecl(Net, "peerAddr") 守卫调用。
+/// 见 zlstack/docs/waf-peer-passthrough-abii-plan.md（ABI 透传二期）。
+pub const PeerAddr = struct {
+    ip4: u32 = 0,        // 网络序 IPv4
+    port: u16 = 0,       // 网络端口（网络序）
+    family: u16 = 0,     // 地址族：2=AF_INET
+    generation: u64 = 0, // 连接代际（防 conn_id 复用 ABA）；一期后端恒 0
+};
+
 /// Worker 配置信息
 pub const WorkerConfig = struct {
     worker_id: u16, // Worker ID
