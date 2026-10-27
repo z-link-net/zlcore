@@ -360,3 +360,46 @@ test "poll public entry points keep their signatures" {
     _ = @TypeOf(reapOn);
     _ = @TypeOf(reapOnBatch);
 }
+
+// ==== P1-4 盲区确定性单测（2026-10-27 第二轮评估）====
+
+test "hasControlPlaneWork blocks busy-skip for every pending source" {
+    const testing = std.testing;
+    // 干净基线：可计数源清零、环引用摘除（其他测试的 global 保存/恢复机制保证无残留）。
+    const saved_ctrl = shm.g_control_shm;
+    const saved_header = shm.g_pool_header;
+    shm.g_control_shm = null;
+    shm.g_pool_header = null; // rxRingHasPending / udpAnySubRingHasPending 均为 false
+    const saved_close = close_queue.g_pending_close_count.swap(0, .acq_rel);
+    const saved_prx = pending_rx.g_pending_rx_count.swap(0, .acq_rel);
+    defer {
+        _ = close_queue.g_pending_close_count.swap(saved_close, .release);
+        _ = pending_rx.g_pending_rx_count.swap(saved_prx, .release);
+        shm.g_control_shm = saved_ctrl;
+        shm.g_pool_header = saved_header;
+    }
+
+    try testing.expect(!hasControlPlaneWork());
+
+    // 单调性：任意一个 pending 源非空都必须解除跳过配额。
+    _ = close_queue.g_pending_close_count.swap(1, .release);
+    try testing.expect(hasControlPlaneWork());
+    _ = close_queue.g_pending_close_count.swap(0, .release);
+    try testing.expect(!hasControlPlaneWork());
+
+    _ = pending_rx.g_pending_rx_count.swap(1, .release);
+    try testing.expect(hasControlPlaneWork());
+    _ = pending_rx.g_pending_rx_count.swap(0, .release);
+    try testing.expect(!hasControlPlaneWork());
+
+    // accept 深度（hasPendingAccepts → AppControlShm.getAcceptDepth）
+    var ctrl: zabi.AppControlShm = undefined;
+    ctrl.init();
+    var entry = std.mem.zeroes(zabi.AppAcceptEntry);
+    entry.conn_id = 96001;
+    _ = ctrl.pushAcceptBatch(&[_]zabi.AppAcceptEntry{entry});
+    shm.g_control_shm = &ctrl;
+    try testing.expect(hasControlPlaneWork());
+    shm.g_control_shm = null;
+    try testing.expect(!hasControlPlaneWork());
+}

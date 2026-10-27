@@ -149,3 +149,42 @@ test "enqueuePendingClose keeps count and queue length in sync" {
     pending_closes_mutex.unlock();
     g_pending_close_count.store(before, .release);
 }
+
+// ==== P1-4 盲区确定性单测（2026-10-27 第二轮评估）====
+
+test "flushPendingCloses drains the queue and clears count when every transport is dead" {
+    const testing = std.testing;
+    const saved_uds = ipc.uds_fd;
+    const saved_conns = ipc.ipc_connections;
+    const saved_ctrl = shm.g_control_shm;
+    const saved_ring = shm.g_close_ring;
+    const saved_conn_count = ipc.ipc_connection_count;
+    // 全通道不可用：无 control shm、无旧 close ring、UDS fd 已死（EBADF=永久错误分支）。
+    ipc.uds_fd = -1;
+    ipc.ipc_connections = [_]ipc.IpcConnection{.{}} ** ipc.MAX_IPC_CONNECTIONS;
+    ipc.ipc_connection_count = 0;
+    shm.g_control_shm = null;
+    shm.g_close_ring = null;
+    defer {
+        ipc.uds_fd = saved_uds;
+        ipc.ipc_connections = saved_conns;
+        ipc.ipc_connection_count = saved_conn_count;
+        shm.g_control_shm = saved_ctrl;
+        shm.g_close_ring = saved_ring;
+    }
+
+    flushPendingCloses(); // 清掉历史残留，建立干净基线
+    const before = g_pending_close_count.load(.acquire);
+    try testing.expectEqual(@as(usize, 0), before);
+
+    enqueuePendingClose(95001);
+    enqueuePendingClose(95002);
+    try testing.expectEqual(@as(usize, 2), g_pending_close_count.load(.acquire));
+    try testing.expectEqual(@as(usize, 2), pending_closes.items.len);
+
+    flushPendingCloses();
+    // 永久性错误批次被丢弃推进（防死循环设计），队列与计数必须双双归零，
+    // 维持「计数 == 队列长度」不变式，避免 hasControlPlaneWork 永久假阳性。
+    try testing.expectEqual(@as(usize, 0), g_pending_close_count.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), pending_closes.items.len);
+}

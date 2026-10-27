@@ -334,52 +334,22 @@ pub fn initRuntime() !void {
     const ring_capacity = shm.g_pool_header.?.ring_capacity;
     const buffer_count = shm.g_pool_header.?.buffer_count;
 
-    const max_lend_entries = zabi.shm_pool.MAX_AF_XDP_QUEUES * zabi.shm_pool.MAX_LEND_STACK_PER_QUEUE;
+    // F3: 复用 ABI 单一权威布局源，不再在消费端手工复刻 region 偏移走位
+    // （原写法 max_lend_entries 未取 @max(buffer_count,...)，与 ABI 存在潜在分歧）。
+    // control_capacity 只影响 .total_size/.control_shm（本处不消费，控制环位置直接取
+    // resp.control_shm_offset），传入 v1 默认值不影响 rx..buffers 各偏移。
+    const reg = zabi.shm_pool.poolRegionOffsets(buffer_count, shm.g_pool_header.?.buffer_size, ring_capacity, zabi.AppControlShm.RING_CAPACITY);
+    const max_lend_entries = reg.max_lend_entries;
 
-    var current_offset: usize = std.mem.alignForward(usize, @sizeOf(shm.ShmPoolHeader), 64);
-    const rx_ring_offset = current_offset;
-    current_offset += @sizeOf(shm.ShmSlot) * ring_capacity;
-    current_offset = std.mem.alignForward(usize, current_offset, 64);
-
-    const tx_ring_offset = current_offset;
-    current_offset += @sizeOf(shm.ShmSlot) * ring_capacity;
-    current_offset = std.mem.alignForward(usize, current_offset, 64);
-
-    const ref_counts_offset = current_offset;
-    current_offset += @sizeOf(std.atomic.Value(u32)) * buffer_count;
-    current_offset = std.mem.alignForward(usize, current_offset, 64);
-
-    const free_stack_offset = current_offset;
-    current_offset += @sizeOf(u32) * buffer_count;
-    current_offset = std.mem.alignForward(usize, current_offset, 64);
-
-    const lend_stack_offset = current_offset;
-    current_offset += @sizeOf(u64) * max_lend_entries;
-    current_offset = std.mem.alignForward(usize, current_offset, 64);
-
-    const accept_ring_offset = current_offset;
-    current_offset += @sizeOf(shm.ShmAcceptSlot) * shm.LIFECYCLE_RING_CAPACITY;
-    current_offset = std.mem.alignForward(usize, current_offset, 64);
-
-    const close_ring_offset = current_offset;
-    current_offset += @sizeOf(shm.ShmCloseSlot) * shm.LIFECYCLE_RING_CAPACITY;
-    current_offset = std.mem.alignForward(usize, current_offset, 64);
-
-    const udp_rx_ring_offset = current_offset;
-    current_offset += @sizeOf(zabi.shm_pool.ShmUdpDesc) * (zabi.shm_pool.DEFAULT_UDP_SUB_RING_CAPACITY * zabi.shm_pool.MAX_SHM_SHARDS);
-    current_offset = std.mem.alignForward(usize, current_offset, 64);
-
-    const buffers_offset = current_offset;
-
-    shm.g_rx_ring = @as([*]shm.ShmSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + rx_ring_offset)))));
-    shm.g_tx_ring = @as([*]shm.ShmSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + tx_ring_offset)))));
-    shm.g_ref_counts = @as([*]std.atomic.Value(u32), @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + ref_counts_offset)))));
-    shm.g_free_stack = @as([*]u32, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + free_stack_offset)))));
-    shm.g_lend_stack = @as([*]u64, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + lend_stack_offset)))))[0..max_lend_entries];
-    shm.g_accept_ring = @as([*]shm.ShmAcceptSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + accept_ring_offset)))));
-    shm.g_close_ring = @as([*]shm.ShmCloseSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + close_ring_offset)))));
-    shm.g_udp_rx_ring = @as([*]zabi.shm_pool.ShmUdpDesc, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + udp_rx_ring_offset)))));
-    shm.g_buffers = @as([*]u8, @ptrFromInt(base_addr + buffers_offset));
+    shm.g_rx_ring = @as([*]shm.ShmSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + reg.rx_ring)))));
+    shm.g_tx_ring = @as([*]shm.ShmSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + reg.tx_ring)))));
+    shm.g_ref_counts = @as([*]std.atomic.Value(u32), @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + reg.ref_counts)))));
+    shm.g_free_stack = @as([*]u32, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + reg.free_stack)))));
+    shm.g_lend_stack = @as([*]u64, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + reg.lend_stack)))))[0..max_lend_entries];
+    shm.g_accept_ring = @as([*]shm.ShmAcceptSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + reg.accept_ring)))));
+    shm.g_close_ring = @as([*]shm.ShmCloseSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + reg.close_ring)))));
+    shm.g_udp_rx_ring = @as([*]zabi.shm_pool.ShmUdpDesc, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + reg.udp_rx_ring)))));
+    shm.g_buffers = @as([*]u8, @ptrFromInt(base_addr + reg.buffers));
     shm.g_buffer_count = buffer_count;
     shm.g_buffer_size = shm.g_pool_header.?.buffer_size;
 
@@ -1086,6 +1056,42 @@ var accept_batch_mutex = Mutex{};
 /// 一次 IPC 往返批量接受多个连接，替代逐连接 accept_conn 串行链。
 /// 返回实际接受的连接数；out_conns 前 count 项为已建立的 conn_id。
 /// count == 0 表示 listener 当前无待接受连接（daemon 已回空响应）。
+/// 安装一条已从 SHM accept 环弹出的连接到本地连接缓存（新旧两条 accept
+/// 路径共用）。所有失败路径统一以 enqueuePendingClose 补偿：daemon 侧连接
+/// 已弹出且不会有人再本地承载，不投递 close 就会成为无人清理的孤儿连接。
+/// 返回安装是否成功；调用方只把成功的 conn_id 压实写入 out_conns 并计入返回值。
+inline fn installShmAcceptedConn(conn_id: u64, queue_id: u16) bool {
+    var mixed = runtime.g_conn_owner_counter.fetchAdd(1, .monotonic) ^ 0x9E3779B97F4A7C15;
+    mixed ^= mixed >> 17;
+    mixed ^= mixed >> 31;
+    const conn_owner: u16 = @intCast(mixed % @as(u64, @intCast(@max(runtime.g_worker_count, 1))));
+
+    const c = conn.allocConn() catch {
+        // OOM: 环上已弹出的 daemon 侧连接无法本地承载，异步 close 回收。
+        close_queue.enqueuePendingClose(conn_id);
+        return false;
+    };
+    c.conn_id = conn_id;
+    c.setState(.connected);
+    c.rx_eventfd = -1;
+    c.tx_eventfd = ipc.app_tx_eventfd;
+    c.partial_desc = null;
+    c.mutex = .{};
+    c.ipc_owned = true;
+    c.owner_worker_id = conn_owner;
+    c.queue_id = @intCast(queue_id);
+    conn.putConnCached(conn_id, c) catch {
+        conn.releaseConn(c);
+        // 此前只 releaseConn：本地不再持有该连接，daemon 侧连接成为无主孤儿。
+        close_queue.enqueuePendingClose(conn_id);
+        return false;
+    };
+    if (pending_rx.hasPendingRx(conn_id)) {
+        pending_rx.replayPendingRxForConn(conn_id);
+    }
+    return true;
+}
+
 pub fn acceptBatch(listener_id: u64, max_count: usize, out_conns: []u64) !usize {
     accept_batch_mutex.lock();
     defer accept_batch_mutex.unlock();
@@ -1098,40 +1104,20 @@ pub fn acceptBatch(listener_id: u64, max_count: usize, out_conns: []u64) !usize 
         var entries: [zabi.ipc.ACCEPT_BATCH_MAX]zabi.AppAcceptEntry = undefined;
         const popped = ctrl.popAcceptBatch(entries[0..want]);
         if (popped > 0) {
-            for (0..popped) |i| {
-                const conn_id = entries[i].conn_id;
-                out_conns[i] = conn_id;
-
-                var mixed = runtime.g_conn_owner_counter.fetchAdd(1, .monotonic) ^ 0x9E3779B97F4A7C15;
-                mixed ^= mixed >> 17;
-                mixed ^= mixed >> 31;
-                const conn_owner: u16 = @intCast(mixed % @as(u64, @intCast(@max(runtime.g_worker_count, 1))));
-
-                const c = conn.allocConn() catch {
-                    // OOM: 环上已弹出的 daemon 侧连接无法本地承载，异步 close
-                    // 回收，保持 fail-closed 语义（不产生孤儿连接）。
-                    close_queue.enqueuePendingClose(conn_id);
-                    continue;
-                };
-                c.conn_id = conn_id;
-                c.setState(.connected);
-                c.rx_eventfd = -1;
-                c.tx_eventfd = ipc.app_tx_eventfd;
-                c.partial_desc = null;
-                c.mutex = .{};
-                c.ipc_owned = true;
-                c.owner_worker_id = conn_owner;
-                c.queue_id = @intCast(entries[i].queue_id);
-                conn.putConnCached(conn_id, c) catch {
-                    conn.releaseConn(c);
-                    continue;
-                };
-                if (pending_rx.hasPendingRx(conn_id)) {
-                    pending_rx.replayPendingRxForConn(conn_id);
+            var installed: usize = 0;
+            for (entries[0..popped]) |e| {
+                // 只有安装成功才写入 out_conns：失败槽位已被补偿 close，
+                // 绝不进入返回值（此前返回 popped 会把失败连接上报为成功）。
+                if (installShmAcceptedConn(e.conn_id, e.queue_id)) {
+                    out_conns[installed] = e.conn_id;
+                    installed += 1;
                 }
             }
-            if (popped > 0) runtime.recordAcceptActivity();
-            return popped;
+            if (installed > 0) {
+                runtime.recordAcceptActivity();
+                return installed;
+            }
+            // 全部安装失败（补偿 close 已投递）：落入后续路径取新连接，而非返回幽灵计数。
         }
     }
 
@@ -1140,40 +1126,18 @@ pub fn acceptBatch(listener_id: u64, max_count: usize, out_conns: []u64) !usize 
         var slots: [zabi.ipc.ACCEPT_BATCH_MAX]shm.ShmAcceptSlot = undefined;
         const popped = shm.poolAcceptPopBatch(slots[0..want]);
         if (popped > 0) {
-            for (0..popped) |i| {
-                const conn_id = slots[i].conn_id;
-                out_conns[i] = conn_id;
-
-                var mixed = runtime.g_conn_owner_counter.fetchAdd(1, .monotonic) ^ 0x9E3779B97F4A7C15;
-                mixed ^= mixed >> 17;
-                mixed ^= mixed >> 31;
-                const conn_owner: u16 = @intCast(mixed % @as(u64, @intCast(@max(runtime.g_worker_count, 1))));
-
-                const c = conn.allocConn() catch {
-                    // OOM: 环上已弹出的 daemon 侧连接无法本地承载，异步 close
-                    // 回收，保持 fail-closed 语义（不产生孤儿连接）。
-                    close_queue.enqueuePendingClose(conn_id);
-                    continue;
-                };
-                c.conn_id = conn_id;
-                c.setState(.connected);
-                c.rx_eventfd = -1;
-                c.tx_eventfd = ipc.app_tx_eventfd;
-                c.partial_desc = null;
-                c.mutex = .{};
-                c.ipc_owned = true;
-                c.owner_worker_id = conn_owner;
-                c.queue_id = slots[i].queue_id;
-                conn.putConnCached(conn_id, c) catch {
-                    conn.releaseConn(c);
-                    continue;
-                };
-                if (pending_rx.hasPendingRx(conn_id)) {
-                    pending_rx.replayPendingRxForConn(conn_id);
+            var installed: usize = 0;
+            for (slots[0..popped]) |s| {
+                if (installShmAcceptedConn(s.conn_id, s.queue_id)) {
+                    out_conns[installed] = s.conn_id;
+                    installed += 1;
                 }
             }
-            if (popped > 0) runtime.recordAcceptActivity();
-            return popped;
+            if (installed > 0) {
+                runtime.recordAcceptActivity();
+                return installed;
+            }
+            // 全部安装失败：继续走 UDS 命令路径。
         }
     }
 
@@ -1371,4 +1335,64 @@ test "in-flight command slot enforces single-owner acquisition" {
     try std.testing.expect(peekInFlight() == null);
     try std.testing.expect(claimInFlight(&other));
     releaseInFlight();
+}
+
+// ==== P1-4 盲区确定性单测（2026-10-27 第二轮评估）====
+
+test "acceptBatch SHM fast path installs connections and compacts the returned prefix" {
+    const testing = std.testing;
+    const id_a: u64 = 94101;
+    const id_b: u64 = 94102;
+
+    const saved_count = ipc.ipc_connection_count;
+    const saved_uds = ipc.uds_fd;
+    const saved_ctrl = shm.g_control_shm;
+    ipc.ipc_connection_count = 1;
+    ipc.uds_fd = 0; // 入口校验要求已连接；SHM 快路径不触碰 fd（fd 0 非 socket，误走 UDS 必报硬错）。
+    shm.g_control_shm = null;
+    defer {
+        ipc.ipc_connection_count = saved_count;
+        ipc.uds_fd = saved_uds;
+        shm.g_control_shm = saved_ctrl;
+    }
+
+    var ctrl: zabi.AppControlShm = undefined;
+    ctrl.init();
+    shm.g_control_shm = &ctrl;
+
+    var entries: [2]zabi.AppAcceptEntry = .{
+        std.mem.zeroes(zabi.AppAcceptEntry),
+        std.mem.zeroes(zabi.AppAcceptEntry),
+    };
+    entries[0].conn_id = id_a;
+    entries[0].queue_id = 3;
+    entries[1].conn_id = id_b;
+    entries[1].queue_id = 4;
+    try testing.expectEqual(@as(usize, 2), ctrl.pushAcceptBatch(&entries));
+
+    var out: [4]u64 = undefined;
+    const n = try acceptBatch(0, 4, &out);
+    // 压实语义：返回值只计安装成功的连接，两条都成功 → 2 且顺序保持。
+    try testing.expectEqual(@as(usize, 2), n);
+    try testing.expectEqual(id_a, out[0]);
+    try testing.expectEqual(id_b, out[1]);
+
+    const ca = conn.getConn(id_a) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(id_a, ca.conn_id);
+    try testing.expect(ca.ipc_owned);
+    try testing.expectEqual(@as(u8, 3), ca.queue_id);
+    const cb = conn.getConnCached(id_b) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u8, 4), cb.queue_id);
+
+    // 环已排空：不得返回幽灵计数。无 control shm / 旧 accept ring 时只能落
+    // UDS 路径，而 fd 0 非 socket → 必须硬失败而非假成功。
+    shm.g_control_shm = null;
+    if (acceptBatch(0, 4, &out)) |_| {
+        return error.TestUnexpectedResult; // 关键断言在成功分支：空环绝不允许成功返回计数。
+    } else |_| {
+        // 失败形态不限（fd 0 非 socket / NotConnected），只要求「不可能成功」。
+    }
+
+    if (conn.removeConnCached(id_a)) |c| conn.releaseConn(c);
+    if (conn.removeConnCached(id_b)) |c| conn.releaseConn(c);
 }

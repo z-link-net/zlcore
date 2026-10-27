@@ -386,3 +386,38 @@ test "real SHM ring drain returns rejected OOM descriptors exactly once" {
     releaseShmBuffer(null, c.rx_descs.items[0].buf_index);
     try testing.expectEqual(@as(u32, 1), pool.ref_counts[1].load(.acquire));
 }
+
+// ==== P1-4 盲区确定性单测（2026-10-27 第二轮评估）====
+
+test "local event queue round-trips FIFO and resets cursor after full drain" {
+    const testing = std.testing;
+    const w: u16 = 0;
+    const actual = runtime.getActualWorkerId(w);
+    const ws = &worker_epoll.g_worker_states[actual % worker_epoll.g_worker_states.len];
+
+    // 清空残留（含上一轮可能留下的 pending ERR 标记，避免兜底路径污染首条断言）。
+    _ = conn.takePendingRxError(actual);
+    while (dequeueLocalEvent(w) != null) {}
+
+    try enqueueLocalEventNoWake(w, .{ .typ = .recv_ready, .conn_id = 97001 });
+    try enqueueLocalEventNoWake(w, .{ .typ = .send_ready, .conn_id = 97002 });
+
+    const e1 = dequeueLocalEvent(w) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EventType.recv_ready, e1.typ);
+    try testing.expectEqual(@as(u64, 97001), e1.conn_id.?);
+    const e2 = dequeueLocalEvent(w) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 97002), e2.conn_id.?);
+
+    // 队列排空：head 追平 len → 触发 clearRetainingCapacity 压实并复位游标，
+    // 随后走 takePendingRxError 兜底（未标记 → null）。
+    try testing.expectEqual(@as(?SocketEvent, null), dequeueLocalEvent(w));
+    try testing.expectEqual(@as(usize, 0), ws.event_head);
+    try testing.expectEqual(@as(usize, 0), ws.event_queue.items.len);
+
+    // 压实后仍可继续收放（游标复位没有破坏队列复用）。
+    try enqueueLocalEventNoWake(w, .{ .typ = .closed, .conn_id = 97003 });
+    const e3 = dequeueLocalEvent(w) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 97003), e3.conn_id.?);
+    _ = conn.takePendingRxError(actual);
+    while (dequeueLocalEvent(w) != null) {}
+}
