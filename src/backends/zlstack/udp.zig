@@ -327,6 +327,60 @@ pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8)
     return write_len;
 }
 
+/// UDP 批量极速下发（P0-PERF: 一次原子无锁获取 socket、单次批量写入 TX ring，单次批量 eventfd 通知）
+pub fn udpSendBatch(handle: UdpHandle, msgs: anytype) usize {
+    if (msgs.len == 0) return 0;
+    const sock = acquireSock(handle) orelse return 0;
+    defer releaseSock(sock);
+
+    const state = sockState(sock);
+    if (state != .bound) return 0;
+
+    const buffers = shm.g_buffers orelse return 0;
+    const buf_size = shm.g_buffer_size;
+
+    var descs: [64]ShmDescriptor = undefined;
+    const batch_count = @min(msgs.len, 64);
+    var valid_count: usize = 0;
+
+    for (msgs[0..batch_count]) |m| {
+        if (m.dst.family != .ipv4) break;
+        const buf_ptr_idx = shm.shmAllocBufferWithWatermark(false) orelse break;
+        const slice = buffers[buf_ptr_idx * buf_size .. (buf_ptr_idx + 1) * buf_size];
+        const write_len = @min(slice.len, m.data.len);
+        @memcpy(slice[0..write_len], m.data[0..write_len]);
+
+        const encoded_conn_id: u64 = @as(u64, m.dst.ip) << 32 | @as(u64, m.dst.port) << 16 | (@as(u64, sock.local_port) & 0xFFFF);
+        descs[valid_count] = ShmDescriptor{
+            .conn_id = encoded_conn_id,
+            .buf_index = buf_ptr_idx,
+            .offset = 0,
+            .len = @intCast(write_len),
+            .flags = ShmDescriptor.FLAG_UDP,
+        };
+        valid_count += 1;
+    }
+
+    if (valid_count == 0) return 0;
+
+    const pushed = shm.txPushBatch(descs[0..valid_count]);
+    if (pushed < valid_count) {
+        for (descs[pushed..valid_count]) |d| {
+            shm.shmReleaseBuffer(d.buf_index);
+        }
+    }
+
+    if (pushed > 0) {
+        const sock_tx_fd = sock.tx_eventfd.load(.acquire);
+        const tx_fd = if (sock_tx_fd >= 0) sock_tx_fd else ipc.app_tx_eventfd;
+        if (tx_fd >= 0) {
+            transfer.notifyTxFd(tx_fd);
+        }
+    }
+
+    return pushed;
+}
+
 pub fn udpRecv(handle: UdpHandle, out: []u8) !UdpRecv {
     const sock = acquireSock(handle) orelse return error.BadFd;
     defer releaseSock(sock);
@@ -400,6 +454,35 @@ pub fn recvUdpZc(handle: UdpHandle) !@import("../../traits/socket.zig").UdpDatag
     }
 
     return error.WouldBlock;
+}
+
+/// UDP 批量零拷贝接收（P0-PERF: 一次无锁/原子获取 socket，批量提取描述符并映射缓冲区视图）
+pub fn recvUdpBatchZc(handle: UdpHandle, out: []@import("../../traits/socket.zig").UdpDatagramView) usize {
+    if (out.len == 0) return 0;
+    const sock = acquireSock(handle) orelse return 0;
+    defer releaseSock(sock);
+
+    const buffers = shm.g_buffers orelse return 0;
+    const buf_size = shm.g_buffer_size;
+
+    var descs: [64]zabi.shm_pool.ShmUdpDesc = undefined;
+    const max_batch = @min(out.len, 64);
+    const popped = shm.poolUdpRxPopCachedBatch(null, descs[0..max_batch]);
+    if (popped == 0) return 0;
+
+    for (0..popped) |i| {
+        const d = &descs[i];
+        const base_idx = d.slot_id * buf_size + d.data_offset;
+        out[i] = .{
+            .data = buffers[base_idx .. base_idx + d.data_len],
+            .remote_ip = d.src_ip,
+            .remote_port = d.src_port,
+            .local_port = d.dst_port,
+            .lease_handle = @ptrFromInt(@as(usize, d.slot_id) + 2),
+            .gso_size = d.gso_size,
+        };
+    }
+    return popped;
 }
 
 // ==== P1-3 盲区确定性单测：UDP 热日志采样 / socket 引用计数生命周期 ====

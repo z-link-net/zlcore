@@ -569,6 +569,11 @@ pub fn poolRxConsumeForWorker(caller_worker_id: ?u16, context: anytype, comptime
     for (0..zabi.shm_pool.MAX_SHM_SHARDS) |step| {
         const s = (start_shard + step) % zabi.shm_pool.MAX_SHM_SHARDS;
         const sub_ring = &header.rx_sub_rings[s];
+        // 双检快径：队列空时无需 CAS 争用锁
+        const r_pre = sub_ring.read_index.load(.monotonic);
+        const w_pre = sub_ring.write_index.load(.acquire);
+        if (r_pre == w_pre) continue;
+
         if (sub_ring.drain_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null) continue;
         defer sub_ring.drain_lock.store(false, .release);
         const r = sub_ring.read_index.load(.monotonic);
@@ -603,6 +608,10 @@ pub fn poolRxPopBatchForWorker(caller_worker_id: ?u16, out_descs: []ShmDescripto
     while (step < zabi.shm_pool.MAX_SHM_SHARDS and total_popped < out_descs.len) : (step += 1) {
         const s = (start_shard + step) % zabi.shm_pool.MAX_SHM_SHARDS;
         const sub_ring = &header.rx_sub_rings[s];
+
+        const r_pre = sub_ring.read_index.load(.monotonic);
+        const w_pre = sub_ring.write_index.load(.acquire);
+        if (r_pre == w_pre) continue;
 
         // 非阻塞 tryLock: 保证同一时刻只有一个 worker 收割该 sub-ring
         if (sub_ring.drain_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null) {
@@ -680,6 +689,18 @@ pub fn udpAnySubRingHasPending() bool {
     return false;
 }
 
+/// 检查当前 Worker 专属 Sub-Ring 是否有待处理报文（精准判定，杜绝无流量 Worker 假唤醒空转）
+pub fn udpWorkerSubRingHasPending(wid: ?u16) bool {
+    if (g_udp_rx_ring == null or g_pool_header == null) return false;
+    const caller_wid = wid orelse tl_worker_id orelse return udpAnySubRingHasPending();
+    const w_step: usize = if (tl_worker_count > 0) @min(@as(usize, tl_worker_count), zabi.shm_pool.MAX_SHM_SHARDS) else zabi.shm_pool.MAX_SHM_SHARDS;
+    var s = @as(usize, caller_wid);
+    while (s < zabi.shm_pool.MAX_SHM_SHARDS) : (s += w_step) {
+        if (udpSubRingHasPending(s)) return true;
+    }
+    return false;
+}
+
 pub fn poolUdpRxPopBatch(caller_worker_id: ?u16, out_descs: []zabi.shm_pool.ShmUdpDesc) usize {
     if (out_descs.len == 0 or g_udp_rx_ring == null or g_pool_header == null) return 0;
     const ring = g_udp_rx_ring.?;
@@ -698,6 +719,10 @@ pub fn poolUdpRxPopBatch(caller_worker_id: ?u16, out_descs: []zabi.shm_pool.ShmU
         var s = @as(usize, wid);
         while (s < zabi.shm_pool.MAX_SHM_SHARDS and total_popped < out_descs.len) : (s += w_step) {
             const sub_ring = &header.udp_rx_sub_rings[s];
+            const r_pre = sub_ring.read_index.load(.monotonic);
+            const w_pre = sub_ring.write_index.load(.acquire);
+            if (r_pre == w_pre) continue;
+
             if (sub_ring.drain_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null) {
                 continue;
             }
@@ -729,6 +754,10 @@ pub fn poolUdpRxPopBatch(caller_worker_id: ?u16, out_descs: []zabi.shm_pool.ShmU
         var s: usize = 0;
         while (s < zabi.shm_pool.MAX_SHM_SHARDS and total_popped < out_descs.len) : (s += 1) {
             const sub_ring = &header.udp_rx_sub_rings[s];
+            const r_pre = sub_ring.read_index.load(.monotonic);
+            const w_pre = sub_ring.write_index.load(.acquire);
+            if (r_pre == w_pre) continue;
+
             if (sub_ring.drain_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null) {
                 continue;
             }
@@ -759,19 +788,45 @@ pub fn poolUdpRxPopBatch(caller_worker_id: ?u16, out_descs: []zabi.shm_pool.ShmU
     return total_popped;
 }
 
-threadlocal var tl_udp_rx_cache: [32]zabi.shm_pool.ShmUdpDesc = undefined;
+threadlocal var tl_udp_rx_cache: [64]zabi.shm_pool.ShmUdpDesc = undefined;
 threadlocal var tl_udp_rx_head: usize = 0;
 threadlocal var tl_udp_rx_count: usize = 0;
 
-pub fn poolUdpRxPop(out_desc: *zabi.shm_pool.ShmUdpDesc) bool {
+pub fn poolUdpRxPopCachedBatch(caller_worker_id: ?u16, out_descs: []zabi.shm_pool.ShmUdpDesc) usize {
+    if (out_descs.len == 0) return 0;
+    var popped: usize = 0;
+    while (tl_udp_rx_head < tl_udp_rx_count and popped < out_descs.len) {
+        out_descs[popped] = tl_udp_rx_cache[tl_udp_rx_head];
+        tl_udp_rx_head += 1;
+        popped += 1;
+    }
     if (tl_udp_rx_head >= tl_udp_rx_count) {
         tl_udp_rx_head = 0;
-        tl_udp_rx_count = poolUdpRxPopBatch(tl_worker_id, &tl_udp_rx_cache);
-        if (tl_udp_rx_count == 0) return false;
+        tl_udp_rx_count = 0;
     }
-    out_desc.* = tl_udp_rx_cache[tl_udp_rx_head];
-    tl_udp_rx_head += 1;
-    return true;
+    if (out_descs.len - popped >= 32) {
+        const more = poolUdpRxPopBatch(caller_worker_id, out_descs[popped..]);
+        popped += more;
+        return popped;
+    }
+    if (popped < out_descs.len) {
+        tl_udp_rx_count = poolUdpRxPopBatch(caller_worker_id, &tl_udp_rx_cache);
+        while (tl_udp_rx_head < tl_udp_rx_count and popped < out_descs.len) {
+            out_descs[popped] = tl_udp_rx_cache[tl_udp_rx_head];
+            tl_udp_rx_head += 1;
+            popped += 1;
+        }
+    }
+    return popped;
+}
+
+pub fn poolUdpRxPop(out_desc: *zabi.shm_pool.ShmUdpDesc) bool {
+    var one: [1]zabi.shm_pool.ShmUdpDesc = undefined;
+    if (poolUdpRxPopCachedBatch(null, &one) == 1) {
+        out_desc.* = one[0];
+        return true;
+    }
+    return false;
 }
 
 pub fn poolAcceptPopBatch(out_slots: []ShmAcceptSlot) usize {

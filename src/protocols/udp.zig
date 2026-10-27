@@ -74,6 +74,20 @@ pub inline fn recvDatagramZc(handle: Handle) !UdpDatagramView {
     return try backend_socket.recvUdpZc(handle);
 }
 
+/// 批量接收 UDP 结构化零拷贝数据报
+pub inline fn recvBatchZc(handle: Handle, out: []UdpDatagramView) usize {
+    if (comptime @hasDecl(backend_socket, "recvUdpBatchZc")) {
+        return backend_socket.recvUdpBatchZc(handle, out);
+    }
+    var count: usize = 0;
+    while (count < out.len) {
+        const dgram = recvDatagramZc(handle) catch break;
+        out[count] = dgram;
+        count += 1;
+    }
+    return count;
+}
+
 /// 设置当前线程的 Worker ID（用于 SHM UDP 接收分片 1:1 亲和性）
 pub inline fn setThreadWorkerId(wid: u16) void {
     if (comptime @hasDecl(backend_socket, "setThreadWorkerId")) {
@@ -93,4 +107,17 @@ pub inline fn flushPendingTxNotify() void {
     if (comptime @hasDecl(backend_socket, "flushPendingTxNotify")) {
         backend_socket.flushPendingTxNotify();
     }
+}
+
+/// 批量发送多个 UDP 数据报
+pub inline fn sendBatch(handle: Handle, msgs: anytype) usize {
+    if (comptime @hasDecl(backend_socket, "sendBatch")) {
+        return backend_socket.sendBatch(handle, msgs);
+    }
+    var sent: usize = 0;
+    for (msgs) |m| {
+        _ = sendTo(handle, m.dst.ip, m.dst.port, m.data) catch break;
+        sent += 1;
+    }
+    return sent;
 }

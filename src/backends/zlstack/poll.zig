@@ -42,8 +42,11 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
 
     // P0-PERF: 快速路径 1：优先从共享内存 RX 环批量拉取就绪事件（最大化批处理吞吐量，0 系统调用）
     // 传入当前 worker_id，对自己属下的连接 0 次唤醒系统调用，外部 worker 批量去重唤醒
-    var fast_drained = event_queue.drainRxRingForWorker(worker_id);
-    if (worker_id < zabi.shm_pool.MAX_SHM_SHARDS and shm.udpSubRingHasPending(worker_id)) {
+    var fast_drained: usize = 0;
+    if (shm.rxRingHasPending()) {
+        fast_drained = event_queue.drainRxRingForWorker(worker_id);
+    }
+    if (shm.udpWorkerSubRingHasPending(worker_id)) {
         fast_drained += 1;
     }
     if (fast_drained > 0) {
@@ -68,7 +71,9 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     var is_steady_state = false;
     if (timeout_ms == 0) {
         const last_act = runtime.g_last_accept_ms.load(.acquire);
-        if (last_act > 0) {
+        if (last_act == 0) {
+            is_steady_state = true;
+        } else {
             const now_ms = runtime.monotonicNowMs();
             is_steady_state = (now_ms - last_act) > 2000;
         }
@@ -110,9 +115,10 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
         sleeping_marked = true;
 
         const cur_local = if (ws.event_queue.items.len > ws.event_head) ws.event_queue.items.len - ws.event_head else 0;
-        const my_udp_has_pending = (worker_id < zabi.shm_pool.MAX_SHM_SHARDS and shm.udpSubRingHasPending(worker_id));
-        if (cur_local > 0 or shm.rxRingHasPending() or shm.udpAnySubRingHasPending()) {
-            const drained = event_queue.drainRxRingForWorker(worker_id);
+        const my_udp_has_pending = shm.udpWorkerSubRingHasPending(worker_id);
+        const rx_pending = shm.rxRingHasPending();
+        if (cur_local > 0 or rx_pending or my_udp_has_pending) {
+            const drained = if (rx_pending) event_queue.drainRxRingForWorker(worker_id) else 0;
             close_queue.flushPendingCloses();
             const after_local = if (ws.event_queue.items.len > ws.event_head) ws.event_queue.items.len - ws.event_head else 0;
             if (drained > 0 or after_local > 0 or my_udp_has_pending) {
@@ -255,8 +261,10 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     // P0-PERF: drainRxRing 内部是 while(true) 循环取空整个共享 RX ring，
     // 因此只需在事件循环结束后调用一次即可，循环内逐事件调用是冗余的
     // （多事件时对同一 ring 重复 pop，加剧多 worker CAS 争用）。
-    count += event_queue.drainRxRingForWorker(worker_id);
-    if (shm.udpAnySubRingHasPending()) {
+    if (shm.rxRingHasPending()) {
+        count += event_queue.drainRxRingForWorker(worker_id);
+    }
+    if (shm.udpWorkerSubRingHasPending(worker_id)) {
         count += 1;
     }
     ws.mutex.lock();

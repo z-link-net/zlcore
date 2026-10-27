@@ -44,7 +44,9 @@ pub const QuicTransportProvider = struct {
         .recv = recv,
         .release = release,
         .recvDatagram = recvDatagram,
+        .recvBatch = recvBatch,
         .sendToAddr = sendToAddr,
+        .sendBatch = sendBatch,
         .flushTx = flushTx,
     };
 
@@ -72,6 +74,11 @@ pub const QuicTransportProvider = struct {
         _ = ptr;
         if (addr.family != .ipv4) return error.AddressFamilyNotSupported;
         return udp_api.sendTo(handle, addr.ip, addr.port, data);
+    }
+
+    fn sendBatch(ptr: *anyopaque, handle: tp.UdpHandle, msgs: []const tp.BatchMsg) usize {
+        _ = ptr;
+        return udp_api.sendBatch(handle, msgs);
     }
 
     fn flushTx(ptr: *anyopaque, handle: tp.UdpHandle) void {
@@ -112,6 +119,28 @@ pub const QuicTransportProvider = struct {
             .lease_handle = dgram.lease_handle,
             .release_fn = releaseBufferHandle,
         };
+    }
+
+    fn recvBatch(ptr: *anyopaque, handle: tp.UdpHandle, out: []tp.UdpDatagram) anyerror!usize {
+        _ = ptr;
+        if (out.len == 0) return 0;
+        var views: [64]udp_api.UdpDatagramView = undefined;
+        const max_count = @min(out.len, 64);
+        const got = udp_api.recvBatchZc(handle, views[0..max_count]);
+        for (0..got) |i| {
+            const v = &views[i];
+            out[i] = .{
+                .data = v.data,
+                .remote_ip = v.remote_ip,
+                .remote_port = v.remote_port,
+                .local_port = v.local_port,
+                .lease_handle = v.lease_handle,
+                .gso_size = v.gso_size,
+                .release_fn = releaseBufferHandle,
+                .remote_family = .ipv4,
+            };
+        }
+        return got;
     }
 
     fn release(ptr: *anyopaque, dgram: *tp.UdpDatagram) void {

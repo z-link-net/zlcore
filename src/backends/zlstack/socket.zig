@@ -104,6 +104,8 @@ pub const udpSendTo = udp.udpSendTo;
 pub const udpRecv = udp.udpRecv;
 pub const recvZc = udp.recvZc;
 pub const recvUdpZc = udp.recvUdpZc;
+pub const recvUdpBatchZc = udp.recvUdpBatchZc;
+pub const sendBatch = udp.udpSendBatch;
 pub const setThreadWorkerId = shm.setThreadWorkerId;
 pub const setThreadWorkerInfo = shm.setThreadWorkerInfo;
 
