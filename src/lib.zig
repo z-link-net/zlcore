@@ -194,3 +194,10 @@ test {
         _ = &ngtcp2_engine.zlquic_ngtcp2_log_sink;
     }
 }
+
+comptime {
+    const ngtcp2_engine = quic.zlquic.engine.ngtcp2;
+    if (@hasDecl(ngtcp2_engine, "zlquic_ngtcp2_log_sink")) {
+        _ = &ngtcp2_engine.zlquic_ngtcp2_log_sink;
+    }
+}
