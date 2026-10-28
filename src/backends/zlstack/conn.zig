@@ -79,10 +79,18 @@ const CONN_SHARD_MASK = CONN_SHARD_COUNT - 1;
 const ConnShard = struct {
     mutex: Mutex align(64) = .{},
     map: std.AutoHashMap(u64, *Connection) = std.AutoHashMap(u64, *Connection).init(std.heap.c_allocator),
+    pending_rx_errors: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 };
 
 var conn_shards = [_]ConnShard{.{}} ** CONN_SHARD_COUNT;
 var pending_rx_errors = std.atomic.Value(usize).init(0);
+
+/// 递减分片 pending RX 错误计数
+inline fn releaseShardPendingRxError(shard: *ConnShard) void {
+    if (shard.pending_rx_errors.fetchSub(1, .monotonic) == 0) {
+        _ = shard.pending_rx_errors.fetchAdd(1, .monotonic);
+    }
+}
 
 /// P3-20: 递减 pending RX 错误计数。计数为 0 说明标记与计数失配
 /// （重复清理或漏加），直接 fetchSub 会无符号下溢到 ~2^64，导致
@@ -275,6 +283,7 @@ pub inline fn putConn(conn_id: u64, conn: *Connection) !void {
     if (previous) |old| {
         if (old != conn and old.rx_error_pending) {
             old.rx_error_pending = false;
+            releaseShardPendingRxError(shard);
             releasePendingRxError();
         }
     }
@@ -288,6 +297,7 @@ pub inline fn removeConn(conn_id: u64) ?*Connection {
     if (shard.map.fetchRemove(conn_id)) |kv| {
         if (kv.value.rx_error_pending) {
             kv.value.rx_error_pending = false;
+            releaseShardPendingRxError(shard);
             releasePendingRxError();
         }
         return kv.value;
@@ -304,6 +314,7 @@ pub fn markPendingRxError(conn_id: u64, worker_id: u16) bool {
     if (c.rx_error_pending) return false;
     c.rx_error_worker_id = worker_id;
     c.rx_error_pending = true;
+    _ = shard.pending_rx_errors.fetchAdd(1, .monotonic);
     _ = pending_rx_errors.fetchAdd(1, .monotonic);
     return true;
 }
@@ -311,6 +322,8 @@ pub fn markPendingRxError(conn_id: u64, worker_id: u16) bool {
 pub fn takePendingRxError(actual_worker: u16) ?u64 {
     if (pending_rx_errors.load(.monotonic) == 0) return null;
     for (&conn_shards) |*shard| {
+        // P0-PERF: 快速跳过无 pending 错误的分片，避免在无错误分片上争用 shard.mutex 与全表扫描
+        if (shard.pending_rx_errors.load(.monotonic) == 0) continue;
         shard.mutex.lock();
         var it = shard.map.iterator();
         while (it.next()) |entry| {
@@ -321,6 +334,7 @@ pub fn takePendingRxError(actual_worker: u16) ?u64 {
             const owns = runtime.getActualWorkerId(c.rx_error_worker_id) % worker_epoll.g_worker_states.len == actual_worker % worker_epoll.g_worker_states.len;
             if (!owns) continue;
             c.rx_error_pending = false;
+            releaseShardPendingRxError(shard);
             releasePendingRxError();
             const id = entry.key_ptr.*;
             shard.mutex.unlock();

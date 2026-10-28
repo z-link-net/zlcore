@@ -15,7 +15,9 @@ pub const CachedFile = struct {
 
     // 释放 mmap 映射的内存
     pub fn deinit(self: *CachedFile) void {
-        _ = std.os.linux.munmap(self.data.ptr, self.size);
+        if (self.size > 0) {
+            _ = std.os.linux.munmap(self.data.ptr, self.size);
+        }
     }
 };
 
@@ -56,13 +58,17 @@ pub const FileCache = struct {
         if (std.os.linux.errno(end_off) != .SUCCESS) return error.SeekFailed;
         const size: usize = @intCast(end_off);
 
-        const mmap_rc = std.os.linux.mmap(null, size, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0);
-        if (std.os.linux.errno(mmap_rc) != .SUCCESS) return error.MmapFailed;
-        const ptr: [*]const u8 = @ptrFromInt(mmap_rc);
-        const data = ptr[0..size];
+        const data: []const u8 = if (size == 0)
+            &.{}
+        else blk: {
+            const mmap_rc = std.os.linux.mmap(null, size, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0);
+            if (std.os.linux.errno(mmap_rc) != .SUCCESS) return error.MmapFailed;
+            const ptr: [*]const u8 = @ptrFromInt(mmap_rc);
+            break :blk ptr[0..size];
+        };
 
         const cf = self.allocator.create(CachedFile) catch |err| {
-            _ = std.os.linux.munmap(data.ptr, size);
+            if (size > 0) _ = std.os.linux.munmap(data.ptr, size);
             return err;
         };
         cf.* = .{
@@ -83,7 +89,7 @@ pub const FileCache = struct {
         if (self.cache.get(path)) |existing_cf| {
             // 并发未命中：另一个线程先完成加载，回收本次映射后返回既有条目。
             // 这是成功路径，errdefer 不会触发，必须手动释放。
-            _ = std.os.linux.munmap(data.ptr, size);
+            if (size > 0) _ = std.os.linux.munmap(data.ptr, size);
             self.allocator.destroy(cf);
             return existing_cf;
         }
@@ -145,4 +151,27 @@ test "FileCache maps a file once and reuses the same entry" {
     // 命中路径必须返回同一个映射对象，而不是重新 mmap
     const second = try cache.getOrLoad(path);
     try std.testing.expectEqual(first, second);
+}
+
+test "FileCache supports 0-byte empty files without mmap failure" {
+    const allocator = std.testing.allocator;
+
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "/tmp/zlcore_fc_zero_{d}.tmp", .{std.os.linux.getpid()});
+    var path_z_buf: [129:0]u8 = undefined;
+    @memcpy(path_z_buf[0..path.len], path);
+    path_z_buf[path.len] = 0;
+    const path_z: [*:0]const u8 = path_z_buf[0..path.len :0];
+    defer _ = std.os.linux.unlink(path_z);
+
+    const fd_rc = std.os.linux.open(path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(fd_rc));
+    _ = std.os.linux.close(@intCast(fd_rc));
+
+    var cache = FileCache.init(allocator);
+    defer cache.deinit();
+
+    const cf = try cache.getOrLoad(path);
+    try std.testing.expectEqual(@as(usize, 0), cf.size);
+    try std.testing.expectEqual(@as(usize, 0), cf.data.len);
 }

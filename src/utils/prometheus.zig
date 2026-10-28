@@ -32,36 +32,43 @@ const BufferWriter = struct {
     }
 };
 
-/// 转义标签值（参照 Prometheus 规范）
+/// 转义标签值并流式写入 writer（参照 Prometheus 规范）
 /// 规则：
 ///   - 反斜杠 → \\
 ///   - 换行符 → \n
 ///   - 双引号 → \"
-fn escapeLabelValue(allocator: std.mem.Allocator, value: []const u8) ![]u8 {
-    var result: std.ArrayList(u8) = .empty;
-    errdefer result.deinit(allocator);
-    for (value) |c| {
-        switch (c) {
-            '\\' => try result.appendSlice(allocator, "\\\\"),
-            '"' => try result.appendSlice(allocator, "\\\""),
-            '\n' => try result.appendSlice(allocator, "\\n"),
-            else => try result.append(allocator, c),
+fn writeEscapedLabelValue(writer: anytype, value: []const u8) !void {
+    var start: usize = 0;
+    for (value, 0..) |c, i| {
+        const rep: ?[]const u8 = switch (c) {
+            '\\' => "\\\\",
+            '"' => "\\\"",
+            '\n' => "\\n",
+            else => null,
+        };
+        if (rep) |escaped| {
+            if (i > start) {
+                try writer.writeAll(value[start..i]);
+            }
+            try writer.writeAll(escaped);
+            start = i + 1;
         }
     }
-    return result.toOwnedSlice(allocator);
+    if (start < value.len) {
+        try writer.writeAll(value[start..]);
+    }
 }
 
 /// 渲染单个样本的标签 `{k1="v1",k2="v2"}` 或空字符串（无标签时）
 fn renderLabels(allocator: std.mem.Allocator, writer: anytype, labels: []const Label) !void {
+    _ = allocator;
     if (labels.len == 0) return;
     try writer.writeAll("{");
     for (labels, 0..) |label, i| {
         if (i > 0) try writer.writeAll(",");
         try writer.writeAll(label.name);
         try writer.writeAll("=\"");
-        const escaped = try escapeLabelValue(allocator, label.value);
-        defer allocator.free(escaped);
-        try writer.writeAll(escaped);
+        try writeEscapedLabelValue(writer, label.value);
         try writer.writeAll("\"");
     }
     try writer.writeAll("}");

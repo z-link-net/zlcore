@@ -2,14 +2,16 @@
 // 线程安全：acquire/release 使用 CAS 原子操作，支持多线程并发访问
 const std = @import("std");
 const traits = @import("../../traits/buffer_pool.zig");
+const Mutex = @import("../../utils/mutex.zig").Mutex;
 
 // 默认缓冲区池，使用 mmap 分配（优先尝试 HugePage）
-// acquire/release 通过 atomic CAS 保证线程安全
+// acquire/release 使用自旋互斥锁保证线程安全与写后发布的绝对线性一致性
 pub const DefaultBufferPool = struct {
     buffers: [*]u8,
     free_indices: []usize,
     // 原子栈顶指针：多线程并发 acquire/release 的同步点
     free_top: std.atomic.Value(usize),
+    mutex: Mutex = .{},
     buffer_size: usize,
     pool_size: usize,
     allocator: std.mem.Allocator,
@@ -51,6 +53,7 @@ pub const DefaultBufferPool = struct {
             .buffers = @as([*]u8, @ptrFromInt(ptr)),
             .free_indices = free_indices,
             .free_top = std.atomic.Value(usize).init(pool_size),
+            .mutex = .{},
             .buffer_size = buffer_size,
             .pool_size = pool_size,
             .allocator = allocator,
@@ -69,26 +72,22 @@ pub const DefaultBufferPool = struct {
     }
 
     // 从池中获取一个缓冲区，无可用缓冲区时返回 null
-    // 线程安全：使用 CAS 循环原子地递减 free_top
+    // 线程安全：受 mutex 保护，保证与 release 的索引写入严格串行
     pub fn acquire(self: *DefaultBufferPool) ?[]u8 {
         _ = self.acquire_total.fetchAdd(1, .monotonic);
-        while (true) {
-            const top = self.free_top.load(.acquire);
-            if (top == 0) return null;
-            // CAS: 尝试将 free_top 从 top 递减到 top-1
-            if (self.free_top.cmpxchgWeak(top, top - 1, .acq_rel, .monotonic)) |_| {
-                // CAS 失败，重试
-                continue;
-            }
-            // CAS 成功，top-1 位置属于当前线程独占
-            const idx = self.free_indices[top - 1];
-            _ = self.acquire_hits.fetchAdd(1, .monotonic);
-            return self.buffers[idx * self.buffer_size .. (idx + 1) * self.buffer_size];
-        }
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        const top = self.free_top.load(.acquire);
+        if (top == 0) return null;
+        const idx = self.free_indices[top - 1];
+        self.free_top.store(top - 1, .release);
+        _ = self.acquire_hits.fetchAdd(1, .monotonic);
+        return self.buffers[idx * self.buffer_size .. (idx + 1) * self.buffer_size];
     }
 
     // 将缓冲区释放回池中，会校验地址有效性
-    // 线程安全：使用 CAS 循环原子地递增 free_top
+    // 线程安全：受 mutex 保护，保证槽位完全写入后才推进 free_top，消除 publication race
     pub fn release(self: *DefaultBufferPool, buffer: []u8) void {
         const addr = @intFromPtr(buffer.ptr);
         const base_addr = @intFromPtr(self.buffers);
@@ -102,18 +101,13 @@ pub const DefaultBufferPool = struct {
 
         const idx = offset / self.buffer_size;
 
-        while (true) {
-            const top = self.free_top.load(.acquire);
-            if (top >= self.pool_size) return; // 池已满
-            // CAS: 尝试将 free_top 从 top 递增到 top+1
-            if (self.free_top.cmpxchgWeak(top, top + 1, .acq_rel, .monotonic)) |_| {
-                // CAS 失败，重试
-                continue;
-            }
-            // CAS 成功，top 位置属于当前线程独占
-            self.free_indices[top] = idx;
-            return;
-        }
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        const top = self.free_top.load(.acquire);
+        if (top >= self.pool_size) return; // 池已满
+        self.free_indices[top] = idx;
+        self.free_top.store(top + 1, .release);
     }
 
     // 获取缓冲池统计信息（总数、空闲数、使用数、命中率）

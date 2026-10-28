@@ -1000,23 +1000,23 @@ pub fn acceptOn(listener_id: u64, _worker_id: u16) !u64 {
     const total_workers = @max(runtime.registered_worker_count.load(.acquire), @max(runtime.g_worker_count, 1));
     const conn_owner: u16 = @intCast(mixed % @as(u64, @intCast(total_workers)));
 
-    const c = std.heap.c_allocator.create(conn.Connection) catch return error.OutOfMemory;
-    var conn_installed = false;
-    errdefer if (!conn_installed) {
-        c.rx_descs.deinit(std.heap.c_allocator);
-        conn.releaseConn(c);
+    const c = conn.allocConn() catch {
+        close_queue.enqueuePendingClose(resp.conn_id);
+        if (rx_fd >= 0) _ = std.os.linux.close(rx_fd);
+        if (tx_fd >= 0) _ = std.os.linux.close(tx_fd);
+        rx_fd = -1;
+        tx_fd = -1;
+        return error.OutOfMemory;
     };
-    c.* = .{
-        .conn_id = resp.conn_id,
-        .state = .connected,
-        .rx_eventfd = rx_fd,
-        .tx_eventfd = tx_fd,
-        .partial_desc = null,
-        .rx_descs = .empty,
-        .mutex = .{},
-        .ipc_owned = true,
-        .owner_worker_id = conn_owner,
-    };
+    c.conn_id = resp.conn_id;
+    c.setState(.connected);
+    c.rx_eventfd = rx_fd;
+    c.tx_eventfd = tx_fd;
+    c.partial_desc = null;
+    c.mutex = .{};
+    c.ipc_owned = true;
+    c.owner_worker_id = conn_owner;
+
     if (rx_fd < 0 or tx_fd < 0) {
         std.log.warn("ZLCORE accept: missing eventfds for conn_id={} rx_fd={} tx_fd={}", .{ resp.conn_id, rx_fd, tx_fd });
     } else {
@@ -1025,11 +1025,27 @@ pub fn acceptOn(listener_id: u64, _worker_id: u16) !u64 {
             _ = std.os.linux.close(tx_fd);
             rx_fd = -1;
             tx_fd = -1;
+            c.rx_eventfd = -1;
+            c.tx_eventfd = -1;
+            conn.releaseConn(c);
+            close_queue.enqueuePendingClose(resp.conn_id);
             return err;
         };
     }
-    try conn.putConnCached(resp.conn_id, c);
-    conn_installed = true;
+    conn.putConnCached(resp.conn_id, c) catch |err| {
+        if (rx_fd >= 0) {
+            worker_epoll.connEpollDelOwner(conn_owner, rx_fd);
+            _ = std.os.linux.close(rx_fd);
+        }
+        if (tx_fd >= 0) _ = std.os.linux.close(tx_fd);
+        rx_fd = -1;
+        tx_fd = -1;
+        c.rx_eventfd = -1;
+        c.tx_eventfd = -1;
+        conn.releaseConn(c);
+        close_queue.enqueuePendingClose(resp.conn_id);
+        return err;
+    };
     rx_fd = -1;
     tx_fd = -1;
     if (pending_rx.hasPendingRx(resp.conn_id)) {

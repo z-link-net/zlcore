@@ -8,6 +8,7 @@ pub fn TcpConn(comptime T: type) type {
         id: u64,
         user_ctx: *T,
         last_active: i128,
+        in_use: bool = false,
     };
 }
 
@@ -24,6 +25,7 @@ pub fn TcpConnPool(comptime T: type) type {
         // 初始化连接池，预分配 conns 数组和空闲栈
         pub fn init(allocator: std.mem.Allocator, capacity: usize) !Self {
             const conns = try allocator.alloc(C, capacity);
+            for (conns) |*c| c.in_use = false;
             const free_stack = try allocator.alloc(usize, capacity);
             for (0..capacity) |i| free_stack[i] = capacity - 1 - i;
 
@@ -47,7 +49,9 @@ pub fn TcpConnPool(comptime T: type) type {
         pub fn acquire(self: *Self) ?*C {
             if (self.free_top == 0) return null;
             self.free_top -= 1;
-            return &self.conns[self.free_stack[self.free_top]];
+            const conn = &self.conns[self.free_stack[self.free_top]];
+            conn.in_use = true;
+            return conn;
         }
 
         // 将连接对象归还空闲栈，通过指针地址计算索引
@@ -62,12 +66,9 @@ pub fn TcpConnPool(comptime T: type) type {
             const idx = bytes_offset / @sizeOf(C);
             if (self.free_top >= self.free_stack.len) return;
 
-            // 重复归还保护：同一对象二次入栈会让 free_stack 出现重复索引，
-            // 之后两次 acquire 会返回同一对象（别名），导致两个连接共享上下文。
-            // release 不在热路径，线性扫描的 O(n) 成本可接受。
-            for (self.free_stack[0..self.free_top]) |existing| {
-                if (existing == idx) return;
-            }
+            // O(1) 重复归还保护：若未在使用中（已归还过），直接忽略，避免 O(n) 线性扫描
+            if (!conn.in_use) return;
+            conn.in_use = false;
 
             self.free_stack[self.free_top] = idx;
             self.free_top += 1;

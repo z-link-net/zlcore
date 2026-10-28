@@ -24,9 +24,9 @@ pub const SocketEvent = struct {
 /// 应用层须用 comptime @hasDecl(Net, "peerAddr") 守卫调用。
 /// 见 zlstack/docs/waf-peer-passthrough-abii-plan.md（ABI 透传二期）。
 pub const PeerAddr = struct {
-    ip4: u32 = 0,        // 网络序 IPv4
-    port: u16 = 0,       // 网络端口（网络序）
-    family: u16 = 0,     // 地址族：2=AF_INET
+    ip4: u32 = 0, // 网络序 IPv4
+    port: u16 = 0, // 网络端口（网络序）
+    family: u16 = 0, // 地址族：2=AF_INET
     generation: u64 = 0, // 连接代际（防 conn_id 复用 ABA）；一期后端恒 0
 };
 

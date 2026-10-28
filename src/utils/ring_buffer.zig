@@ -79,7 +79,7 @@ pub fn SpscRing(comptime T: type, comptime capacity: usize) type {
             const avail = w -% r;
             const n = @min(out_slice.len, avail);
             for (0..n) |i| {
-                out_slice[i] = self.buffer[(r + i) & Mask];
+                out_slice[i] = self.buffer[(r +% i) & Mask];
             }
             self.read_ptr.store(r +% n, .release);
             return n;
@@ -176,4 +176,25 @@ test "SpscRing producer/consumer threads observe every element in order" {
         }
     }
     try testing.expectEqual(@as(usize, 0), ring.count());
+}
+
+test "SpscRing batch push/pop handles pointer wrapping near usize.max" {
+    const testing = std.testing;
+    var ring = SpscRing(u32, 4).init();
+
+    // 将指针设为接近 usize.max，验证回绕计算不 panic
+    const near_max = std.math.maxInt(usize) - 1;
+    ring.write_ptr.store(near_max, .monotonic);
+    ring.read_ptr.store(near_max, .monotonic);
+
+    const in_data = [_]u32{ 100, 200, 300 };
+    const pushed = ring.pushBatch(&in_data);
+    try testing.expectEqual(@as(usize, 3), pushed);
+
+    var out_data: [3]u32 = undefined;
+    const popped = ring.popBatch(&out_data);
+    try testing.expectEqual(@as(usize, 3), popped);
+    try testing.expectEqual(@as(u32, 100), out_data[0]);
+    try testing.expectEqual(@as(u32, 200), out_data[1]);
+    try testing.expectEqual(@as(u32, 300), out_data[2]);
 }

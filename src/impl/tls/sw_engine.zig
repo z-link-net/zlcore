@@ -82,6 +82,8 @@ pub const SoftwareServerConn = struct {
     creds: ?*const tls_handshake.CertificateCredentials = null,
     /// 握手开始时间戳（ns），用于超时检测；0 表示尚未启动握手
     handshake_start_ns: u64 = 0,
+    /// 握手产生的最新服务端飞行响应字节数
+    handshake_flight_len: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, default_cipher: traits.CipherSuite) SoftwareServerConn {
         const dummy_keys: NegotiatedKeys = .{
@@ -168,6 +170,7 @@ pub const SoftwareServerConn = struct {
                         return traits.HandshakeResult{ .need_write = resp_len };
                     }
                     @memcpy(out[0..resp_len], temp_resp[0..resp_len]);
+                    self.handshake_flight_len = resp_len;
 
                     // 同步协商出的应用密钥与密码套件（密钥长度随套件变化，禁止固定拷 32B）
                     const app_key_len: usize = switch (hs_keys.cipher_suite) {
@@ -227,6 +230,7 @@ pub const SoftwareServerConn = struct {
             }
             @memcpy(out[0..resp_header.len], resp_header);
             @memcpy(out[resp_header.len..][0..32], &server_kp.public_key);
+            self.handshake_flight_len = resp_len;
 
             // 导出对称密钥材料 (使用 HKDF-SHA256)
             // Debug 桩路径：使用 X25519 公钥的哈希作为伪共享密钥 IKM
@@ -381,6 +385,11 @@ pub const SoftwareServerConn = struct {
             self.hs_keys = null;
         }
         self.handshake_start_ns = 0;
+        self.handshake_flight_len = 0;
+    }
+
+    pub fn getHandshakeFlightLen(self: *const SoftwareServerConn) usize {
+        return self.handshake_flight_len;
     }
 
     fn serverGetPeerCert(ctx: *anyopaque) ?traits.Certificate {
@@ -629,6 +638,7 @@ test "software tls engine real tls 1.3 client hello handshake" {
     // 真实 ClientHello 只产出服务端飞行；必须等 Client Finished 校验通过才算 established
     try testing.expectEqual(HandshakeState.wait_client_finished, conn.state);
     try testing.expect(conn.hs_keys != null);
+    try testing.expect(conn.getHandshakeFlightLen() > 0);
     // 验证握手响应包含 ServerHello (0x16 0x03 0x03)
     try testing.expectEqual(@as(u8, 0x16), out_resp[0]);
     try testing.expectEqual(@as(u8, 0x03), out_resp[1]);

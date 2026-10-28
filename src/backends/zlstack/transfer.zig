@@ -379,21 +379,7 @@ pub fn close(conn_id: u64) !void {
     }
     if (tx_fd >= 0 and tx_fd != ipc.app_tx_eventfd) _ = std.os.linux.close(tx_fd);
 
-    // P0-PERF: 使用 head 索引遍历，避免 orderedRemove(0) 的 O(n²) 清理开销
-    while (c.rx_head < c.rx_descs.items.len) {
-        const desc = c.rx_descs.items[c.rx_head];
-        c.rx_head += 1;
-        if (desc.buf_index == 0) {
-            std.log.warn("ZLCORE close: skipping uninitialized rx_desc (conn_id={} buf_index=0 len={})", .{ conn_id, desc.len });
-            continue;
-        }
-        shm.shmReleaseBuffer(desc.buf_index);
-    }
-    c.rx_descs.clearRetainingCapacity();
-    c.rx_head = 0;
-
-    // P0-TASK9 2026-09-09: 连接对象回收到池而非销毁，保证 Local Conn Cache
-    // 中的指针永不离散。池重用时新 conn_id 会替换缓存条目。
+    // P0-TASK9: 连接对象回收到池并完整释放未消费与局部描述符（partial_desc + rx_descs）
     conn.releaseConn(c);
 }
 
