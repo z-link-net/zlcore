@@ -166,6 +166,8 @@ const RxConsumer = struct {
     rx_allocator: std.mem.Allocator,
     event_allocator: std.mem.Allocator,
     wake_mask: u128 = 0,
+    recent_conns: [64]u64 = [_]u64{0} ** 64,
+    recent_count: usize = 0,
 
     fn consume(self: *@This(), desc: ShmDescriptor) bool {
         if (desc.len == 0 and (desc.flags & (ShmDescriptor.FLAG_CONNECTED | ShmDescriptor.FLAG_SEND_READY) != 0)) {
@@ -223,8 +225,25 @@ const RxConsumer = struct {
         const owner_worker = current.owner_worker_id;
         current.mutex.unlock();
         if (release_desc) releaseRejectedRxDescriptor(desc, null, releaseShmBuffer);
-        _ = enqueueRxEventNoWake(owner_worker, .{ .typ = event_type, .conn_id = desc.conn_id }, self.event_allocator);
-        self.noteWake(owner_worker);
+
+        var already_enqueued = false;
+        if (event_type == .recv_ready) {
+            for (self.recent_conns[0..self.recent_count]) |id| {
+                if (id == desc.conn_id) {
+                    already_enqueued = true;
+                    break;
+                }
+            }
+            if (!already_enqueued and self.recent_count < self.recent_conns.len) {
+                self.recent_conns[self.recent_count] = desc.conn_id;
+                self.recent_count += 1;
+            }
+        }
+
+        if (!already_enqueued) {
+            _ = enqueueRxEventNoWake(owner_worker, .{ .typ = event_type, .conn_id = desc.conn_id }, self.event_allocator);
+            self.noteWake(owner_worker);
+        }
         return true;
     }
 
@@ -248,6 +267,7 @@ fn drainRxRingForWorkerWithAllocators(caller_worker_id: ?u16, rx_allocator: std.
                 wakeWorkerDirect(@intCast(bit));
         }
         consumer.wake_mask = 0;
+        consumer.recent_count = 0;
     }
     return count;
 }

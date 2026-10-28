@@ -582,7 +582,7 @@ pub fn poolRxConsumeForWorker(caller_worker_id: ?u16, context: anytype, comptime
         // Corrupt geometry cannot authorize reading or consuming a slot.
         if (available > header.sub_ring_capacity) continue;
         var accepted: usize = 0;
-        const limit = @min(available, 64);
+        const limit = @min(available, 256);
         while (accepted < limit) : (accepted += 1) {
             const slot_idx = s * header.sub_ring_capacity + ((r +% accepted) & header.sub_ring_mask);
             const desc = ring[slot_idx].desc;
