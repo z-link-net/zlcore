@@ -116,6 +116,22 @@ pub fn renderToBuffer(allocator: std.mem.Allocator, families: []const MetricFami
         .allocator = allocator,
     };
     errdefer bw.list.deinit(allocator);
+
+    // 预估输出缓冲区大小：一次性申请满足全部输出，消除高频抓取下的反复动态扩容与碎片
+    var estimated_bytes: usize = 0;
+    for (families) |family| {
+        estimated_bytes += family.name.len * 2 + family.help.len + 32;
+        for (family.metrics) |sample| {
+            estimated_bytes += family.name.len + 32;
+            for (sample.labels) |lbl| {
+                estimated_bytes += lbl.name.len + lbl.value.len + 8;
+            }
+        }
+    }
+    if (estimated_bytes > 0) {
+        try bw.list.ensureTotalCapacity(allocator, estimated_bytes);
+    }
+
     try renderPrometheus(allocator, &bw, families);
     return bw.list.toOwnedSlice(allocator);
 }
