@@ -53,6 +53,132 @@ pub fn rxRingHasPending() bool {
 
 pub const ShmSlot = zabi.shm_pool.ShmSlot;
 
+// P0-TASK15 2026-09-09: 直接 UMEM 借出（Direct UMEM Chunk Lending）。
+// app 通过 lendAcquireChunk 弹出空闲 UMEM chunk，直接把响应写入共享 UMEM
+// 映射，再以 FLAG_LENT TX 描述符（buf_index = chunk 序号）投递，
+// daemon 零拷贝提交到 NIC（消除 SHM→PacketBuf→UMEM 两次拷贝）。
+pub const MAX_AF_XDP_QUEUES = zabi.shm_pool.MAX_AF_XDP_QUEUES;
+pub const MAX_LEND_STACK_PER_QUEUE = zabi.shm_pool.MAX_LEND_STACK_PER_QUEUE;
+pub const LendQueueGeometry = zabi.shm_pool.LendQueueGeometry;
+pub const LIFECYCLE_RING_CAPACITY = zabi.shm_pool.LIFECYCLE_RING_CAPACITY;
+pub const ShmAcceptSlot = zabi.shm_pool.ShmAcceptSlot;
+pub const ShmCloseSlot = zabi.shm_pool.ShmCloseSlot;
+pub const control_ring = @import("control_ring.zig");
+
+/// 封装完整的 SHM 映射与环形缓冲运行时上下文（支持多实例并行与隔离测试）
+pub const ShmContext = struct {
+    pool_header: ?*ShmPoolHeader = null,
+    rx_ring: ?[*]ShmSlot = null,
+    tx_ring: ?[*]ShmSlot = null,
+    ref_counts: ?[*]std.atomic.Value(u32) = null,
+    free_stack: ?[*]u32 = null,
+    buffers: ?[*]u8 = null,
+    buffer_size: u32 = 0,
+    buffer_count: u32 = 0,
+
+    umem_maps: [MAX_AF_XDP_QUEUES]?[*]u8 = [_]?[*]u8{null} ** MAX_AF_XDP_QUEUES,
+    umem_map: ?[*]u8 = null,
+    lend_chunk_base: u64 = 0,
+    lend_chunk_count: u64 = 0,
+    umem_chunk_size: u64 = 4096,
+    lend_stack: []u64 = &.{},
+
+    control_shm: ?*zabi.AppControlShm = null,
+    accept_ring: ?[*]ShmAcceptSlot = null,
+    close_ring: ?[*]ShmCloseSlot = null,
+    udp_rx_ring: ?[*]zabi.shm_pool.ShmUdpDesc = null,
+
+    pub fn hasUmemMapped(self: *const ShmContext) bool {
+        for (self.umem_maps) |m| {
+            if (m != null) return true;
+        }
+        return self.umem_map != null;
+    }
+
+    pub fn getStats(self: *const ShmContext) ShmPoolStats {
+        const header = self.pool_header orelse return .{
+            .total_buffers = 0,
+            .free_buffers = 0,
+            .used_buffers = 0,
+            .usage_ratio = 0.0,
+            .watermark = .normal,
+        };
+        const total = header.buffer_count -| 1;
+        const free = header.free_stack_top;
+        const used = total -| free;
+        const ratio = if (total > 0) @as(f32, @floatFromInt(used)) / @as(f32, @floatFromInt(total)) else 0.0;
+        const wm: WatermarkLevel = if (ratio >= 0.85)
+            .critical
+        else if (ratio >= 0.70)
+            .warning
+        else
+            .normal;
+        return .{
+            .total_buffers = total,
+            .free_buffers = free,
+            .used_buffers = used,
+            .usage_ratio = ratio,
+            .watermark = wm,
+        };
+    }
+
+    pub fn getWatermark(self: *const ShmContext) WatermarkLevel {
+        const header = self.pool_header orelse return .normal;
+        const total = header.buffer_count -| 1;
+        const free = header.free_stack_top;
+        const used = total -| free;
+        const ratio = if (total > 0) @as(f32, @floatFromInt(used)) / @as(f32, @floatFromInt(total)) else 0.0;
+        if (ratio >= 0.85) return .critical;
+        if (ratio >= 0.70) return .warning;
+        return .normal;
+    }
+
+    pub fn syncToGlobals(self: *const ShmContext) void {
+        g_pool_header = self.pool_header;
+        g_rx_ring = self.rx_ring;
+        g_tx_ring = self.tx_ring;
+        g_ref_counts = self.ref_counts;
+        g_free_stack = self.free_stack;
+        g_buffers = self.buffers;
+        g_buffer_size = self.buffer_size;
+        g_buffer_count = self.buffer_count;
+        g_umem_maps = self.umem_maps;
+        g_umem_map = self.umem_map;
+        g_lend_chunk_base = self.lend_chunk_base;
+        g_lend_chunk_count = self.lend_chunk_count;
+        g_umem_chunk_size = self.umem_chunk_size;
+        g_lend_stack = self.lend_stack;
+        g_control_shm = self.control_shm;
+        g_accept_ring = self.accept_ring;
+        g_close_ring = self.close_ring;
+        g_udp_rx_ring = self.udp_rx_ring;
+    }
+
+    pub fn syncFromGlobals(self: *ShmContext) void {
+        self.pool_header = g_pool_header;
+        self.rx_ring = g_rx_ring;
+        self.tx_ring = g_tx_ring;
+        self.ref_counts = g_ref_counts;
+        self.free_stack = g_free_stack;
+        self.buffers = g_buffers;
+        self.buffer_size = g_buffer_size;
+        self.buffer_count = g_buffer_count;
+        self.umem_maps = g_umem_maps;
+        self.umem_map = g_umem_map;
+        self.lend_chunk_base = g_lend_chunk_base;
+        self.lend_chunk_count = g_lend_chunk_count;
+        self.umem_chunk_size = g_umem_chunk_size;
+        self.lend_stack = g_lend_stack;
+        self.control_shm = g_control_shm;
+        self.accept_ring = g_accept_ring;
+        self.close_ring = g_close_ring;
+        self.udp_rx_ring = g_udp_rx_ring;
+    }
+};
+
+/// 默认单例上下文
+pub var default_context: ShmContext = .{};
+
 pub var g_pool_header: ?*ShmPoolHeader = null;
 pub var g_rx_ring: ?[*]ShmSlot = null;
 pub var g_tx_ring: ?[*]ShmSlot = null;
@@ -61,13 +187,6 @@ pub var g_free_stack: ?[*]u32 = null;
 pub var g_buffers: ?[*]u8 = null;
 pub var g_buffer_size: u32 = 0;
 pub var g_buffer_count: u32 = 0;
-// P0-TASK15 2026-09-09: 直接 UMEM 借出（Direct UMEM Chunk Lending）。
-// app 通过 lendAcquireChunk 弹出空闲 UMEM chunk，直接把响应写入共享 UMEM
-// 映射，再以 FLAG_LENT TX 描述符（buf_index = chunk 序号）投递，
-// daemon 零拷贝提交到 NIC（消除 SHM→PacketBuf→UMEM 两次拷贝）。
-pub const MAX_AF_XDP_QUEUES = zabi.shm_pool.MAX_AF_XDP_QUEUES;
-pub const MAX_LEND_STACK_PER_QUEUE = zabi.shm_pool.MAX_LEND_STACK_PER_QUEUE;
-pub const LendQueueGeometry = zabi.shm_pool.LendQueueGeometry;
 
 pub var g_umem_maps: [MAX_AF_XDP_QUEUES]?[*]u8 = [_]?[*]u8{null} ** MAX_AF_XDP_QUEUES;
 pub var g_umem_map: ?[*]u8 = null; // app mmap 的 UMEM 基地址（Queue 0 / 兼容）
@@ -76,11 +195,7 @@ pub var g_lend_chunk_count: u64 = 0;
 pub var g_umem_chunk_size: u64 = 4096;
 /// 借出 chunk 空闲栈（SHM 映射内，容量 = lend_chunk_count）。
 pub var g_lend_stack: []u64 = &.{};
-pub const LIFECYCLE_RING_CAPACITY = zabi.shm_pool.LIFECYCLE_RING_CAPACITY;
-pub const ShmAcceptSlot = zabi.shm_pool.ShmAcceptSlot;
-pub const ShmCloseSlot = zabi.shm_pool.ShmCloseSlot;
 
-pub const control_ring = @import("control_ring.zig");
 pub var g_control_shm: ?*zabi.AppControlShm = null;
 
 pub var g_accept_ring: ?[*]ShmAcceptSlot = null;

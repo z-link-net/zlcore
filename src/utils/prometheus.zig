@@ -26,9 +26,14 @@ const BufferWriter = struct {
     }
 
     pub fn print(self: *BufferWriter, comptime fmt: []const u8, args: anytype) !void {
-        const formatted = try std.fmt.allocPrint(self.allocator, fmt, args);
-        defer self.allocator.free(formatted);
-        try self.list.appendSlice(self.allocator, formatted);
+        var buf: [512]u8 = undefined;
+        if (std.fmt.bufPrint(&buf, fmt, args)) |formatted| {
+            try self.list.appendSlice(self.allocator, formatted);
+        } else |_| {
+            const formatted = try std.fmt.allocPrint(self.allocator, fmt, args);
+            defer self.allocator.free(formatted);
+            try self.list.appendSlice(self.allocator, formatted);
+        }
     }
 };
 

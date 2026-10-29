@@ -137,7 +137,12 @@ pub const utils = struct {
     pub const prometheus = @import("utils/prometheus.zig");
     // 密码学安全随机字节生成
     pub const secure_random = @import("utils/secure_random.zig");
+    // 分层时间轮定时器
+    pub const timer_wheel = @import("utils/timer_wheel.zig");
 };
+
+/// 导出顶层 timer_wheel 门面
+pub const timer_wheel = utils.timer_wheel;
 
 // v1 平台协议（zlcore 自身的协议抽象层，与 impl 解耦）
 // 设计目标：让上层应用（zlquic/zlwebserver）使用 zlcore.protocols.* 而不是 zlcore.impl.*，
