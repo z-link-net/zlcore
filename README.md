@@ -5,6 +5,8 @@
 
 **zlcore** 是 Z-Link-Net 生态的基础核心抽象与通用运行时框架。它为上层网络应用（如 `zlwebserver`、`zlquic`）与底层协议栈 / ABI（`zlstack`、`zlstack-abi`）之间提供高度解耦的统一契约面与高性能构件。
 
+> 📖 **文档导航**：Repo Wiki 入口见 [docs/wiki/index.md](docs/wiki/index.md)（快速上手 / 架构 / API 契约 / 双后端 / TLS 与密码学 / 工具模块 / 扩展指南）；旧版编号文档已归档至 [docs/legacy/](docs/legacy/README.md)。
+
 ---
 
 ## 🎯 核心架构
@@ -40,7 +42,7 @@
 - **`posix`**：基于 epoll 的零依赖 Linux 内核网络后端（支持 IPv4/IPv6 双栈）。
 - **`tls`**：纯 Zig TLS 1.3 **服务端**软引擎，结合 Custom Memory BIO 消除堆分配。如下能力边界是刻意保留的：
   - 支持 RFC 8446 握手（ServerHello / EncryptedExtensions / Certificate / CertificateVerify / Finished）与客户端 Finished 校验；
-  - 0x1301/0x1303/0xCCA8 使用 SHA-256 KDF，**0x1302 (AES-256-GCM-SHA384) 全链路使用 SHA-384 KDF 与 48 字节 Finished**；
+  - 0x1301/0x1303/0xCCA8 使用 SHA-256 KDF，**0x1302 (AES-256-GCM-SHA384) 全链路使用 SHA-384 KDF 与 48 字节 Finished**；国密套件 0x00C6（SM4-GCM）仅记录层落地；
   - 不提供 TLS 客户端、会话票据缓存（PSK/0-RTT）与对端证书解析，`newClient` 显式返回 `error.TlsClientUnsupported`；
   - `cert_file`/`key_file` 可通过 `TlsConfig` 注入；未配置时使用内置自签名 ECDSA P-256 证书（仅用于联调）。
 - **`tls` 前置条件**：服务端在收到并校验 Client Finished 之前处于 `wait_client_finished`，只允许 0.5-RTT 写出，不允许读取应用数据。
@@ -73,8 +75,36 @@ zig build -Denable_deprecated_direct=true  # 仅在需要兼容 direct/kernel �
 
 ### 单元测试
 ```bash
-zig build test                # 运行全量单元与集成测试（当前 127 项，posix 86 + zlstack 41）
+zig build test                # 运行全量单元与集成测试（posix 与 zlstack 双后端分别统计，以 `--summary all` 输出为准）
 ```
+
+---
+
+## 📚 Repo Wiki（docs/wiki/）
+
+入口：[docs/wiki/index.md](docs/wiki/index.md)
+
+| 页面 | 内容 |
+|------|------|
+| [01 快速上手](docs/wiki/01-quickstart.md) | 环境、后端选择、端到端示例 |
+| [02 构建·测试·门禁](docs/wiki/02-build-test-ci.md) | 构建选项、测试入口、ci_gate 五步 |
+| [03 架构总览](docs/wiki/03-architecture.md) | 三层结构、依赖拓扑、导出面 |
+| [04 设计原则](docs/wiki/04-design-principles.md) | 零开销抽象、并发约定、错误哲学 |
+| [05 Socket API 契约](docs/wiki/05-socket-api.md) | 23 项契约、HandleCodec、零拷贝租约 |
+| [06 Trait 全集](docs/wiki/06-trait-catalog.md) | 其余 11 项契约与 Default 实现 |
+| [07 v1 ABI 速查](docs/wiki/07-abi-v1.md) | 错误码 / 事件类型 / IPC 命令 |
+| [08 后端：POSIX](docs/wiki/08-backend-posix.md) | epoll 后端深度 |
+| [09 后端：zlstack](docs/wiki/09-backend-zlstack.md) | UDS 控制面 + SHM 数据面 |
+| [10 TLS 与密码学](docs/wiki/10-tls-crypto.md) | TLS 1.3 软引擎、国密、后量子、硬件卸载 |
+| [11 协议门面与 QUIC](docs/wiki/11-protocols-quic.md) | UDP 门面、Provider 注入 |
+| [12 工具模块](docs/wiki/12-utils.md) | 无锁环、时间轮、Prometheus 等 |
+| [13 扩展指南](docs/wiki/13-extending.md) | 新增后端 / Provider / 工程红线 |
+| [14 FAQ](docs/wiki/14-faq.md) | 常见问题与解答 |
+| [15 性能调优](docs/wiki/15-performance.md) | 缓存对齐、busy-poll、批量聚合等 |
+| [16 错误排查](docs/wiki/16-troubleshooting.md) | 错误码全景、故障排查、吞错解读 |
+| [17 配置参考](docs/wiki/17-config-reference.md) | 构建选项、环境变量、配置键、依赖 |
+
+旧版文档（01-07 中英版）已归档至 [docs/legacy/](docs/legacy/README.md)，不再随代码维护。
 
 ---
 
