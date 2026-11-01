@@ -188,4 +188,3 @@ test "zlcore timer wheel remove before fire" {
     wheel.advance(130);
     try std.testing.expectEqual(@as(usize, 0), count);
 }
-

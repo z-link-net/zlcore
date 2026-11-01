@@ -111,17 +111,23 @@ pub fn connect(host: []const u8, port: u16) !u64 {
 
 pub fn send(conn_id: u64, buf: []const u8) !usize {
     const rc = zl_conn_send(conn_id, buf.ptr, buf.len);
-    if (rc < 0) {
-        const err_code: zabi.Error = @enumFromInt(@as(i32, @intCast(rc)));
-        return switch (err_code) {
-            .WOULD_BLOCK => error.WouldBlock,
-            .BAD_FD => error.BadFd,
-            .CLOSED => error.Closed,
-            .NO_MEMORY => error.NoMemory,
-            else => error.SendFailed,
-        };
-    }
+    if (rc < 0) return classifySendRc(@intCast(rc));
     return @intCast(rc);
+}
+
+/// C 门面 `zl_conn_send` 的负返回值 → Zig error。
+/// 用 `std.enums.fromInt` 而非 `@enumFromInt`：`rc` 源自跨进程数据，
+/// 未知标签在 Debug/ReleaseSafe 下 trap、ReleaseFast 下 UB（生态 Wiki「21 错误码与故障传播」§4.2）。
+/// 未知码统一归入 `SendFailed`——数据面本来就是有损映射，但必须是**可控的**有损。
+pub fn classifySendRc(rc: i32) anyerror {
+    const err_code = std.enums.fromInt(zabi.Error, rc) orelse return error.SendFailed;
+    return switch (err_code) {
+        .WOULD_BLOCK => error.WouldBlock,
+        .BAD_FD => error.BadFd,
+        .CLOSED => error.Closed,
+        .NO_MEMORY => error.NoMemory,
+        else => error.SendFailed,
+    };
 }
 
 pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
@@ -142,16 +148,19 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
 
 pub fn recv(conn_id: u64, out: []u8) !usize {
     const rc = zl_conn_recv(conn_id, out.ptr, out.len);
-    if (rc < 0) {
-        const err_code: zabi.Error = @enumFromInt(@as(i32, @intCast(rc)));
-        return switch (err_code) {
-            .WOULD_BLOCK => error.WouldBlock,
-            .BAD_FD => error.BadFd,
-            .CLOSED => error.Closed,
-            else => error.RecvFailed,
-        };
-    }
+    if (rc < 0) return classifyRecvRc(@intCast(rc));
     return @intCast(rc);
+}
+
+/// 同 `classifySendRc`，但接收路径不单独区分 `NO_MEMORY`（历史口径，见生态 Wiki「21 错误码与故障传播」§4.1）。
+pub fn classifyRecvRc(rc: i32) anyerror {
+    const err_code = std.enums.fromInt(zabi.Error, rc) orelse return error.RecvFailed;
+    return switch (err_code) {
+        .WOULD_BLOCK => error.WouldBlock,
+        .BAD_FD => error.BadFd,
+        .CLOSED => error.Closed,
+        else => error.RecvFailed,
+    };
 }
 
 pub const ZcBuffer = struct {
@@ -265,4 +274,26 @@ pub fn eventQueueProjection(handle: u64) u16 {
 
 pub fn flushPendingTxNotify() void {
     zl_flush();
+}
+
+// 本文件默认不在编译图内（需 -Denable_deprecated_direct=true）。下面的用例只碰
+// 纯函数 classify*，由 src/zlstack_backend_tests.zig 显式引入后才参与编译，
+// 不依赖任何 zl_* C 符号，也不改变默认构建图。
+const testing = std.testing;
+
+test "classifySendRc: 已知码逐值 + 未知码不 trap（-13 / -100 / INT_MAX）" {
+    try testing.expectEqual(@as(anyerror, error.WouldBlock), classifySendRc(-1));
+    try testing.expectEqual(@as(anyerror, error.BadFd), classifySendRc(-2));
+    try testing.expectEqual(@as(anyerror, error.NoMemory), classifySendRc(-3));
+    try testing.expectEqual(@as(anyerror, error.Closed), classifySendRc(-11));
+    const unknown = [_]i32{ -13, -100, std.math.maxInt(i32) };
+    for (unknown) |rc| try testing.expectEqual(@as(anyerror, error.SendFailed), classifySendRc(rc));
+}
+
+test "classifyRecvRc: 未知码不 trap，且 NO_MEMORY 归入 RecvFailed（历史口径）" {
+    try testing.expectEqual(@as(anyerror, error.WouldBlock), classifyRecvRc(-1));
+    try testing.expectEqual(@as(anyerror, error.Closed), classifyRecvRc(-11));
+    try testing.expectEqual(@as(anyerror, error.RecvFailed), classifyRecvRc(-3));
+    const unknown = [_]i32{ -13, -100, std.math.maxInt(i32) };
+    for (unknown) |rc| try testing.expectEqual(@as(anyerror, error.RecvFailed), classifyRecvRc(rc));
 }

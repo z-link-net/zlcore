@@ -3,6 +3,7 @@
 // 支持国密 SM4-GCM-SM3 和后量子混合密钥交换 (X25519+ML-KEM-768) 密码套件。
 
 const std = @import("std");
+const build_options = @import("build_options");
 const crypto = std.crypto;
 const sm = @import("sm_crypto.zig");
 
@@ -69,8 +70,9 @@ pub fn encryptRecord(
         return written; // 返回密文长度 (含 1 字节真实类型 + 16 字节 tag)
     }
     // offset != 5: 无记录头的裸密文加密路径（无 AAD）
-    // 此路径仅供单元测试桩使用，Release 模式下禁止以防生产环境误用无 AAD 认证的加密
-    if (comptime @import("builtin").mode != .Debug) {
+    // 此路径仅供单元测试桩使用，仅在显式 -Denable_tls_test_stub=true 时可达（默认 fail-closed），
+    // 防生产环境误用无 AAD 认证的加密
+    if (comptime !build_options.enable_tls_test_stub) {
         return error.InvalidOffset;
     }
     return encryptRecordWithAad(suite, key, iv, seq, plaintext, &.{}, out, offset);
@@ -211,9 +213,9 @@ pub fn decryptRecord(
         }
     }
 
-    // 2. 兼容兜底：原始无 AAD 解密（仅 Debug 模式可用，支持单元测试桩）
-    // Release 模式下禁止此路径，防止生产环境误用无 AAD 认证的解密
-    if (comptime @import("builtin").mode != .Debug) {
+    // 2. 兼容兜底：原始无 AAD 解密（仅 -Denable_tls_test_stub=true 时可用，支持单元测试桩）
+    // 默认（fail-closed）禁用此路径，防止生产环境误用无 AAD 认证的解密
+    if (comptime !build_options.enable_tls_test_stub) {
         return error.DecryptFailed;
     }
     return decryptRecordWithAad(suite, key, iv, seq, ciphertext, &.{}, out);
@@ -387,9 +389,9 @@ pub fn decryptTls13Record(
 }
 
 test "AES-128-GCM encrypt/decrypt roundtrip" {
-    // 该用例依赖仅在 Debug 构建启用的简化握手/无 AAD 记录桩；
-    // Release* 下按设计返回 InvalidHandshake/InvalidOffset，故显式跳过。
-    if (comptime @import("builtin").mode != .Debug) return error.SkipZigTest;
+    // 该用例依赖显式构建选项 -Denable_tls_test_stub=true 开启的简化握手/无 AAD 记录桩；
+    // 默认（fail-closed）下按设计返回 InvalidHandshake/InvalidOffset，故未开启时显式跳过。
+    if (comptime !build_options.enable_tls_test_stub) return error.SkipZigTest;
 
     const key = [_]u8{0xAA} ** 16;
     const iv = [_]u8{0xBB} ** 12;
@@ -405,9 +407,9 @@ test "AES-128-GCM encrypt/decrypt roundtrip" {
 }
 
 test "SM4-GCM-SM3 encrypt/decrypt roundtrip" {
-    // 该用例依赖仅在 Debug 构建启用的简化握手/无 AAD 记录桩；
-    // Release* 下按设计返回 InvalidHandshake/InvalidOffset，故显式跳过。
-    if (comptime @import("builtin").mode != .Debug) return error.SkipZigTest;
+    // 该用例依赖显式构建选项 -Denable_tls_test_stub=true 开启的简化握手/无 AAD 记录桩；
+    // 默认（fail-closed）下按设计返回 InvalidHandshake/InvalidOffset，故未开启时显式跳过。
+    if (comptime !build_options.enable_tls_test_stub) return error.SkipZigTest;
 
     const key = [_]u8{0xAA} ** 16;
     const iv = [_]u8{0xBB} ** 12;
@@ -423,9 +425,9 @@ test "SM4-GCM-SM3 encrypt/decrypt roundtrip" {
 }
 
 test "MLKEM768-X25519-SHA256 (AES-128-GCM record) encrypt/decrypt roundtrip" {
-    // 该用例依赖仅在 Debug 构建启用的简化握手/无 AAD 记录桩；
-    // Release* 下按设计返回 InvalidHandshake/InvalidOffset，故显式跳过。
-    if (comptime @import("builtin").mode != .Debug) return error.SkipZigTest;
+    // 该用例依赖显式构建选项 -Denable_tls_test_stub=true 开启的简化握手/无 AAD 记录桩；
+    // 默认（fail-closed）下按设计返回 InvalidHandshake/InvalidOffset，故未开启时显式跳过。
+    if (comptime !build_options.enable_tls_test_stub) return error.SkipZigTest;
 
     const key = [_]u8{0xCC} ** 16;
     const iv = [_]u8{0xDD} ** 12;

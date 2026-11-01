@@ -1161,9 +1161,9 @@ test "TLS 1.3 ALPN negotiation h2 and http/1.1" {
 }
 
 test "TLS 1.3 Post-Quantum Cryptography (ML-KEM-768 + X25519 hybrid) handshake and key derivation" {
-    // 该用例依赖仅在 Debug 构建启用的简化握手/无 AAD 记录桩；
-    // Release* 下按设计返回 InvalidHandshake/InvalidOffset，故显式跳过。
-    if (comptime @import("builtin").mode != .Debug) return error.SkipZigTest;
+    // 该用例依赖显式构建选项 -Denable_tls_test_stub=true 开启的简化握手/无 AAD 记录桩；
+    // 默认（fail-closed）下按设计返回 InvalidHandshake/InvalidOffset，故未开启时显式跳过。
+    if (comptime !@import("build_options").enable_tls_test_stub) return error.SkipZigTest;
 
     const testing = std.testing;
 

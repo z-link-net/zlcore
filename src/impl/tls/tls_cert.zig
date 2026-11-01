@@ -91,7 +91,7 @@ pub const DEFAULT_CERT_DER: [385]u8 = .{
 /// 内置自签证书到期时刻（2027-10-07 12:38:45 UTC 的 Unix 时间戳）。
 /// 单一真源：default() 运行时检查与 CI 到期预警门禁测试（文件末尾）共同引用；
 /// 换证时必须同步更新 DEFAULT_KEY_SCALAR / DEFAULT_CERT_DER / 本常量。
-pub const DEFAULT_CERT_EXPIRY_TS: i64 = 1812896325;
+pub const DEFAULT_CERT_EXPIRY_TS: i64 = 1822912725;
 
 /// 服务端 X.509 证书与 ECDSA 签名密钥对
 pub const CertificateCredentials = struct {

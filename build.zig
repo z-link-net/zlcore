@@ -24,9 +24,19 @@ pub fn build(b: *std.Build) void {
         "Compile deprecated direct in-process adapter and kernel vtable experiments",
     ) orelse false;
 
+    // TLS 简化握手/无 AAD 记录测试桩的显式开关：与构建优化模式（Debug/Release*）完全解耦。
+    // 默认 false（fail-closed）：任何模式的发布产物都编入桩路径，除非显式打开。
+    // 仅供单元测试使用，生产环境严禁开启；zig build test 内部自行置 true 以保留覆盖率。
+    const enable_tls_test_stub = b.option(
+        bool,
+        "enable_tls_test_stub",
+        "Compile simplified TLS handshake / no-AAD record test stubs (unit tests only; NEVER enable in production)",
+    ) orelse false;
+
     const options = b.addOptions();
     options.addOption(bool, "enable_zlstack", backend == .zlstack);
     options.addOption(bool, "enable_deprecated_direct", enable_deprecated_direct);
+    options.addOption(bool, "enable_tls_test_stub", enable_tls_test_stub);
 
     // 引用 zlquic（依赖方向反转：zlcore 引用 zlquic）
     // zlquic 只实现 QUIC 协议逻辑，加密和传输由 zlcore 注入
@@ -49,6 +59,22 @@ pub fn build(b: *std.Build) void {
     lib_mod.addOptions("build_options", options);
     lib_mod.addImport("zlquic", zlquic_dep.module("zlquic"));
 
+    // 测试专用编译单元：显式开启 TLS 测试桩（不再依赖构建优化模式），
+    // 其余配置与 lib_mod 完全同构，保证测试覆盖率不回退。
+    const test_options = b.addOptions();
+    test_options.addOption(bool, "enable_zlstack", backend == .zlstack);
+    test_options.addOption(bool, "enable_deprecated_direct", enable_deprecated_direct);
+    test_options.addOption(bool, "enable_tls_test_stub", true);
+
+    const test_mod = b.createModule(.{
+        .root_source_file = b.path("src/lib.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    test_mod.addOptions("build_options", test_options);
+    test_mod.addImport("zlquic", zlquic_dep.module("zlquic"));
+
     // 显式导出模块，供其他项目（如 zlwebserver）通过 b.dependency("zlcore", ...).module("zlcore") 使用
     const zlcore_mod = b.addModule("zlcore", .{
         .root_source_file = b.path("src/lib.zig"),
@@ -66,6 +92,7 @@ pub fn build(b: *std.Build) void {
     });
     lib_mod.addImport("zlstack_abi", zabi_dep.module("zlstack_abi"));
     zlcore_mod.addImport("zlstack_abi", zabi_dep.module("zlstack_abi"));
+    test_mod.addImport("zlstack_abi", zabi_dep.module("zlstack_abi"));
 
     // 后端选择：-Dbackend 只驱动 build_options.enable_zlstack，具体实现在
     // protocols/udp.zig 等模块内以相对路径 @import 选择。
@@ -79,7 +106,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(lib);
 
     const main_tests = b.addTest(.{
-        .root_module = lib_mod,
+        .root_module = test_mod,
         .filters = test_filters,
     });
 

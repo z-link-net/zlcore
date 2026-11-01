@@ -14,4 +14,10 @@ test {
     _ = @import("backends/zlstack/shm.zig");
     _ = @import("backends/zlstack/udp.zig");
     _ = @import("backends/zlstack/abi_layout_test.zig");
+    // IPC status → Zig error 映射：未知码（daemon 比本端新）必须降级为
+    // IpcUnknownStatus 而非 trap/UB，见 ipc_client_conn.zig 的 mapIpcError。
+    _ = @import("backends/zlstack/ipc_client_conn.zig");
+    // 已停用的 direct in-process 后端（默认不在编译图）：仅取它的 classify* 纯函数
+    // 回归用例，不引用任何 zl_* C 符号，因此不改变默认构建图。
+    _ = @import("backends/zlstack/direct_socket.zig");
 }

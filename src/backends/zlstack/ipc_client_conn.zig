@@ -87,9 +87,35 @@ fn resolveHost(host: []const u8) !u32 {
     return std.mem.readInt(u32, &addr.bytes, .big);
 }
 
+/// 最近一次未知 IPC 状态码的原始数值（排障用）。
+/// 未知 `status` 来自跨进程 `status: i32` 字段：daemon 侧可能比本端更新，
+/// 引入了本版本尚未定义的错误码。丢弃原值会让现场只剩一个模糊的
+/// `IpcUnknownStatus`，所以同时 warn 打印并在此留存最近一次取值。
+var unknown_status_seen = std.atomic.Value(bool).init(false);
+var unknown_status_value = std.atomic.Value(i32).init(0);
+
+/// 返回最近一次未知 IPC 状态码的原始值；从未出现过返回 `null`。
+/// 仅供排障与回归测试读取，热路径不调用。
+pub fn lastUnknownIpcStatus() ?i32 {
+    if (!unknown_status_seen.load(.acquire)) return null;
+    return unknown_status_value.load(.monotonic);
+}
+
+/// IPC 状态码 → Zig error。
+/// `status` 由对端写入，属于不可信输入：**禁止**直接 `@enumFromInt`，
+/// 未知标签在 Debug/ReleaseSafe 下 trap、ReleaseFast 下是 UB。
+/// 这里改用 `std.enums.fromInt`（运行时遍历 comptime 值表逐值比对，不假设枚举连续或非负），
+/// 未知值统一映射为 `error.IpcUnknownStatus`，原值经 `lastUnknownIpcStatus()` 留存。
 pub fn mapIpcError(status: i32) anyerror {
-    const err: zabi.Error = @enumFromInt(status);
+    const err = std.enums.fromInt(zabi.Error, status) orelse {
+        unknown_status_value.store(status, .monotonic);
+        unknown_status_seen.store(true, .release);
+        std.log.warn("mapIpcError: unknown IPC status {d}（daemon 与 zlcore 版本不一致？）→ IpcUnknownStatus", .{status});
+        return error.IpcUnknownStatus;
+    };
     return switch (err) {
+        // 调用方（connect/accept/send/recv/acceptBatch…）均先判 `status != 0`，
+        // 走到这里的 0 是本端契约违例而非远端输入，保持原断言。
         .SUCCESS => unreachable,
         .WOULD_BLOCK => error.WouldBlock,
         .BAD_FD => error.BadFd,
@@ -105,4 +131,35 @@ pub fn mapIpcError(status: i32) anyerror {
         .CLOSED => error.Closed,
         .BUFFER_TOO_SMALL => error.BufferTooSmall,
     };
+}
+
+const testing = std.testing;
+
+test "mapIpcError: 13 个已定义状态码逐值映射（与 zlstack-abi error.zig 对齐）" {
+    const cases = [_]struct { status: i32, expected: anyerror }{
+        .{ .status = -1, .expected = error.WouldBlock },
+        .{ .status = -2, .expected = error.BadFd },
+        .{ .status = -3, .expected = error.OutOfMemory },
+        .{ .status = -4, .expected = error.InvalidArgument },
+        .{ .status = -5, .expected = error.NotSupported },
+        .{ .status = -6, .expected = error.BackendUnavailable },
+        .{ .status = -7, .expected = error.ConnectionReset },
+        .{ .status = -8, .expected = error.TimedOut },
+        .{ .status = -9, .expected = error.ConnectionRefused },
+        .{ .status = -10, .expected = error.AddressInUse },
+        .{ .status = -11, .expected = error.Closed },
+        .{ .status = -12, .expected = error.BufferTooSmall },
+        .{ .status = -99, .expected = error.Unknown },
+    };
+    for (cases) |c| try testing.expectEqual(c.expected, mapIpcError(c.status));
+}
+
+test "mapIpcError: 未知 status 不 trap，统一 IpcUnknownStatus 并保留原值" {
+    // -13 是紧邻已定义区间的下一个码（最可能的新增位置），
+    // -100 是 UNKNOWN(-99) 之外，INT_MAX 模拟被踩脏/未初始化的 status 字段。
+    const unknown = [_]i32{ -13, -100, std.math.maxInt(i32) };
+    for (unknown) |status| {
+        try testing.expectEqual(@as(anyerror, error.IpcUnknownStatus), mapIpcError(status));
+        try testing.expectEqual(status, lastUnknownIpcStatus().?);
+    }
 }

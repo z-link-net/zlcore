@@ -1120,7 +1120,11 @@ pub fn acceptBatch(listener_id: u64, max_count: usize, out_conns: []u64) !usize 
     // 方案 01: 优先尝试从 AppControlShm 无锁弹出就绪连接（完全绕开 UDS IPC）
     if (shm.g_control_shm) |ctrl| {
         var entries: [zabi.ipc.ACCEPT_BATCH_MAX]zabi.AppAcceptEntry = undefined;
-        const popped = ctrl.popAcceptBatch(entries[0..want]);
+        const depth_before = ctrl.getAcceptDepth();
+        // Keep the shared FIFO head routed to its owning listener. A batch
+        // notification is only a wake hint; the ring entry is authoritative.
+        const popped = ctrl.popAcceptBatchForListener(listener_id, entries[0..want]);
+        if (popped == 0 and depth_before > 0) return error.ListenerMismatch;
         if (popped > 0) {
             var installed: usize = 0;
             for (entries[0..popped]) |e| {

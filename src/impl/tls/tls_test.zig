@@ -27,9 +27,9 @@ test "custom memory bio end-to-end flow" {
 }
 
 test "software tls engine to abi hardware offload handshake bridge" {
-    // 该用例依赖仅在 Debug 构建启用的简化握手/无 AAD 记录桩；
-    // Release* 下按设计返回 InvalidHandshake/InvalidOffset，故显式跳过。
-    if (comptime @import("builtin").mode != .Debug) return error.SkipZigTest;
+    // 该用例依赖显式构建选项 -Denable_tls_test_stub=true 开启的简化握手/无 AAD 记录桩；
+    // 默认（fail-closed）下按设计返回 InvalidHandshake/InvalidOffset，故未开启时显式跳过。
+    if (comptime !@import("build_options").enable_tls_test_stub) return error.SkipZigTest;
 
     var sw_tls = try sw_engine.SoftwareTls.create(testing.allocator);
     defer sw_tls.destroy();

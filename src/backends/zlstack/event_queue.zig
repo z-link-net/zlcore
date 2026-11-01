@@ -182,7 +182,8 @@ const RxConsumer = struct {
 
         var c = conn.getConnCached(desc.conn_id);
         if (c == null) {
-            switch (pending_rx.tryAppendPendingRx(desc.conn_id, desc)) {
+            const res = pending_rx.tryAppendPendingRx(desc.conn_id, desc);
+            switch (res) {
                 .queued => return true,
                 .blocked => return false,
                 // Registration may have completed after the first lookup.

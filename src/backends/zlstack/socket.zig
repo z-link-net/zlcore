@@ -57,6 +57,7 @@ pub fn peerAddr(_: u64) ?socket_traits.PeerAddr {
     return null;
 }
 pub const hasPendingAccepts = ipc_client.hasPendingAccepts;
+pub const peekPendingAcceptListenerId = ipc_client.peekPendingAcceptListenerId;
 pub const connect = ipc_client.connect;
 
 // Test hooks

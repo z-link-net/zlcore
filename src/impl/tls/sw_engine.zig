@@ -4,6 +4,8 @@
 // 基于 Custom Memory BIO 与 std.crypto.aead 原语消除中间临时堆内存拷贝，并支持密钥材料提取以联动底层硬件卸载。
 
 const std = @import("std");
+
+const build_options = @import("build_options");
 const crypto = std.crypto;
 const traits = @import("../../traits/tls.zig");
 const crypto_traits = @import("../../traits/crypto.zig");
@@ -201,9 +203,9 @@ pub const SoftwareServerConn = struct {
                 } else |_| {}
             }
 
-            // 测试桩与开发兼容路径：仅在 Debug 构建中可用
-            // Release 模式下不应走此路径，防止生产环境误用简化握手
-            if (comptime @import("builtin").mode != .Debug) {
+            // 测试桩与开发兼容路径：仅在显式构建选项 -Denable_tls_test_stub=true 时可用
+            // （与构建优化模式解耦；默认 false，Debug/Release* 任何产物均不可达，防生产误用简化握手）
+            if (comptime !build_options.enable_tls_test_stub) {
                 return error.InvalidHandshake;
             }
 
@@ -233,7 +235,7 @@ pub const SoftwareServerConn = struct {
             self.handshake_flight_len = resp_len;
 
             // 导出对称密钥材料 (使用 HKDF-SHA256)
-            // Debug 桩路径：使用 X25519 公钥的哈希作为伪共享密钥 IKM
+            // 测试桩路径（-Denable_tls_test_stub）：使用 X25519 公钥的哈希作为伪共享密钥 IKM
             // （此路径仅用于单元测试桩，非真实 TLS 1.3 握手，生产路径走 processClientHello）
             const Sha256 = crypto.hash.sha2.Sha256;
             const HkdfSha256 = crypto.kdf.hkdf.HkdfSha256;
@@ -535,9 +537,9 @@ pub const SoftwareTls = struct {
 };
 
 test "software tls engine initialization and handshake" {
-    // 该用例依赖仅在 Debug 构建启用的简化握手/无 AAD 记录桩；
-    // Release* 下按设计返回 InvalidHandshake/InvalidOffset，故显式跳过。
-    if (comptime @import("builtin").mode != .Debug) return error.SkipZigTest;
+    // 该用例依赖显式构建选项 -Denable_tls_test_stub=true 开启的简化握手/无 AAD 记录桩；
+    // 默认（fail-closed）下按设计返回 InvalidHandshake/InvalidOffset，故未开启时显式跳过。
+    if (comptime !build_options.enable_tls_test_stub) return error.SkipZigTest;
 
     const testing = std.testing;
     var sw_tls = try SoftwareTls.create(testing.allocator);
@@ -646,9 +648,9 @@ test "software tls engine real tls 1.3 client hello handshake" {
 }
 
 test "software tls engine end-to-end real record layer write and read" {
-    // 该用例依赖仅在 Debug 构建启用的简化握手/无 AAD 记录桩；
-    // Release* 下按设计返回 InvalidHandshake/InvalidOffset，故显式跳过。
-    if (comptime @import("builtin").mode != .Debug) return error.SkipZigTest;
+    // 该用例依赖显式构建选项 -Denable_tls_test_stub=true 开启的简化握手/无 AAD 记录桩；
+    // 默认（fail-closed）下按设计返回 InvalidHandshake/InvalidOffset，故未开启时显式跳过。
+    if (comptime !build_options.enable_tls_test_stub) return error.SkipZigTest;
 
     const testing = std.testing;
     var sw_tls = try SoftwareTls.create(testing.allocator);
