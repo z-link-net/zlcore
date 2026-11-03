@@ -33,6 +33,7 @@ pub const QuicCryptoProvider = struct {
     crypto: traits.Crypto,
 
     pub const Aes128Enc = std.crypto.core.aes.AesEncryptCtx(std.crypto.core.aes.Aes128);
+    pub const Aes256Enc = std.crypto.core.aes.AesEncryptCtx(std.crypto.core.aes.Aes256);
 
     // P2-8: 内部 AEAD 上下文包装（将 traits.AeadContext 封装为 zlquic 期望的不透明句柄）
     pub const AeadWrapper = struct {
@@ -42,6 +43,11 @@ pub const QuicCryptoProvider = struct {
         key: [32]u8,
         key_len: usize,
         iv: [12]u8,
+        // 预展开的 AES-128 / AES-256 上下文与 GHASH H 密钥（消除每包重复 Key Expansion）
+        aes128: ?Aes128Enc = null,
+        h128: [16]u8 = [_]u8{0} ** 16,
+        aes256: ?Aes256Enc = null,
+        h256: [16]u8 = [_]u8{0} ** 16,
     };
 
     pub const HpWrapper = struct {
@@ -104,9 +110,32 @@ pub const QuicCryptoProvider = struct {
             .key = undefined,
             .key_len = key.len,
             .iv = undefined,
+            .aes128 = null,
+            .h128 = [_]u8{0} ** 16,
+            .aes256 = null,
+            .h256 = [_]u8{0} ** 16,
         };
         @memcpy(wrapper.key[0..key.len], key);
         @memcpy(&wrapper.iv, iv[0..@min(iv.len, 12)]);
+
+        // 预展开轮密钥与 GHASH H 密钥，消除每包重复密钥扩展开销
+        if (traits_algo == .aes_128_gcm and key.len >= 16) {
+            const k16: [16]u8 = key[0..16].*;
+            const enc = std.crypto.core.aes.Aes128.initEnc(k16);
+            var h: [16]u8 = undefined;
+            const zeros = [_]u8{0} ** 16;
+            enc.encrypt(&h, &zeros);
+            wrapper.aes128 = enc;
+            wrapper.h128 = h;
+        } else if (traits_algo == .aes_256_gcm and key.len >= 32) {
+            const k32: [32]u8 = key[0..32].*;
+            const enc = std.crypto.core.aes.Aes256.initEnc(k32);
+            var h: [16]u8 = undefined;
+            const zeros = [_]u8{0} ** 16;
+            enc.encrypt(&h, &zeros);
+            wrapper.aes256 = enc;
+            wrapper.h256 = h;
+        }
 
         return @ptrCast(wrapper);
     }
@@ -119,15 +148,46 @@ pub const QuicCryptoProvider = struct {
 
         switch (wrapper.algo) {
             .aes_128_gcm => {
-                // P2-8: 改用标准库 Aes128Gcm，自动利用 AES-NI 硬件加速，
-                // 替代手动 Ghash+CTR 实现。
-                const key: [16]u8 = wrapper.key[0..16].*;
                 var nonce_fixed: [12]u8 = undefined;
                 @memcpy(&nonce_fixed, nonce[0..@min(nonce.len, 12)]);
-                var tag: [16]u8 = undefined;
-                std.crypto.aead.aes_gcm.Aes128Gcm.encrypt(out[0..plaintext.len], &tag, plaintext, aad, nonce_fixed, key);
-                @memcpy(out[plaintext.len .. plaintext.len + cp.TAG_LEN], &tag);
-                return plaintext.len + cp.TAG_LEN;
+
+                if (wrapper.aes128) |aes| {
+                    const h = wrapper.h128;
+                    var t: [16]u8 = undefined;
+                    var j: [16]u8 = undefined;
+                    j[0..12].* = nonce_fixed;
+                    std.mem.writeInt(u32, j[12..16], 1, .big);
+                    aes.encrypt(&t, &j);
+
+                    const Ghash = std.crypto.onetimeauth.Ghash;
+                    const block_count = (std.math.divCeil(usize, aad.len, Ghash.block_length) catch unreachable) + (std.math.divCeil(usize, plaintext.len, Ghash.block_length) catch unreachable) + 1;
+                    var mac = Ghash.initForBlockCount(&h, block_count);
+                    mac.update(aad);
+                    mac.pad();
+
+                    std.mem.writeInt(u32, j[12..16], 2, .big);
+                    std.crypto.core.modes.ctr(@TypeOf(aes), aes, out[0..plaintext.len], plaintext, j, .big);
+                    mac.update(out[0..plaintext.len]);
+                    mac.pad();
+
+                    var final_block = h;
+                    std.mem.writeInt(u64, final_block[0..8], @as(u64, aad.len) * 8, .big);
+                    std.mem.writeInt(u64, final_block[8..16], @as(u64, plaintext.len) * 8, .big);
+                    mac.update(&final_block);
+                    var tag: [16]u8 = undefined;
+                    mac.final(&tag);
+                    for (t, 0..) |x, i| {
+                        tag[i] ^= x;
+                    }
+                    @memcpy(out[plaintext.len .. plaintext.len + cp.TAG_LEN], &tag);
+                    return plaintext.len + cp.TAG_LEN;
+                } else {
+                    const key: [16]u8 = wrapper.key[0..16].*;
+                    var tag: [16]u8 = undefined;
+                    std.crypto.aead.aes_gcm.Aes128Gcm.encrypt(out[0..plaintext.len], &tag, plaintext, aad, nonce_fixed, key);
+                    @memcpy(out[plaintext.len .. plaintext.len + cp.TAG_LEN], &tag);
+                    return plaintext.len + cp.TAG_LEN;
+                }
             },
             .aes_256_gcm => {
                 const key: [32]u8 = wrapper.key[0..32].*;
@@ -164,12 +224,47 @@ pub const QuicCryptoProvider = struct {
 
         switch (wrapper.algo) {
             .aes_128_gcm => {
-                // P2-8: 改用标准库 Aes128Gcm，自动利用 AES-NI 硬件加速，
-                // 替代手动 Ghash+CTR 实现。
-                const key: [16]u8 = wrapper.key[0..16].*;
                 var nonce_fixed: [12]u8 = undefined;
                 @memcpy(&nonce_fixed, nonce[0..@min(nonce.len, 12)]);
-                std.crypto.aead.aes_gcm.Aes128Gcm.decrypt(out[0..plaintext_len], ciphertext[0..plaintext_len], tag, aad, nonce_fixed, key) catch return error.AuthenticationFailed;
+
+                if (wrapper.aes128) |aes| {
+                    const h = wrapper.h128;
+                    var t: [16]u8 = undefined;
+                    var j: [16]u8 = undefined;
+                    j[0..12].* = nonce_fixed;
+                    std.mem.writeInt(u32, j[12..16], 1, .big);
+                    aes.encrypt(&t, &j);
+
+                    const Ghash = std.crypto.onetimeauth.Ghash;
+                    const block_count = (std.math.divCeil(usize, aad.len, Ghash.block_length) catch unreachable) + (std.math.divCeil(usize, plaintext_len, Ghash.block_length) catch unreachable) + 1;
+                    var mac = Ghash.initForBlockCount(&h, block_count);
+                    mac.update(aad);
+                    mac.pad();
+
+                    mac.update(ciphertext[0..plaintext_len]);
+                    mac.pad();
+
+                    var final_block = h;
+                    std.mem.writeInt(u64, final_block[0..8], @as(u64, aad.len) * 8, .big);
+                    std.mem.writeInt(u64, final_block[8..16], @as(u64, plaintext_len) * 8, .big);
+                    mac.update(&final_block);
+                    var computed_tag: [16]u8 = undefined;
+                    mac.final(&computed_tag);
+                    for (t, 0..) |x, i| {
+                        computed_tag[i] ^= x;
+                    }
+
+                    if (!std.crypto.timing_safe.eql([16]u8, computed_tag, tag)) {
+                        @memset(out[0..plaintext_len], 0);
+                        return error.AuthenticationFailed;
+                    }
+
+                    std.mem.writeInt(u32, j[12..16], 2, .big);
+                    std.crypto.core.modes.ctr(@TypeOf(aes), aes, out[0..plaintext_len], ciphertext[0..plaintext_len], j, .big);
+                } else {
+                    const key: [16]u8 = wrapper.key[0..16].*;
+                    std.crypto.aead.aes_gcm.Aes128Gcm.decrypt(out[0..plaintext_len], ciphertext[0..plaintext_len], tag, aad, nonce_fixed, key) catch return error.AuthenticationFailed;
+                }
             },
             .aes_256_gcm => {
                 const key: [32]u8 = wrapper.key[0..32].*;
