@@ -205,6 +205,12 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     }
     var count: usize = 0;
     for (ws.events[0..ev_count]) |event| {
+        if (event.data.u64 == worker_epoll.EPOLL_POSIX_TAG) {
+            // Plan v2.2: 嵌套 POSIX epoll 就绪！跳过 drainEventfd（防止对 epoll fd 触发 read 报错 EINVAL）
+            // 计为就绪事件退出睡眠，由 Worker 统一在 reapOnBatch 中收割 posix_socket 事件
+            count += 1;
+            continue;
+        }
         const fd = event.data.fd;
         if (fd == (if (ws.queue_eventfd >= 0) ws.queue_eventfd else ipc.queue_eventfd)) {
             _ = stats.g_poll_wake_eventfd.fetchAdd(1, .monotonic);
@@ -280,6 +286,10 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
         _ = stats.globalStageStats().completion_send_ready_calls.fetchAdd(@intCast(local_len), .monotonic);
     }
 
+    // Plan v2.2 Scheme A: 若底层 ws.epoll_fd 醒来，立即驱动非阻塞 POSIX epoll 填充 tl_events
+    const posix = @import("../../impl/posix/socket.zig");
+    _ = posix.waitOn(worker_id, 0) catch 0;
+
     return count + local_len;
 }
 
@@ -316,6 +326,8 @@ pub fn driveAndPublishOn(worker_id: u16) !usize {
 
 pub fn reapOn(worker_id: u16) ?SocketEvent {
     if (event_queue.dequeueLocalEvent(worker_id)) |event| return event;
+    const posix = @import("../../impl/posix/socket.zig");
+    if (posix.reapOn(worker_id)) |event| return event;
     // 在现代 IPC 模式下，事件全部由 SHM RX ring 和 UDS 控制面推送至本地队列；
     // 快速短路，消除热路径上穿透旧 direct in-process 轮询的冗余 FFI 与状态探测。
     if (runtime.isReady()) return null;
@@ -338,6 +350,10 @@ pub fn reapOnBatch(worker_id: u16, out: []SocketEvent) usize {
     while (count < out.len) {
         out[count] = event_queue.dequeueLocalEvent(worker_id) orelse break;
         count += 1;
+    }
+    if (count < out.len) {
+        const posix = @import("../../impl/posix/socket.zig");
+        count += posix.reapOnBatch(worker_id, out[count..]);
     }
     if (count == out.len or runtime.isReady() or !ffi.__zlstack_runtime_ready()) return count;
     var c_scratch: [64]ffi.C_SocketEvent = undefined;

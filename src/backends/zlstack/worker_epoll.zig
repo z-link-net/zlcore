@@ -186,3 +186,29 @@ pub fn connEpollDelOwner(owner_worker: u16, fd: i32) void {
         0,
     );
 }
+
+/// Plan v2.2 裁定：epoll-in-epoll 嵌套挂载专有 Tag，防止与标准 fd 混淆
+pub const EPOLL_POSIX_TAG: u64 = 0xAA55_0000_0000_0000;
+
+/// 将 Worker 线程本地的 posix_socket epoll 实例作为 EPOLLIN 项挂载进当前 worker 的 ws.epoll_fd。
+/// 内核单阻塞入口：上游 POSIX 就绪时即时唤醒阻塞在 ws.epoll_fd 的 worker，杜绝睡前漏唤醒竞态。
+pub fn mountPosixEpoll(owner_worker: u16, posix_epfd: i32) !void {
+    if (posix_epfd < 0) return;
+    const epoll_fd = epollFdForWorker(owner_worker);
+    if (epoll_fd < 0) return error.EpollUnavailable;
+    var event = std.os.linux.epoll_event{
+        .events = std.os.linux.EPOLL.IN,
+        .data = .{ .u64 = EPOLL_POSIX_TAG },
+    };
+    const rc = std.os.linux.syscall4(
+        std.os.linux.SYS.epoll_ctl,
+        @intCast(epoll_fd),
+        std.os.linux.EPOLL.CTL_ADD,
+        @intCast(posix_epfd),
+        @intFromPtr(&event),
+    );
+    if (std.os.linux.errno(rc) != .SUCCESS) {
+        if (std.os.linux.errno(rc) == .EXIST) return;
+        return error.EpollMountFailed;
+    }
+}

@@ -78,6 +78,20 @@ pub const HandleCodec = struct {
         return null;
     }
 
+    /// 仅解码具有显式 posix_fd 标签的句柄（不回退裸 fd，防止与 zlstack shard 0 局部句柄混淆）
+    pub inline fn decodeExplicitPosixFd(h: Handle) ?i32 {
+        const kind = h >> KIND_SHIFT;
+        if (kind == @intFromEnum(HandleKind.posix_fd)) {
+            return @truncate(@as(i64, @bitCast(h & PAYLOAD_MASK)));
+        }
+        return null;
+    }
+
+    /// 判断句柄是否带有显式 posix_fd 标签
+    pub inline fn isExplicitPosixFd(h: Handle) bool {
+        return (h >> KIND_SHIFT) == @intFromEnum(HandleKind.posix_fd);
+    }
+
     /// 判断是否为有效句柄
     pub inline fn isValid(h: Handle) bool {
         return h != 0;
@@ -465,6 +479,13 @@ test "HandleCodec backward compatible with raw posix fd" {
     const raw_fd: Handle = 128;
     const decoded = HandleCodec.decodePosixFd(raw_fd);
     try testing.expectEqual(@as(?i32, 128), decoded);
+    // 显式解码接口必须拒绝未打 tag 的裸 fd，防止误判为 POSIX
+    try testing.expect(!HandleCodec.isExplicitPosixFd(raw_fd));
+    try testing.expectEqual(@as(?i32, null), HandleCodec.decodeExplicitPosixFd(raw_fd));
+
+    const tagged = HandleCodec.encodePosixFd(128);
+    try testing.expect(HandleCodec.isExplicitPosixFd(tagged));
+    try testing.expectEqual(@as(?i32, 128), HandleCodec.decodeExplicitPosixFd(tagged));
 }
 
 test "HandleCodec rejects invalid handle" {

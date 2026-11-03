@@ -229,6 +229,20 @@ pub fn setConnWorker(conn_id: u64, worker_id: u16) void {
     _ = worker_id;
 }
 
+/// 确保当前线程的 epoll 实例已初始化（用于 AF_XDP 混合模式下 Worker 挂载 POSIX 上游事件）
+pub fn ensureThreadEpoll() !i32 {
+    if (tl_epoll_fd != -1) return tl_epoll_fd;
+    const epfd = try sys_epoll_create1(std.os.linux.EPOLL.CLOEXEC);
+    tl_epoll_fd = epfd;
+    tl_ev_count = 0;
+    tl_ev_idx = 0;
+    return epfd;
+}
+
+pub fn getThreadEpoll() i32 {
+    return tl_epoll_fd;
+}
+
 // 注册 Worker：创建 epoll 实例，并将所有已有 listener 注册到该实例
 pub fn registerWorker(config: WorkerConfig) !u32 {
     const epfd = try sys_epoll_create1(std.os.linux.EPOLL.CLOEXEC);
@@ -1021,11 +1035,11 @@ pub fn reapOn(worker_id: u16) ?SocketEvent {
         if (ev.events & std.os.linux.EPOLL.ERR != 0 or ev.events & std.os.linux.EPOLL.HUP != 0) {
             break :blk .err;
         }
-        if (ev.events & std.os.linux.EPOLL.RDHUP != 0) {
-            break :blk .closed;
-        }
         if (ev.events & std.os.linux.EPOLL.IN != 0) {
             break :blk .recv_ready;
+        }
+        if (ev.events & std.os.linux.EPOLL.RDHUP != 0) {
+            break :blk .closed;
         }
         if (ev.events & std.os.linux.EPOLL.OUT != 0) {
             break :blk .send_ready;
@@ -1040,6 +1054,21 @@ pub fn reapOn(worker_id: u16) ?SocketEvent {
         .data = null,
         .data_len = 0,
     };
+}
+
+/// 批量取出就绪事件
+pub fn reapOnBatch(worker_id: u16, out: []SocketEvent) usize {
+    if (tl_epoll_fd == -1) return 0;
+    var count: usize = 0;
+    while (count < out.len and tl_ev_idx < tl_ev_count) {
+        if (reapOn(worker_id)) |ev| {
+            out[count] = ev;
+            count += 1;
+        } else {
+            break;
+        }
+    }
+    return count;
 }
 
 /// POSIX 后端没有单次发送硬上限：内核在 sndbuf 满时返回部分写，

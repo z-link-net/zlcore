@@ -16,6 +16,7 @@ pub const transfer = @import("transfer.zig");
 pub const poll = @import("poll.zig");
 pub const udp = @import("udp.zig");
 pub const shm = @import("shm.zig");
+pub const posix = @import("../../impl/posix/socket.zig");
 
 // Re-export ABI types and stats used externally
 pub const Error = zabi.Error;
@@ -40,9 +41,18 @@ pub const UdpRecv = udp.UdpRecv;
 pub const initRuntime = ipc_client.initRuntime;
 pub const getWorkersCount = runtime.getWorkersCount;
 pub const getQueueCount = runtime.getQueueCount;
-pub const registerWorker = ipc_client.registerWorker;
+pub fn registerWorker(config: socket_traits.WorkerConfig) anyerror!u32 {
+    const queue_id = try ipc_client.registerWorker(config);
+    if (posix.ensureThreadEpoll()) |posix_epfd| {
+        worker_epoll.mountPosixEpoll(config.worker_id, posix_epfd) catch {};
+    } else |_| {}
+    return queue_id;
+}
 pub const waitForWorkerCount = ipc_client.waitForWorkerCount;
 pub const unregisterWorker = ipc_client.unregisterWorker;
+pub const mountPosixEpoll = worker_epoll.mountPosixEpoll;
+pub const EPOLL_POSIX_TAG = worker_epoll.EPOLL_POSIX_TAG;
+pub const epollFdForWorker = worker_epoll.epollFdForWorker;
 pub const listen = ipc_client.listen;
 pub const listenOnAllShards = ipc_client.listenOnAllShards;
 pub const handoffTakeover = ipc_client.handoffTakeover;
@@ -52,13 +62,25 @@ pub const acceptBatch = ipc_client.acceptBatch;
 
 /// 一期桩：zlstack（AF_XDP 用户态栈）后端暂未透传对端地址——需 daemon + ABI v2
 /// 供数（见 zlstack/docs/waf-peer-passthrough-abii-plan.md）。返回 null → WAF 按“身份未知”放行，
-/// 不误杀。posix 后端则返回真实 IPv4。
-pub fn peerAddr(_: u64) ?socket_traits.PeerAddr {
+/// 不误杀。posix 后端则返回真实 IPv4。对于显式 POSIX 句柄直接透传 posix.peerAddr。
+pub fn peerAddr(conn_id: u64) ?socket_traits.PeerAddr {
+    if (socket_traits.HandleCodec.isExplicitPosixFd(conn_id)) {
+        return posix.peerAddr(conn_id);
+    }
     return null;
 }
 pub const hasPendingAccepts = ipc_client.hasPendingAccepts;
 pub const peekPendingAcceptListenerId = ipc_client.peekPendingAcceptListenerId;
 pub const connect = ipc_client.connect;
+
+// Proxy & Asynchronous Outbound (Plan v2.2)
+pub const connectAsync = posix.connectAsync;
+pub const connectWithProto = posix.connectWithProto;
+pub const serviceConnects = posix.serviceConnects;
+pub const adoptOutgoingConn = posix.adoptOutgoingConn;
+pub const rearm = posix.rearm;
+pub const ensureThreadEpoll = posix.ensureThreadEpoll;
+pub const getThreadEpoll = posix.getThreadEpoll;
 
 // Test hooks
 pub const testPrepareIpcPump = ipc_client.testPrepareIpcPump;
@@ -69,7 +91,12 @@ pub const testFinishIpcPump = ipc_client.testFinishIpcPump;
 pub const testCacheBoundListener = ipc_client.testCacheBoundListener;
 
 // Data path (transfer)
-pub const send = transfer.send;
+pub fn send(conn_id: u64, buf: []const u8) anyerror!usize {
+    if (socket_traits.HandleCodec.isExplicitPosixFd(conn_id)) {
+        return posix.send(conn_id, buf);
+    }
+    return transfer.send(conn_id, buf);
+}
 
 /// 单条 send 的最大载荷；批量接口调用方可据此切片，保证每条不超过 SHM buffer。
 pub inline fn maxSendPayload() usize {
@@ -83,11 +110,41 @@ pub const isZeroCopyTxEnabled = transfer.isZeroCopyTxEnabled;
 /// P0-TASK15: 显式启用直接 UMEM 借出（请求 daemon 共享 UMEM memfd 并 mmap）。
 /// sendLent 首次调用时会自动触发；此函数用于应用主动预启用（如 bind 之后）。
 pub const enableZeroCopyTx = ipc_client.enableZeroCopyTx;
-pub const recv = transfer.recv;
-pub const recvZcTcp = transfer.recvZcTcp;
+pub fn recv(conn_id: u64, buf: []u8) anyerror!usize {
+    if (socket_traits.HandleCodec.isExplicitPosixFd(conn_id)) {
+        return posix.recv(conn_id, buf);
+    }
+    return transfer.recv(conn_id, buf);
+}
+pub fn recvZcTcp(conn_id: u64) anyerror!conn.ZcBuffer {
+    if (socket_traits.HandleCodec.isExplicitPosixFd(conn_id)) {
+        return error.NotSupported;
+    }
+    return transfer.recvZcTcp(conn_id);
+}
 pub const releaseZcBuffer = transfer.releaseZcBuffer;
-pub const close = transfer.close;
-pub const sendBatchMulti = transfer.sendBatchMulti;
+pub fn close(conn_id: u64) anyerror!void {
+    if (socket_traits.HandleCodec.isExplicitPosixFd(conn_id)) {
+        return posix.close(conn_id);
+    }
+    return transfer.close(conn_id);
+}
+pub fn sendBatchMulti(reqs: []const socket_traits.SendRequest) anyerror!usize {
+    if (reqs.len == 0) return 0;
+    if (socket_traits.HandleCodec.isExplicitPosixFd(reqs[0].conn_id)) {
+        var sent: usize = 0;
+        for (reqs) |req| {
+            if (!socket_traits.HandleCodec.isExplicitPosixFd(req.conn_id)) break;
+            _ = posix.send(req.conn_id, req.buf) catch |err| {
+                if (sent > 0) return sent;
+                return err;
+            };
+            sent += 1;
+        }
+        return sent;
+    }
+    return transfer.sendBatchMulti(reqs);
+}
 pub const getStateById = conn.getStateById;
 
 // Polling (poll)
