@@ -832,7 +832,7 @@ const AsyncConnectSlot = struct {
 // 若做成全局，多 worker 并发 serviceConnects 会互相消除/覆盖对方的 pending 项：
 // 轻则请求卡在 ProxyConnecting 无响应，重则 tl_async_count 在 0 处下溢（Debug panic /
 // ReleaseFast 内存破坏）。loopback 瞬时完成会掩盖，真实 RTT 下必现。
-threadlocal var tl_async_conns: [64]AsyncConnectSlot = undefined;
+threadlocal var tl_async_conns: [1024]AsyncConnectSlot = undefined;
 threadlocal var tl_async_count: usize = 0;
 
 /// 完成判定并收敛一个 pending 外联：cancelled 优先（回收孤儿 fd）；用
