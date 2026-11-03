@@ -32,6 +32,7 @@ pub const ConnState = enum {
 
 // Thread-local epoll state
 threadlocal var tl_epoll_fd: i32 = -1;
+threadlocal var tl_fd_count: usize = 0;
 threadlocal var tl_ev_count: usize = 0;
 threadlocal var tl_ev_idx: usize = 0;
 threadlocal var tl_events: [128]std.os.linux.epoll_event = undefined;
@@ -471,6 +472,7 @@ pub fn accept(listener_id: u64) !u64 {
             .data = connEventData(conn_fd),
         };
         try sys_epoll_ctl(tl_epoll_fd, std.os.linux.EPOLL.CTL_ADD, conn_fd, &ev);
+        tl_fd_count += 1;
     }
 
     return HandleCodec.encodePosixFd(conn_fd);
@@ -768,6 +770,7 @@ pub fn connectWithProtoAndIp(proto: u8, host: []const u8, port: u16, resolved_ip
             .data = connEventData(fd),
         };
         try sys_epoll_ctl(tl_epoll_fd, std.os.linux.EPOLL.CTL_ADD, fd, &ev);
+        tl_fd_count += 1;
     }
 
     return HandleCodec.encodePosixFd(fd);
@@ -804,6 +807,7 @@ pub fn close(conn_id: u64) !void {
     const fd: std.posix.socket_t = HandleCodec.decodePosixFd(conn_id) orelse return error.BadFd;
     if (tl_epoll_fd != -1) {
         _ = std.os.linux.epoll_ctl(tl_epoll_fd, std.os.linux.EPOLL.CTL_DEL, fd, null);
+        tl_fd_count -|= 1;
     }
     sys_close(fd);
 }
@@ -879,6 +883,7 @@ fn resolveAsyncConnectSlot(sc: *AsyncConnectSlot) void {
             .data = connEventData(sc.fd),
         };
         if (sys_epoll_ctl(tl_epoll_fd, std.os.linux.EPOLL.CTL_ADD, sc.fd, &ev)) |_| {
+            tl_fd_count += 1;
             req.result_id = HandleCodec.encodePosixFd(sc.fd);
             req.done.store(true, .release);
         } else |err| {
@@ -981,7 +986,7 @@ pub fn adoptOutgoingConn(conn_id: u64, owner_worker: u16) void {
 // 修复：缓冲仍有未消费事件时直接返回剩余条数，由调用方先 reap 完再进入下一次 poll。
 pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     _ = worker_id;
-    if (tl_epoll_fd == -1) return 0;
+    if (tl_epoll_fd == -1 or tl_fd_count == 0) return 0;
     if (tl_ev_idx < tl_ev_count) return tl_ev_count - tl_ev_idx;
     tl_ev_idx = 0;
     tl_ev_count = 0;
@@ -1123,6 +1128,7 @@ pub fn udpOpen(local_port: u16) !UdpHandle {
         sys_epoll_ctl(tl_epoll_fd, std.os.linux.EPOLL.CTL_ADD, fd, &ev) catch {
             swallowed.note(.epoll_register);
         };
+        tl_fd_count += 1;
     }
 
     return HandleCodec.encodePosixFd(fd);
@@ -1132,6 +1138,7 @@ pub fn udpClose(handle: UdpHandle) !void {
     const fd = HandleCodec.decodePosixFd(handle) orelse return error.BadFd;
     if (tl_epoll_fd != -1) {
         _ = std.os.linux.epoll_ctl(tl_epoll_fd, std.os.linux.EPOLL.CTL_DEL, fd, null);
+        tl_fd_count -|= 1;
     }
     sys_close(fd);
 }
