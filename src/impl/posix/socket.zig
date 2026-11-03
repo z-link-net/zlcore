@@ -492,11 +492,13 @@ pub fn acceptBatch(listener_id: u64, max_conns: usize, out_conns: []u64) !usize 
 const PosixAddress = union(enum) {
     ipv4: std.posix.sockaddr.in,
     ipv6: std.posix.sockaddr.in6,
+    unix: std.posix.sockaddr.un,
 
     pub fn family(self: PosixAddress) u32 {
         return switch (self) {
             .ipv4 => std.posix.AF.INET,
             .ipv6 => std.posix.AF.INET6,
+            .unix => std.posix.AF.UNIX,
         };
     }
 
@@ -504,6 +506,7 @@ const PosixAddress = union(enum) {
         return switch (self.*) {
             .ipv4 => |*s| @ptrCast(s),
             .ipv6 => |*s| @ptrCast(s),
+            .unix => |*s| @ptrCast(s),
         };
     }
 
@@ -511,6 +514,7 @@ const PosixAddress = union(enum) {
         return switch (self) {
             .ipv4 => @sizeOf(std.posix.sockaddr.in),
             .ipv6 => @sizeOf(std.posix.sockaddr.in6),
+            .unix => @sizeOf(std.posix.sockaddr.un),
         };
     }
 };
@@ -587,9 +591,61 @@ fn parseIpv6Opt(text: []const u8) ?[16]u8 {
     return result;
 }
 
-// 解析主机地址为 PosixAddress 结构 (支持 IPv4 与 IPv6，脱离已废弃的 std.net.Address)
+// 域名/主机名 DNS 解析（读取系统 /etc/hosts 与 /etc/resolv.conf，纯 Zig 零 libc 依赖）
+fn resolveDnsIpv4(host: []const u8, port: u16) ?u32 {
+    if (std.mem.eql(u8, host, "localhost")) return 0x7F000001;
+    if (parseIpv4Opt(host)) |ip| return ip;
+    if (host.len == 0 or std.mem.indexOfScalar(u8, host, '.') == null) return null;
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const hn = std.Io.net.HostName.init(host) catch return null;
+    var res_buf: [16]std.Io.net.HostName.LookupResult = undefined;
+    var queue = std.Io.Queue(std.Io.net.HostName.LookupResult).init(&res_buf);
+    hn.lookup(io, &queue, .{ .port = port }) catch return null;
+    while (queue.getOne(io)) |res| {
+        switch (res) {
+            .address => |addr| switch (addr) {
+                .ip4 => |ip4| return std.mem.readInt(u32, &ip4.bytes, .big),
+                .ip6 => {},
+            },
+            .canonical_name => {},
+        }
+    } else |_| {}
+    return null;
+}
+
+// 解析主机地址为 PosixAddress 结构 (支持 IPv4、IPv6、UDS 及原生 DNS 解析)
 fn resolveAddress(host: []const u8, port: u16) !PosixAddress {
-    if (std.mem.eql(u8, host, "localhost") or std.mem.eql(u8, host, "127.0.0.1")) {
+    var path = host;
+    var is_unix = false;
+    if (std.mem.startsWith(u8, path, "unix-dgram:")) {
+        path = path["unix-dgram:".len..];
+        is_unix = true;
+    } else if (std.mem.startsWith(u8, path, "unix:")) {
+        path = path["unix:".len..];
+        is_unix = true;
+    } else if (std.mem.startsWith(u8, path, "/") or std.mem.startsWith(u8, path, "./")) {
+        is_unix = true;
+    }
+    if (is_unix) {
+        var un = std.posix.sockaddr.un{
+            .family = std.posix.AF.UNIX,
+            .path = [_]u8{0} ** 108,
+        };
+        const n = @min(path.len, un.path.len - 1);
+        @memcpy(un.path[0..n], path[0..n]);
+        return PosixAddress{ .unix = un };
+    }
+
+    var clean_host = host;
+    if (std.mem.startsWith(u8, clean_host, "udp://")) {
+        clean_host = clean_host["udp://".len..];
+    } else if (std.mem.startsWith(u8, clean_host, "tcp://")) {
+        clean_host = clean_host["tcp://".len..];
+    }
+
+    if (std.mem.eql(u8, clean_host, "localhost") or std.mem.eql(u8, clean_host, "127.0.0.1")) {
         return PosixAddress{
             .ipv4 = .{
                 .family = std.posix.AF.INET,
@@ -599,8 +655,8 @@ fn resolveAddress(host: []const u8, port: u16) !PosixAddress {
             },
         };
     }
-    if (std.mem.indexOfScalar(u8, host, ':') != null) {
-        if (parseIpv6Opt(host)) |addr6| {
+    if (std.mem.indexOfScalar(u8, clean_host, ':') != null) {
+        if (parseIpv6Opt(clean_host)) |addr6| {
             return PosixAddress{
                 .ipv6 = .{
                     .family = std.posix.AF.INET6,
@@ -613,7 +669,18 @@ fn resolveAddress(host: []const u8, port: u16) !PosixAddress {
         }
         return error.UnknownHost;
     }
-    if (parseIpv4Opt(host)) |addr4| {
+    if (parseIpv4Opt(clean_host)) |addr4| {
+        return PosixAddress{
+            .ipv4 = .{
+                .family = std.posix.AF.INET,
+                .port = std.mem.nativeToBig(u16, port),
+                .addr = std.mem.nativeToBig(u32, addr4),
+                .zero = [_]u8{0} ** 8,
+            },
+        };
+    }
+    // DNS 域名解析回退（读取 /etc/hosts 与 /etc/resolv.conf）
+    if (resolveDnsIpv4(clean_host, port)) |addr4| {
         return PosixAddress{
             .ipv4 = .{
                 .family = std.posix.AF.INET,
@@ -626,15 +693,33 @@ fn resolveAddress(host: []const u8, port: u16) !PosixAddress {
     return error.UnknownHost;
 }
 
-// 建立非阻塞连接，等待连接完成并检查错误 (支持 IPv4/IPv6)
+// 建立非阻塞连接，等待连接完成并检查错误 (支持 IPv4/IPv6/UDS/UDP)
 //
 // P1-6 警告：此函数在 EINPROGRESS 后使用 poll(2000ms) 同步阻塞等待连接完成，
 // 会卡住调用线程最多 2 秒。**禁止在 Worker 事件循环线程中调用**——
 // Worker 线程应使用 connectAsync/serviceConnects 异步建联。
 // 此函数仅供初始化阶段或独立线程使用。
-pub fn connect(host: []const u8, port: u16) !u64 {
-    const addr = try resolveAddress(host, port);
-    const fd = try sys_socket(addr.family(), std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC, 0);
+pub fn connectWithProtoAndIp(proto: u8, host: []const u8, port: u16, resolved_ip: u32) !u64 {
+    const is_dgram = (proto == 1 or proto == 3 or
+        std.mem.startsWith(u8, host, "udp://") or
+        std.mem.startsWith(u8, host, "unix-dgram:"));
+    const addr = if (resolved_ip != 0)
+        PosixAddress{
+            .ipv4 = .{
+                .family = std.posix.AF.INET,
+                .port = std.mem.nativeToBig(u16, port),
+                .addr = std.mem.nativeToBig(u32, resolved_ip),
+                .zero = [_]u8{0} ** 8,
+            },
+        }
+    else
+        try resolveAddress(host, port);
+
+    const sock_type: u32 = if (is_dgram)
+        std.posix.SOCK.DGRAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC
+    else
+        std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC;
+    const fd = try sys_socket(addr.family(), sock_type, 0);
     errdefer sys_close(fd);
 
     sys_connect(fd, addr.ptr(), addr.len()) catch |err| switch (err) {
@@ -670,6 +755,22 @@ pub fn connect(host: []const u8, port: u16) !u64 {
     return HandleCodec.encodePosixFd(fd);
 }
 
+pub fn connectWithProto(proto: u8, host: []const u8, port: u16) !u64 {
+    return connectWithProtoAndIp(proto, host, port, 0);
+}
+
+pub fn connect(host: []const u8, port: u16) !u64 {
+    const proto: u8 = if (std.mem.startsWith(u8, host, "udp://"))
+        1
+    else if (std.mem.startsWith(u8, host, "unix-dgram:"))
+        3
+    else if (std.mem.startsWith(u8, host, "unix:"))
+        2
+    else
+        0;
+    return connectWithProtoAndIp(proto, host, port, 0);
+}
+
 pub fn send(conn_id: u64, buf: []const u8) !usize {
     const fd: std.posix.socket_t = HandleCodec.decodePosixFd(conn_id) orelse return error.BadFd;
     return sys_send(fd, buf, 0);
@@ -700,6 +801,8 @@ pub fn close(conn_id: u64) !void {
 const AsyncConnectReq = struct {
     host: []const u8,
     port: u16,
+    proto: u8 = 0,
+    resolved_ip: u32 = 0,
     result_id: ?u64 = null,
     result_err: ?anyerror = null,
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -781,12 +884,29 @@ pub fn connectAsync(req_any: anytype) !void {
     const unaligned: *align(1) AsyncConnectReq = @ptrCast(base);
     const req: *AsyncConnectReq = @alignCast(unaligned);
     if (tl_async_count >= tl_async_conns.len) return error.OutOfMemory;
-    const addr = resolveAddress(req.host, req.port) catch {
-        req.result_err = error.UnknownHost;
-        req.done.store(true, .release);
-        return;
-    };
-    const fd = sys_socket(addr.family(), std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC, 0) catch |err| {
+    const addr = if (req.resolved_ip != 0)
+        PosixAddress{
+            .ipv4 = .{
+                .family = std.posix.AF.INET,
+                .port = std.mem.nativeToBig(u16, req.port),
+                .addr = std.mem.nativeToBig(u32, req.resolved_ip),
+                .zero = [_]u8{0} ** 8,
+            },
+        }
+    else
+        resolveAddress(req.host, req.port) catch {
+            req.result_err = error.UnknownHost;
+            req.done.store(true, .release);
+            return;
+        };
+    const is_dgram = (req.proto == 1 or req.proto == 3 or
+        std.mem.startsWith(u8, req.host, "udp://") or
+        std.mem.startsWith(u8, req.host, "unix-dgram:"));
+    const sock_type: u32 = if (is_dgram)
+        std.posix.SOCK.DGRAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC
+    else
+        std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC;
+    const fd = sys_socket(addr.family(), sock_type, 0) catch |err| {
         req.result_err = err;
         req.done.store(true, .release);
         return;

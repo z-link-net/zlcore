@@ -181,3 +181,107 @@ test "POSIX dual-stack TCP listen accepts both IPv4 and IPv6" {
         std.log.warn("IPv6 connect skipped due to environment: {any}", .{err});
     }
 }
+
+test "POSIX connectWithProto and send on UDS stream" {
+    posix_socket.initRuntime();
+    const sock_path: [:0]const u8 = "/tmp/test_zl_uds.sock";
+    _ = std.os.linux.unlink(sock_path);
+    defer _ = std.os.linux.unlink(sock_path);
+
+    const srv_rc = std.os.linux.socket(std.posix.AF.UNIX, std.posix.SOCK.STREAM | std.posix.SOCK.CLOEXEC, 0);
+    const srv_fd: i32 = @intCast(srv_rc);
+    defer _ = std.os.linux.close(srv_fd);
+
+    var addr = std.posix.sockaddr.un{
+        .family = std.posix.AF.UNIX,
+        .path = [_]u8{0} ** 108,
+    };
+    @memcpy(addr.path[0..sock_path.len], sock_path);
+    _ = std.os.linux.bind(srv_fd, @ptrCast(&addr), @sizeOf(std.posix.sockaddr.un));
+    _ = std.os.linux.listen(srv_fd, 5);
+
+    // 协议 2 = unix_stream
+    const c_handle = try posix_socket.connectWithProto(2, sock_path, 0);
+    defer posix_socket.close(c_handle) catch {};
+
+    var cli_addr: std.posix.sockaddr.un = undefined;
+    var cli_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.un);
+    const acc_rc = std.os.linux.accept(srv_fd, @ptrCast(&cli_addr), &cli_len);
+    const accepted_fd: i32 = @intCast(acc_rc);
+    defer _ = std.os.linux.close(accepted_fd);
+
+    const test_msg = "hello-uds-stream";
+    const sent = try posix_socket.send(c_handle, test_msg);
+    try testing.expectEqual(test_msg.len, sent);
+
+    var recv_buf: [64]u8 = undefined;
+    const n = std.os.linux.recvfrom(accepted_fd, &recv_buf, recv_buf.len, 0, null, null);
+    try testing.expectEqualStrings(test_msg, recv_buf[0..n]);
+}
+
+test "POSIX connectWithProto on Connected UDP" {
+    posix_socket.initRuntime();
+    const port: u16 = 39825;
+    const srv_rc = std.os.linux.socket(std.posix.AF.INET, std.posix.SOCK.DGRAM | std.posix.SOCK.CLOEXEC, 0);
+    const srv_fd: i32 = @intCast(srv_rc);
+    defer _ = std.os.linux.close(srv_fd);
+
+    const srv_addr = std.posix.sockaddr.in{
+        .family = std.posix.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7F000001),
+        .zero = [_]u8{0} ** 8,
+    };
+    _ = std.os.linux.bind(srv_fd, @ptrCast(&srv_addr), @sizeOf(std.posix.sockaddr.in));
+
+    // 协议 1 = udp
+    const c_handle = try posix_socket.connectWithProto(1, "127.0.0.1", port);
+    defer posix_socket.close(c_handle) catch {};
+
+    const test_msg = "hello-connected-udp";
+    const sent = try posix_socket.send(c_handle, test_msg);
+    try testing.expectEqual(test_msg.len, sent);
+
+    var recv_buf: [64]u8 = undefined;
+    const n = std.os.linux.recvfrom(srv_fd, &recv_buf, recv_buf.len, 0, null, null);
+    try testing.expectEqualStrings(test_msg, recv_buf[0..n]);
+}
+
+test "POSIX connectAsync supports proto and resolved_ip duck typing" {
+    posix_socket.initRuntime();
+    const port: u16 = 39826;
+    const l_handle = try posix_socket.listen(port);
+    defer posix_socket.close(l_handle) catch {};
+
+    const TestReq = struct {
+        host: []const u8,
+        port: u16,
+        proto: u8 = 0,
+        resolved_ip: u32 = 0x7F000001,
+        result_id: ?u64 = null,
+        result_err: ?anyerror = null,
+        done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    };
+
+    var req = TestReq{
+        .host = "unresolvable.invalid",
+        .port = port,
+        .proto = 0,
+        .resolved_ip = 0x7F000001,
+    };
+
+    try posix_socket.connectAsync(&req);
+    var attempts: usize = 0;
+    while (attempts < 50 and !req.done.load(.acquire)) : (attempts += 1) {
+        posix_socket.serviceConnects();
+        sleepMs(1);
+    }
+    try testing.expect(req.done.load(.acquire));
+    try testing.expect(req.result_id != null);
+    try testing.expect(req.result_err == null);
+
+    if (req.result_id) |cid| {
+        posix_socket.close(cid) catch {};
+    }
+}
