@@ -209,6 +209,10 @@ pub fn getWorkersCount(allocator: std.mem.Allocator) usize {
     return if (count > 0) count else 1;
 }
 
+pub fn setWorkersCount(count: usize) void {
+    _ = count;
+}
+
 /// 获取队列数量（POSIX 单后端固定为 1）
 pub fn getQueueCount(allocator: std.mem.Allocator) usize {
     _ = allocator;

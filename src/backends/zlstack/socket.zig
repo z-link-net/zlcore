@@ -40,6 +40,7 @@ pub const UdpRecv = udp.UdpRecv;
 // Runtime lifecycle + UDS control plane (ipc_client)
 pub const initRuntime = ipc_client.initRuntime;
 pub const getWorkersCount = runtime.getWorkersCount;
+pub const setWorkersCount = runtime.setWorkersCount;
 pub const getQueueCount = runtime.getQueueCount;
 pub fn registerWorker(config: socket_traits.WorkerConfig) anyerror!u32 {
     const queue_id = try ipc_client.registerWorker(config);

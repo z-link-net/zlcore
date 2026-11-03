@@ -159,6 +159,12 @@ pub fn getWorkersCount(allocator: std.mem.Allocator) usize {
     return 1;
 }
 
+pub fn setWorkersCount(count: usize) void {
+    if (count > 0) {
+        g_worker_count = count;
+    }
+}
+
 fn getQueueCountFromFile(allocator: std.mem.Allocator) usize {
     if (std.c.getenv("ZLSTACK_AF_XDP_QUEUE_COUNT")) |count_str| {
         return std.fmt.parseInt(usize, std.mem.span(count_str), 10) catch 1;
