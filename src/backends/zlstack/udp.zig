@@ -362,6 +362,7 @@ pub fn udpSendBatch(handle: UdpHandle, msgs: anytype) usize {
     const buf_end = buf_start + total_len;
 
     var descs: [64]ShmDescriptor = undefined;
+    var is_internal_alloc: [64]bool = undefined;
     const batch_count = @min(msgs.len, 64);
     var valid_count: usize = 0;
 
@@ -375,11 +376,13 @@ pub fn udpSendBatch(handle: UdpHandle, msgs: anytype) usize {
         if (is_shm) {
             buf_ptr_idx = @intCast((data_ptr - buf_start) / buf_size);
             write_len = @min(buf_size, m.data.len);
+            is_internal_alloc[valid_count] = false;
         } else {
             buf_ptr_idx = shm.shmAllocBufferWithWatermark(false) orelse break;
             const slice = buffers[buf_ptr_idx * buf_size .. (buf_ptr_idx + 1) * buf_size];
             write_len = @min(slice.len, m.data.len);
             @memcpy(slice[0..write_len], m.data[0..write_len]);
+            is_internal_alloc[valid_count] = true;
         }
 
         const encoded_conn_id: u64 = @as(u64, m.dst.ip) << 32 | @as(u64, m.dst.port) << 16 | (@as(u64, sock.local_port) & 0xFFFF);
@@ -397,8 +400,13 @@ pub fn udpSendBatch(handle: UdpHandle, msgs: anytype) usize {
 
     const pushed = shm.txPushBatch(descs[0..valid_count]);
     if (pushed < valid_count) {
-        for (descs[pushed..valid_count]) |d| {
-            shm.shmReleaseBuffer(d.buf_index);
+        // 关键防护（P0.1 租约守恒）：仅释放本函数内部临时申请的描述符。
+        // 调用方预租借（is_shm == true）的缓冲区所有权在调用方，由其统一通过 releaseTxBuffer 释放，
+        // 杜绝双重释放 (double-free) 导致 SHM 空闲链表损坏。
+        for (descs[pushed..valid_count], is_internal_alloc[pushed..valid_count]) |d, internal| {
+            if (internal) {
+                shm.shmReleaseBuffer(d.buf_index);
+            }
         }
     }
 
