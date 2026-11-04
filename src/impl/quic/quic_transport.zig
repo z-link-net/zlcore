@@ -48,7 +48,21 @@ pub const QuicTransportProvider = struct {
         .sendToAddr = sendToAddr,
         .sendBatch = sendBatch,
         .flushTx = flushTx,
+        .acquireTxBuffer = acquireTxBuffer,
+        .releaseTxBuffer = releaseTxBuffer,
     };
+
+    fn acquireTxBuffer(ptr: *anyopaque, handle: tp.UdpHandle) ?[]u8 {
+        _ = ptr;
+        _ = handle;
+        return udp_api.allocTxBuffer();
+    }
+
+    fn releaseTxBuffer(ptr: *anyopaque, handle: tp.UdpHandle, buf: []u8) void {
+        _ = ptr;
+        _ = handle;
+        udp_api.releaseTxBuffer(buf);
+    }
 
     fn open(ptr: *anyopaque, local_port: u16) anyerror!tp.UdpHandle {
         _ = ptr;

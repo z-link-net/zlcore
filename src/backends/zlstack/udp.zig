@@ -328,6 +328,25 @@ pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8)
 }
 
 /// UDP 批量极速下发（P0-PERF: 一次原子无锁获取 socket、单次批量写入 TX ring，单次批量 eventfd 通知）
+pub fn udpAllocTxBuffer() ?[]u8 {
+    const buffers = shm.g_buffers orelse return null;
+    const buf_size = shm.g_buffer_size;
+    const idx = shm.shmAllocBufferWithWatermark(false) orelse return null;
+    return buffers[idx * buf_size .. (idx + 1) * buf_size];
+}
+
+pub fn udpReleaseTxBuffer(slice: []u8) void {
+    const buffers = shm.g_buffers orelse return;
+    const buf_size = shm.g_buffer_size;
+    const buf_start = @intFromPtr(buffers);
+    const total_len = shm.g_buffer_count * buf_size;
+    const ptr = @intFromPtr(slice.ptr);
+    if (ptr >= buf_start and ptr < buf_start + total_len) {
+        const idx: u32 = @intCast((ptr - buf_start) / buf_size);
+        shm.shmReleaseBuffer(idx);
+    }
+}
+
 pub fn udpSendBatch(handle: UdpHandle, msgs: anytype) usize {
     if (msgs.len == 0) return 0;
     const sock = acquireSock(handle) orelse return 0;
@@ -338,6 +357,9 @@ pub fn udpSendBatch(handle: UdpHandle, msgs: anytype) usize {
 
     const buffers = shm.g_buffers orelse return 0;
     const buf_size = shm.g_buffer_size;
+    const buf_start = @intFromPtr(buffers);
+    const total_len = shm.g_buffer_count * buf_size;
+    const buf_end = buf_start + total_len;
 
     var descs: [64]ShmDescriptor = undefined;
     const batch_count = @min(msgs.len, 64);
@@ -345,10 +367,20 @@ pub fn udpSendBatch(handle: UdpHandle, msgs: anytype) usize {
 
     for (msgs[0..batch_count]) |m| {
         if (m.dst.family != .ipv4) break;
-        const buf_ptr_idx = shm.shmAllocBufferWithWatermark(false) orelse break;
-        const slice = buffers[buf_ptr_idx * buf_size .. (buf_ptr_idx + 1) * buf_size];
-        const write_len = @min(slice.len, m.data.len);
-        @memcpy(slice[0..write_len], m.data[0..write_len]);
+        const data_ptr = @intFromPtr(m.data.ptr);
+        const is_shm = (data_ptr >= buf_start and data_ptr < buf_end);
+
+        var buf_ptr_idx: u32 = undefined;
+        var write_len = m.data.len;
+        if (is_shm) {
+            buf_ptr_idx = @intCast((data_ptr - buf_start) / buf_size);
+            write_len = @min(buf_size, m.data.len);
+        } else {
+            buf_ptr_idx = shm.shmAllocBufferWithWatermark(false) orelse break;
+            const slice = buffers[buf_ptr_idx * buf_size .. (buf_ptr_idx + 1) * buf_size];
+            write_len = @min(slice.len, m.data.len);
+            @memcpy(slice[0..write_len], m.data[0..write_len]);
+        }
 
         const encoded_conn_id: u64 = @as(u64, m.dst.ip) << 32 | @as(u64, m.dst.port) << 16 | (@as(u64, sock.local_port) & 0xFFFF);
         descs[valid_count] = ShmDescriptor{

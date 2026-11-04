@@ -121,3 +121,16 @@ pub inline fn sendBatch(handle: Handle, msgs: anytype) usize {
     }
     return sent;
 }
+
+pub inline fn allocTxBuffer() ?[]u8 {
+    if (comptime @hasDecl(backend_socket, "allocTxBuffer")) {
+        return backend_socket.allocTxBuffer();
+    }
+    return null;
+}
+
+pub inline fn releaseTxBuffer(slice: []u8) void {
+    if (comptime @hasDecl(backend_socket, "releaseTxBuffer")) {
+        backend_socket.releaseTxBuffer(slice);
+    }
+}

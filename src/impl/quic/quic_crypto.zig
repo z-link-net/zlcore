@@ -34,6 +34,7 @@ pub const QuicCryptoProvider = struct {
 
     pub const Aes128Enc = std.crypto.core.aes.AesEncryptCtx(std.crypto.core.aes.Aes128);
     pub const Aes256Enc = std.crypto.core.aes.AesEncryptCtx(std.crypto.core.aes.Aes256);
+    pub const Ghash = std.crypto.onetimeauth.Ghash;
 
     // P2-8: 内部 AEAD 上下文包装（将 traits.AeadContext 封装为 zlquic 期望的不透明句柄）
     pub const AeadWrapper = struct {
@@ -46,8 +47,10 @@ pub const QuicCryptoProvider = struct {
         // 预展开的 AES-128 / AES-256 上下文与 GHASH H 密钥（消除每包重复 Key Expansion）
         aes128: ?Aes128Enc = null,
         h128: [16]u8 = [_]u8{0} ** 16,
+        ghash128: ?Ghash = null,
         aes256: ?Aes256Enc = null,
         h256: [16]u8 = [_]u8{0} ** 16,
+        ghash256: ?Ghash = null,
     };
 
     pub const HpWrapper = struct {
@@ -127,6 +130,7 @@ pub const QuicCryptoProvider = struct {
             enc.encrypt(&h, &zeros);
             wrapper.aes128 = enc;
             wrapper.h128 = h;
+            wrapper.ghash128 = Ghash.initForBlockCount(&h, 128);
         } else if (traits_algo == .aes_256_gcm and key.len >= 32) {
             const k32: [32]u8 = key[0..32].*;
             const enc = std.crypto.core.aes.Aes256.initEnc(k32);
@@ -135,6 +139,7 @@ pub const QuicCryptoProvider = struct {
             enc.encrypt(&h, &zeros);
             wrapper.aes256 = enc;
             wrapper.h256 = h;
+            wrapper.ghash256 = Ghash.initForBlockCount(&h, 128);
         }
 
         return @ptrCast(wrapper);
@@ -159,9 +164,7 @@ pub const QuicCryptoProvider = struct {
                     std.mem.writeInt(u32, j[12..16], 1, .big);
                     aes.encrypt(&t, &j);
 
-                    const Ghash = std.crypto.onetimeauth.Ghash;
-                    const block_count = (std.math.divCeil(usize, aad.len, Ghash.block_length) catch unreachable) + (std.math.divCeil(usize, plaintext.len, Ghash.block_length) catch unreachable) + 1;
-                    var mac = Ghash.initForBlockCount(&h, block_count);
+                    var mac = if (wrapper.ghash128) |tmpl| tmpl else Ghash.initForBlockCount(&h, 128);
                     mac.update(aad);
                     mac.pad();
 
@@ -235,9 +238,7 @@ pub const QuicCryptoProvider = struct {
                     std.mem.writeInt(u32, j[12..16], 1, .big);
                     aes.encrypt(&t, &j);
 
-                    const Ghash = std.crypto.onetimeauth.Ghash;
-                    const block_count = (std.math.divCeil(usize, aad.len, Ghash.block_length) catch unreachable) + (std.math.divCeil(usize, plaintext_len, Ghash.block_length) catch unreachable) + 1;
-                    var mac = Ghash.initForBlockCount(&h, block_count);
+                    var mac = if (wrapper.ghash128) |tmpl| tmpl else Ghash.initForBlockCount(&h, 128);
                     mac.update(aad);
                     mac.pad();
 
