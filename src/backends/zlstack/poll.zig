@@ -346,16 +346,17 @@ pub fn reapOn(worker_id: u16) ?SocketEvent {
 }
 
 pub fn reapOnBatch(worker_id: u16, out: []SocketEvent) usize {
-    var count: usize = 0;
-    while (count < out.len) {
-        out[count] = event_queue.dequeueLocalEvent(worker_id) orelse break;
-        count += 1;
-    }
+    var count = event_queue.dequeueLocalEventBatch(worker_id, out);
     if (count < out.len) {
         const posix = @import("../../impl/posix/socket.zig");
         count += posix.reapOnBatch(worker_id, out[count..]);
     }
     if (count == out.len or runtime.isReady() or !ffi.__zlstack_runtime_ready()) return count;
+    return reapOnBatchFfiFallback(worker_id, out, count);
+}
+
+fn reapOnBatchFfiFallback(worker_id: u16, out: []SocketEvent, count_in: usize) usize {
+    var count = count_in;
     var c_scratch: [64]ffi.C_SocketEvent = undefined;
     const c_count = ffi.zlstack_reap_on_batch(worker_id, &c_scratch, @min(out.len, c_scratch.len));
     for (c_scratch[0..c_count]) |c_ev| {

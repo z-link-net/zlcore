@@ -83,7 +83,7 @@ const ConnShard = struct {
 };
 
 var conn_shards = [_]ConnShard{.{}} ** CONN_SHARD_COUNT;
-var pending_rx_errors = std.atomic.Value(usize).init(0);
+pub var pending_rx_errors = std.atomic.Value(usize).init(0);
 
 /// 递减分片 pending RX 错误计数
 inline fn releaseShardPendingRxError(shard: *ConnShard) void {

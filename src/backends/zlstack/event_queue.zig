@@ -71,22 +71,32 @@ pub fn wakeWorker(worker_id: u16) void {
     wakeWorkerDirect(worker_id);
 }
 
-pub fn dequeueLocalEvent(worker_id: u16) ?SocketEvent {
+pub fn dequeueLocalEventBatch(worker_id: u16, out: []SocketEvent) usize {
+    if (out.len == 0) return 0;
     const actual_id = runtime.getActualWorkerId(worker_id);
     const ws = &worker_epoll.g_worker_states[actual_id % worker_epoll.g_worker_states.len];
+
+    // Fast path: 无锁探测队列是否为空，且无 pending rx errors 时直接返回 0，消除空转互斥锁开销
+    if (@as(*const volatile usize, &ws.event_head).* >= @as(*const volatile usize, &ws.event_queue.items.len).*) {
+        if (conn.pending_rx_errors.load(.monotonic) == 0) return 0;
+    }
+
     ws.mutex.lock();
-    // Drain already queued events first. Error fallback is stored on each live
-    // connection and needs no additional queue allocation or overflow buffer.
+    defer ws.mutex.unlock();
+
     if (ws.event_head >= ws.event_queue.items.len) {
         ws.event_head = 0;
         ws.event_queue.clearRetainingCapacity();
-        ws.mutex.unlock();
-        const failed_id = conn.takePendingRxError(actual_id) orelse return null;
-        return .{ .typ = .err, .conn_id = failed_id };
+        const failed_id = conn.takePendingRxError(actual_id) orelse return 0;
+        out[0] = .{ .typ = .err, .conn_id = failed_id };
+        return 1;
     }
-    defer ws.mutex.unlock();
-    const ev = ws.event_queue.items[ws.event_head];
-    ws.event_head += 1;
+
+    const available = ws.event_queue.items.len - ws.event_head;
+    const n = @min(available, out.len);
+    @memcpy(out[0..n], ws.event_queue.items[ws.event_head .. ws.event_head + n]);
+    ws.event_head += n;
+
     // Compact: 当已消费超过一半时，将剩余元素移到前面
     if (ws.event_head >= ws.event_queue.items.len / 2 and ws.event_head > 0) {
         const remaining = ws.event_queue.items.len - ws.event_head;
@@ -96,7 +106,13 @@ pub fn dequeueLocalEvent(worker_id: u16) ?SocketEvent {
         ws.event_queue.items.len = remaining;
         ws.event_head = 0;
     }
-    return ev;
+    return n;
+}
+
+pub fn dequeueLocalEvent(worker_id: u16) ?SocketEvent {
+    var ev: [1]SocketEvent = undefined;
+    if (dequeueLocalEventBatch(worker_id, &ev) > 0) return ev[0];
+    return null;
 }
 
 pub fn queueAsyncEvent(record: *const ipc.IpcRecord) !void {
