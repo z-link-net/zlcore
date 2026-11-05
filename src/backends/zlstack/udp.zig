@@ -151,16 +151,11 @@ pub fn udpOpen(local_port: u16) !UdpHandle {
     runtime.lockControlMutex("udpOpen");
     defer runtime.control_mutex.unlock();
 
-    {
-        udp_mutex.lock();
-        defer udp_mutex.unlock();
-        var it = udp_sockets.iterator();
-        while (it.next()) |entry| {
-            if (entry.value_ptr.*.local_port == local_port) {
-                return entry.key_ptr.*;
-            }
-        }
-    }
+    // 多 worker 语义：不做进程级同端口短路复用。每个 worker 线程独立发起 bind IPC，
+    // 才能在 daemon 侧形成 per-worker listener target，由 ingress router 按
+    // flowHash 做流级粘性分发（需 daemon so_reuseport=true）；否则全部流量
+    // 固定在首个 bind 者（worker 0）的 sub-ring 分片上，HTTP/3 多 worker 退化为单 worker。
+    // 同一端口重复 open 的去重由 daemon 侧 AppRuntime.openUdp 的 udp_shard_handles 表保障。
 
     const req = BindPortReq{ .port = local_port };
     const resp = try ipc_client.issueIpcCommand(ipc.uds_fd, BindPortResp, .bind_udp_port, req, null, null);
