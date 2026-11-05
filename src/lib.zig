@@ -167,6 +167,24 @@ pub const quic = struct {
     pub const transport_provider = @import("impl/quic/quic_transport.zig");
     // QUIC TLS 握手适配层：实现 zlquic.TlsHandshakeProvider，复用 zlcore.tls_handshake
     pub const tls_handshake_provider = @import("impl/quic/quic_tls_handshake.zig");
+
+    // ===== facade：上层（zlwebserver）访问 QUIC 能力的唯一入口 =====
+    // 引擎选择工厂 + 抽象驱动句柄。把 native/hybrid 的 comptime 能力门控与
+    // 运行时回退收敛到 zlcore 一处，使 zlwebserver 无需再直接依赖 zlquic。
+    pub const facade = @import("impl/quic/quic_facade.zig");
+    /// 统一引擎工厂（见 quic_facade.createEngine）
+    pub const createEngine = facade.createEngine;
+    pub const EngineKind = facade.EngineKind;
+    /// 引擎抽象层：QuicEngineV2 为 worker 唯一持有的热路径句柄类型
+    pub const engine = struct {
+        pub const QuicEngineV2 = facade.QuicEngineV2;
+        pub const Http3Dispatcher = facade.Http3Dispatcher;
+        pub const TransmitDatagram = facade.TransmitDatagram;
+    };
+    // 协议数据类型 re-export：config / transport / http3 一律经此访问，替代 @import("zlquic")
+    pub const config = zlquic.config;
+    pub const transport = zlquic.transport;
+    pub const http3 = zlquic.http3;
 };
 
 test {
@@ -177,6 +195,7 @@ test {
     _ = @import("impl/quic/quic_crypto.zig");
     _ = @import("impl/quic/quic_tls_handshake.zig");
     _ = @import("impl/quic/quic_transport.zig");
+    _ = @import("impl/quic/quic_facade.zig");
     _ = @import("utils/secure_random.zig");
     _ = @import("utils/prometheus.zig");
     _ = @import("traits/socket.zig");
@@ -189,20 +208,24 @@ test {
     _ = @import("impl/default/default_traits_test.zig");
     _ = @import("utils/ring_buffer.zig");
     _ = @import("utils/swallowed.zig");
-    // 防御性链接：zlquic 模块以 engine=hybrid 时无条件编入 log_helper.c，
+    // 防御性链接：zlquic 模块以 engine=hybrid/both 时无条件编入 log_helper.c，
     // 该 C 文件回调 engine.zig 的 pub export 符号（zlquic_ngtcp2_log_sink）。
     // Zig 懒分析下若本编译单元没有任何代码解析 engine.ngtcp2 的导出，符号
-    // 不会发出，链接期报 undefined symbol。测试块显式引用一次；@hasDecl
-    // 兜底兼容尚未引入该回调的旧版 zlquic。
-    const ngtcp2_engine = quic.zlquic.engine.ngtcp2;
-    if (@hasDecl(ngtcp2_engine, "zlquic_ngtcp2_log_sink")) {
-        _ = &ngtcp2_engine.zlquic_ngtcp2_log_sink;
+    // 不会发出，链接期报 undefined symbol。测试块显式引用一次；能力标志
+    // 门控默认 native 构建（未导出 ngtcp2）；@hasDecl 兜底旧版 zlquic。
+    if (quic.zlquic.has_ngtcp2_engine) {
+        const ngtcp2_engine = quic.zlquic.engine.ngtcp2;
+        if (@hasDecl(ngtcp2_engine, "zlquic_ngtcp2_log_sink")) {
+            _ = &ngtcp2_engine.zlquic_ngtcp2_log_sink;
+        }
     }
 }
 
 comptime {
-    const ngtcp2_engine = quic.zlquic.engine.ngtcp2;
-    if (@hasDecl(ngtcp2_engine, "zlquic_ngtcp2_log_sink")) {
-        _ = &ngtcp2_engine.zlquic_ngtcp2_log_sink;
+    if (quic.zlquic.has_ngtcp2_engine) {
+        const ngtcp2_engine = quic.zlquic.engine.ngtcp2;
+        if (@hasDecl(ngtcp2_engine, "zlquic_ngtcp2_log_sink")) {
+            _ = &ngtcp2_engine.zlquic_ngtcp2_log_sink;
+        }
     }
 }

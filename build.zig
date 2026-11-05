@@ -40,10 +40,13 @@ pub fn build(b: *std.Build) void {
 
     // 引用 zlquic（依赖方向反转：zlcore 引用 zlquic）
     // zlquic 只实现 QUIC 协议逻辑，加密和传输由 zlcore 注入
+    // 引擎默认 native（自研纯 Zig）；下游（如 zlwebserver -Dengine=hybrid）必须传入
+    // 相同取值，避免同一编译图内 zlquic 出现两个不同根模块。
+    const engine_type = b.option([]const u8, "engine", "zlquic engine implementation (native or hybrid), default native") orelse "native";
     const zlquic_dep = b.dependency("zlquic", .{
         .target = target,
         .optimize = optimize,
-        .engine = "native",
+        .engine = engine_type,
     });
 
     const lib_mod = b.createModule(.{
