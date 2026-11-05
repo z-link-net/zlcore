@@ -986,7 +986,9 @@ pub fn adoptOutgoingConn(conn_id: u64, owner_worker: u16) void {
 // 修复：缓冲仍有未消费事件时直接返回剩余条数，由调用方先 reap 完再进入下一次 poll。
 pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     _ = worker_id;
-    if (tl_epoll_fd == -1 or tl_fd_count == 0) return 0;
+    // Listeners may be registered by another thread and are not included in
+    // tl_fd_count; they must still be polled before the first connection.
+    if (tl_epoll_fd == -1) return 0;
     if (tl_ev_idx < tl_ev_count) return tl_ev_count - tl_ev_idx;
     tl_ev_idx = 0;
     tl_ev_count = 0;
@@ -1266,4 +1268,42 @@ test "epoll data tag round-trips fd and listener identity" {
     const hi = std.os.linux.epoll_event{ .events = 0, .data = connEventData(0x7fffffff) };
     try std.testing.expect(!eventIsListener(&hi));
     try std.testing.expectEqual(@as(std.posix.fd_t, 0x7fffffff), eventFd(&hi));
+}
+
+test "waitOn polls registered listener with no accepted connections and honors timeout" {
+    const t = std.testing;
+    const epfd = try sys_epoll_create1(std.os.linux.EPOLL.CLOEXEC);
+    defer sys_close(epfd);
+    const raw = std.os.linux.eventfd(0, std.os.linux.EFD.CLOEXEC);
+    try t.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(raw));
+    const fd: i32 = @intCast(raw);
+    defer sys_close(fd);
+    var ev = std.os.linux.epoll_event{ .events = std.os.linux.EPOLL.IN, .data = listenerEventData(fd) };
+    try sys_epoll_ctl(epfd, std.os.linux.EPOLL.CTL_ADD, fd, &ev);
+    const prev_epfd = tl_epoll_fd;
+    const prev_count = tl_fd_count;
+    const prev_ev_count = tl_ev_count;
+    const prev_ev_idx = tl_ev_idx;
+    defer {
+        tl_epoll_fd = prev_epfd;
+        tl_fd_count = prev_count;
+        tl_ev_count = prev_ev_count;
+        tl_ev_idx = prev_ev_idx;
+    }
+    tl_epoll_fd = epfd;
+    tl_fd_count = 0;
+    tl_ev_count = 0;
+    tl_ev_idx = 0;
+    var before: std.os.linux.timespec = undefined;
+    var after: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &before);
+    try t.expectEqual(@as(usize, 0), try waitOn(0, 20));
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &after);
+    const elapsed_ns = (@as(i128, after.sec) - before.sec) * std.time.ns_per_s + after.nsec - before.nsec;
+    try t.expect(elapsed_ns >= 10 * std.time.ns_per_ms);
+    const one: u64 = 1;
+    try t.expectEqual(@as(usize, 8), std.os.linux.write(fd, std.mem.asBytes(&one).ptr, 8));
+    try t.expectEqual(@as(usize, 1), try waitOn(0, 100));
+    const event = reapOn(0).?;
+    try t.expectEqual(.accept_ready, event.typ);
 }

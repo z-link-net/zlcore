@@ -43,7 +43,7 @@ pub fn build(b: *std.Build) void {
     const zlquic_dep = b.dependency("zlquic", .{
         .target = target,
         .optimize = optimize,
-        .engine = "hybrid",
+        .engine = "native",
     });
 
     const lib_mod = b.createModule(.{

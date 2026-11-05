@@ -743,7 +743,7 @@ fn appendEncryptedExtensions(keys: *HandshakeKeys, enc_plain: []u8) usize {
 }
 
 /// 加密载荷消息 2: Certificate（单证书 entry），并累积 Transcript。
-fn appendCertificateMessage(keys: *HandshakeKeys, creds: *const CertificateCredentials, enc_plain: []u8, start_ep: usize) !usize {
+fn appendCertificateMessage(keys: *HandshakeKeys, creds: *const CertificateCredentials, entries: ?[]const u8, enc_plain: []u8, start_ep: usize) !usize {
     var ep = start_ep;
     // 2. Certificate (0x0b)
     const cert_start = ep;
@@ -756,21 +756,27 @@ fn appendCertificateMessage(keys: *HandshakeKeys, creds: *const CertificateCrede
     ep += 3;
     const cert_list_start = ep;
 
-    // Certificate entry
-    const cert_entry_len_pos = ep;
-    ep += 3;
-    // 缓冲区溢出检查：cert_der + 后续 CV/Finished 需要约 200+ 字节余量
-    if (ep + creds.cert_der.len + 256 > enc_plain.len) return error.HandshakeBufferTooSmall;
-    @memcpy(enc_plain[ep..][0..creds.cert_der.len], creds.cert_der);
-    ep += creds.cert_der.len;
+    if (entries) |chain| {
+        if (ep + chain.len + 256 > enc_plain.len) return error.HandshakeBufferTooSmall;
+        @memcpy(enc_plain[ep..][0..chain.len], chain);
+        ep += chain.len;
+    } else {
+        // Certificate entry
+        const cert_entry_len_pos = ep;
+        ep += 3;
+        // 缓冲区溢出检查：cert_der + 后续 CV/Finished 需要约 200+ 字节余量
+        if (ep + creds.cert_der.len + 256 > enc_plain.len) return error.HandshakeBufferTooSmall;
+        @memcpy(enc_plain[ep..][0..creds.cert_der.len], creds.cert_der);
+        ep += creds.cert_der.len;
 
-    enc_plain[cert_entry_len_pos] = @intCast((creds.cert_der.len >> 16) & 0xff);
-    enc_plain[cert_entry_len_pos + 1] = @intCast((creds.cert_der.len >> 8) & 0xff);
-    enc_plain[cert_entry_len_pos + 2] = @intCast(creds.cert_der.len & 0xff);
+        enc_plain[cert_entry_len_pos] = @intCast((creds.cert_der.len >> 16) & 0xff);
+        enc_plain[cert_entry_len_pos + 1] = @intCast((creds.cert_der.len >> 8) & 0xff);
+        enc_plain[cert_entry_len_pos + 2] = @intCast(creds.cert_der.len & 0xff);
 
-    // extensions length = 0
-    std.mem.writeInt(u16, enc_plain[ep..][0..2], 0, .big);
-    ep += 2;
+        // extensions length = 0
+        std.mem.writeInt(u16, enc_plain[ep..][0..2], 0, .big);
+        ep += 2;
+    }
 
     const cert_list_len = ep - cert_list_start;
     enc_plain[cert_list_len_pos] = @intCast((cert_list_len >> 16) & 0xff);
@@ -890,6 +896,10 @@ fn deriveApplicationCrypto(keys: *HandshakeKeys, flight: *const ServerFlightCryp
 /// P1 重构：原 374 行巨型函数按 RFC 8446 消息边界拆分为上方 helper，
 /// 输出字节流与 transcript 累积顺序与原实现完全一致。
 pub fn buildServerHelloResponseWithCreds(keys: *HandshakeKeys, creds: *const CertificateCredentials, out: []u8) !usize {
+    return buildServerHelloResponseWithChain(keys, creds, null, out);
+}
+
+pub fn buildServerHelloResponseWithChain(keys: *HandshakeKeys, creds: *const CertificateCredentials, entries: ?[]const u8, out: []u8) !usize {
     var tx_p: usize = try writeServerHelloRecord(keys, out);
 
     // === Record 2: ChangeCipherSpec ===
@@ -906,7 +916,7 @@ pub fn buildServerHelloResponseWithCreds(keys: *HandshakeKeys, creds: *const Cer
     // === 构建 Encrypted Handshake Payload (EE + Cert + CV + Finished) ===
     var enc_plain: [8192]u8 = undefined;
     var ep: usize = appendEncryptedExtensions(keys, &enc_plain);
-    ep = try appendCertificateMessage(keys, creds, &enc_plain, ep);
+    ep = try appendCertificateMessage(keys, creds, entries, &enc_plain, ep);
     ep = try appendCertificateVerify(keys, creds, &enc_plain, ep, flight.hlen);
     ep = appendServerFinished(keys, &enc_plain, ep, flight.kind, flight.hlen, flight.s_finished_key[0..flight.hlen]);
 

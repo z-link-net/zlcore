@@ -26,6 +26,8 @@ const tp = zlquic.tls_provider;
 pub const QuicTlsHandshakeProvider = struct {
     allocator: std.mem.Allocator,
     creds: ?tls_handshake.CertificateCredentials = null,
+    /// Encoded TLS CertificateEntry list, owned by the provider.
+    cert_entries: ?[]u8 = null,
 
     pub fn create(allocator: std.mem.Allocator) !*QuicTlsHandshakeProvider {
         const self = try allocator.create(QuicTlsHandshakeProvider);
@@ -34,8 +36,40 @@ pub const QuicTlsHandshakeProvider = struct {
         return self;
     }
 
+    /// The caller must validate the certificate and its matching P-256 key.
+    pub fn createWithValidatedCertificateChain(allocator: std.mem.Allocator, chain: []const []const u8, scalar: [32]u8) !*QuicTlsHandshakeProvider {
+        if (chain.len == 0 or chain.len > 16) return error.InvalidCertificateChain;
+        var total: usize = 0;
+        for (chain) |cert| {
+            if (cert.len == 0 or cert.len > 65536 - 5 or total > 65536 - cert.len - 5) return error.CertificateChainTooLarge;
+            total += cert.len + 5;
+        }
+        const sk = try EcdsaP256.SecretKey.fromBytes(scalar);
+        const keypair = try EcdsaP256.KeyPair.fromSecretKey(sk);
+        const cert = try allocator.dupe(u8, chain[0]);
+        errdefer allocator.free(cert);
+        const entries = try allocator.alloc(u8, total);
+        errdefer allocator.free(entries);
+        var pos: usize = 0;
+        for (chain) |entry| {
+            entries[pos] = @intCast((entry.len >> 16) & 0xff);
+            entries[pos + 1] = @intCast((entry.len >> 8) & 0xff);
+            entries[pos + 2] = @intCast(entry.len & 0xff);
+            pos += 3;
+            @memcpy(entries[pos..][0..entry.len], entry);
+            pos += entry.len;
+            entries[pos] = 0;
+            entries[pos + 1] = 0;
+            pos += 2;
+        }
+        const self = try allocator.create(QuicTlsHandshakeProvider);
+        self.* = .{ .allocator = allocator, .creds = .{ .cert_der = cert, .keypair = keypair, .allocator = allocator }, .cert_entries = entries };
+        return self;
+    }
+
     pub fn destroy(self: *QuicTlsHandshakeProvider) void {
         if (self.creds) |*c| c.deinit();
+        if (self.cert_entries) |entries| self.allocator.free(entries);
         self.allocator.destroy(self);
     }
 
@@ -52,6 +86,53 @@ pub const QuicTlsHandshakeProvider = struct {
         .freeFlight = freeFlight,
         .freeSecrets = freeSecrets,
     };
+
+    /// TLS 1.3 CertificateVerify must use a scheme offered in ClientHello.
+    pub fn clientOffersP256(ch: []const u8) bool {
+        if (ch.len < 39 or ch[0] != 1) return false;
+        const body_len = (@as(usize, ch[1]) << 16) | (@as(usize, ch[2]) << 8) | ch[3];
+        if (body_len != ch.len - 4) return false;
+        var pos: usize = 38;
+        const sid_len = ch[pos];
+        pos += 1;
+        if (sid_len > ch.len - pos) return false;
+        pos += sid_len;
+        if (ch.len - pos < 2) return false;
+        const suites_len = std.mem.readInt(u16, ch[pos..][0..2], .big);
+        pos += 2;
+        if (suites_len > ch.len - pos) return false;
+        pos += suites_len;
+        if (pos >= ch.len) return false;
+        const compression_len = ch[pos];
+        pos += 1;
+        if (compression_len > ch.len - pos) return false;
+        pos += compression_len;
+        if (ch.len - pos < 2) return false;
+        const ext_len = std.mem.readInt(u16, ch[pos..][0..2], .big);
+        pos += 2;
+        if (ext_len != ch.len - pos) return false;
+        var found = false;
+        var seen = false;
+        while (pos < ch.len) {
+            if (ch.len - pos < 4) return false;
+            const typ = std.mem.readInt(u16, ch[pos..][0..2], .big);
+            const len = std.mem.readInt(u16, ch[pos + 2 ..][0..2], .big);
+            pos += 4;
+            if (len > ch.len - pos) return false;
+            if (typ == 0x000d) {
+                if (seen or len < 4) return false;
+                seen = true;
+                const list_len = std.mem.readInt(u16, ch[pos..][0..2], .big);
+                if (list_len != len - 2 or list_len % 2 != 0) return false;
+                var i: usize = pos + 2;
+                while (i < pos + len) : (i += 2) {
+                    if (std.mem.readInt(u16, ch[i..][0..2], .big) == 0x0403) found = true;
+                }
+            }
+            pos += len;
+        }
+        return seen and found;
+    }
 
     fn toQuicCipherSuite(cs: tls_handshake.CipherSuite) tp.CipherSuite {
         return switch (cs) {
@@ -204,7 +285,7 @@ pub const QuicTlsHandshakeProvider = struct {
     }
 
     /// 加密载荷消息 2: Certificate（单证书 entry）。返回新写位点。
-    fn appendQuicCertificateMessage(state: *HandshakeState, creds: *const tls_handshake.CertificateCredentials, flight_buf: []u8, start_fp: usize) usize {
+    fn appendQuicCertificateMessage(state: *HandshakeState, creds: *const tls_handshake.CertificateCredentials, entries: ?[]const u8, flight_buf: []u8, start_fp: usize) usize {
         var fp = start_fp;
         // 2. Certificate (0x0b)
         const cert_start = fp;
@@ -217,18 +298,23 @@ pub const QuicTlsHandshakeProvider = struct {
         fp += 3;
         const cert_list_start = fp;
 
-        const cert_entry_len_pos = fp;
-        fp += 3;
-        @memcpy(flight_buf[fp..][0..creds.cert_der.len], creds.cert_der);
-        fp += creds.cert_der.len;
+        if (entries) |chain| {
+            @memcpy(flight_buf[fp..][0..chain.len], chain);
+            fp += chain.len;
+        } else {
+            const cert_entry_len_pos = fp;
+            fp += 3;
+            @memcpy(flight_buf[fp..][0..creds.cert_der.len], creds.cert_der);
+            fp += creds.cert_der.len;
 
-        flight_buf[cert_entry_len_pos] = @intCast((creds.cert_der.len >> 16) & 0xff);
-        flight_buf[cert_entry_len_pos + 1] = @intCast((creds.cert_der.len >> 8) & 0xff);
-        flight_buf[cert_entry_len_pos + 2] = @intCast(creds.cert_der.len & 0xff);
+            flight_buf[cert_entry_len_pos] = @intCast((creds.cert_der.len >> 16) & 0xff);
+            flight_buf[cert_entry_len_pos + 1] = @intCast((creds.cert_der.len >> 8) & 0xff);
+            flight_buf[cert_entry_len_pos + 2] = @intCast(creds.cert_der.len & 0xff);
 
-        // cert entry extensions length = 0
-        std.mem.writeInt(u16, flight_buf[fp..][0..2], 0, .big);
-        fp += 2;
+            // cert entry extensions length = 0
+            std.mem.writeInt(u16, flight_buf[fp..][0..2], 0, .big);
+            fp += 2;
+        }
 
         const cert_list_len = fp - cert_list_start;
         flight_buf[cert_list_len_pos] = @intCast((cert_list_len >> 16) & 0xff);
@@ -368,6 +454,7 @@ pub const QuicTlsHandshakeProvider = struct {
         state.* = .{};
         try tls_handshake.processClientHello(&state.keys, ch_data);
         if (!state.keys.client_offers_h3) return error.NoApplicationProtocol;
+        if (!clientOffersP256(ch_data)) return error.NoSupportedSignatureAlgorithm;
         state.keys.negotiated_alpn = .h3;
         // P1-4: 支持全部 5 种密码套件——按协商结果选择 SHA-256 或 SHA-384 KDF 路径。
         state.hash_kind = tls_handshake.hashKindFor(state.keys.cipher_suite);
@@ -407,13 +494,17 @@ pub const QuicTlsHandshakeProvider = struct {
         tls_handshake.expandLabel(state.hash_kind, state.c_hs_traffic[0..hlen], "finished", &.{}, state.c_finished_key[0..hlen]);
 
         // === 构建 HANDSHAKE 级飞行 (EE + Cert + CV + Finished) 原始握手消息 ===
-        var flight_buf: [4096]u8 = undefined;
+        if (transport_params.len > 4096) return error.HandshakeBufferTooSmall;
+        const entries_len = if (self_provider.cert_entries) |entries| entries.len else creds.cert_der.len + 5;
+        if (entries_len > 65536) return error.CertificateChainTooLarge;
+        const flight_buf = try allocator.alloc(u8, entries_len + transport_params.len + 512);
+        defer allocator.free(flight_buf);
 
         // fp 由以下 helper 链式推进
-        var fp: usize = buildQuicEncryptedExtensions(state, &flight_buf, transport_params);
-        fp = appendQuicCertificateMessage(state, creds, &flight_buf, fp);
-        fp = try appendQuicCertificateVerify(state, creds, &flight_buf, fp, hlen);
-        fp = appendQuicServerFinished(state, &flight_buf, fp, hlen, s_finished_key[0..hlen]);
+        var fp: usize = buildQuicEncryptedExtensions(state, flight_buf, transport_params);
+        fp = appendQuicCertificateMessage(state, creds, self_provider.cert_entries, flight_buf, fp);
+        fp = try appendQuicCertificateVerify(state, creds, flight_buf, fp, hlen);
+        fp = appendQuicServerFinished(state, flight_buf, fp, hlen, s_finished_key[0..hlen]);
 
         const flight_keys = deriveQuicFlightKeys(state, hlen, &zeros);
 
@@ -568,6 +659,11 @@ fn p13BuildTestClientHello(buf: []u8, alpn_list: []const u8) usize {
     const ext_len_offset = n;
     n += 2;
     const ext_start = n;
+    std.mem.writeInt(u16, buf[n..][0..2], 0x000d, .big);
+    std.mem.writeInt(u16, buf[n + 2 ..][0..2], 4, .big);
+    std.mem.writeInt(u16, buf[n + 4 ..][0..2], 2, .big);
+    std.mem.writeInt(u16, buf[n + 6 ..][0..2], 0x0403, .big);
+    n += 8;
     std.mem.writeInt(u16, buf[n..][0..2], 0x002b, .big); // supported_versions
     n += 2;
     std.mem.writeInt(u16, buf[n..][0..2], 3, .big);
@@ -717,4 +813,55 @@ test "P1-3: quic tls provider processClientFinished rejects malformed verify dat
         error.FinishedBadLength,
         QuicTlsHandshakeProvider.processClientFinished(self_ptr, testing.allocator, flight.state.?, bad_len[0..]),
     );
+}
+
+test "QUIC TLS emits each configured certificate as a CertificateEntry" {
+    const t = std.testing;
+    const cert = &tls_handshake.DEFAULT_CERT_DER;
+    const chain = [_][]const u8{ cert, cert };
+    const provider = try QuicTlsHandshakeProvider.createWithValidatedCertificateChain(t.allocator, &chain, tls_handshake.DEFAULT_KEY_SCALAR);
+    defer provider.destroy();
+    var ch_buf: [256]u8 = undefined;
+    const ch_len = p13BuildTestClientHello(&ch_buf, &.{ 2, 'h', '3' });
+    const ptr: *anyopaque = @ptrCast(provider);
+    var flight = try QuicTlsHandshakeProvider.processClientHello(ptr, t.allocator, ch_buf[0..ch_len], &.{});
+    defer QuicTlsHandshakeProvider.freeFlight(ptr, t.allocator, &flight);
+    const bytes = flight.handshake_flight;
+    const ee_len = (@as(usize, bytes[1]) << 16) | (@as(usize, bytes[2]) << 8) | bytes[3];
+    var pos = 4 + ee_len;
+    try t.expectEqual(@as(u8, 0x0b), bytes[pos]);
+    pos += 5; // handshake header and empty request context
+    const list_len = (@as(usize, bytes[pos]) << 16) | (@as(usize, bytes[pos + 1]) << 8) | bytes[pos + 2];
+    pos += 3;
+    try t.expectEqual(2 * (cert.len + 5), list_len);
+    for (chain) |expected| {
+        const len = (@as(usize, bytes[pos]) << 16) | (@as(usize, bytes[pos + 1]) << 8) | bytes[pos + 2];
+        pos += 3;
+        try t.expectEqual(expected.len, len);
+        try t.expectEqualSlices(u8, expected, bytes[pos..][0..len]);
+        pos += len;
+        try t.expectEqualSlices(u8, &.{ 0, 0 }, bytes[pos..][0..2]);
+        pos += 2;
+    }
+    try t.expectError(error.InvalidCertificateChain, QuicTlsHandshakeProvider.createWithValidatedCertificateChain(t.allocator, &.{}, tls_handshake.DEFAULT_KEY_SCALAR));
+}
+
+test "QUIC TLS requires the offered P-256 signature scheme" {
+    const t = std.testing;
+    var ch: [256]u8 = undefined;
+    const len = p13BuildTestClientHello(&ch, &.{ 2, 'h', '3' });
+    const marker = [_]u8{ 0, 13, 0, 4, 0, 2, 4, 3 };
+    const pos = std.mem.indexOf(u8, ch[0..len], &marker).?;
+    try t.expect(QuicTlsHandshakeProvider.clientOffersP256(ch[0..len]));
+    ch[pos + 6] = 8;
+    ch[pos + 7] = 4; // rsa_pss_rsae_sha256 alone
+    try t.expect(!QuicTlsHandshakeProvider.clientOffersP256(ch[0..len]));
+    const provider = try QuicTlsHandshakeProvider.create(t.allocator);
+    defer provider.destroy();
+    const ptr: *anyopaque = @ptrCast(provider);
+    try t.expectError(error.NoSupportedSignatureAlgorithm, QuicTlsHandshakeProvider.processClientHello(ptr, t.allocator, ch[0..len], &.{}));
+    ch[pos + 5] = 1; // malformed odd-length signature vector
+    try t.expect(!QuicTlsHandshakeProvider.clientOffersP256(ch[0..len]));
+    ch[pos + 1] = 0xfe; // extension absent
+    try t.expect(!QuicTlsHandshakeProvider.clientOffersP256(ch[0..len]));
 }
