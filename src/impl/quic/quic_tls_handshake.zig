@@ -168,12 +168,7 @@ pub const QuicTlsHandshakeProvider = struct {
 
         // extensions list length = ALPN ext(2+2+2+1+proto_len) + transport_params ext(2+2+len)
         const tp_len: u16 = @intCast(transport_params.len);
-        const alpn_proto: []const u8 = switch (state.keys.negotiated_alpn) {
-            .h3 => "h3",
-            .h2 => "h2",
-            .http_1_1 => "http/1.1",
-            .none => "h3", // QUIC 默认使用 h3
-        };
+        const alpn_proto: []const u8 = "h3";
         const alpn_total: u16 = @intCast(@as(u16, 2 + 2 + 2 + 1) + alpn_proto.len);
         std.mem.writeInt(u16, flight_buf[fp..][0..2], alpn_total + @as(u16, 2 + 2) + tp_len, .big);
         fp += 2;
@@ -372,6 +367,8 @@ pub const QuicTlsHandshakeProvider = struct {
         errdefer allocator.destroy(state);
         state.* = .{};
         try tls_handshake.processClientHello(&state.keys, ch_data);
+        if (!state.keys.client_offers_h3) return error.NoApplicationProtocol;
+        state.keys.negotiated_alpn = .h3;
         // P1-4: 支持全部 5 种密码套件——按协商结果选择 SHA-256 或 SHA-384 KDF 路径。
         state.hash_kind = tls_handshake.hashKindFor(state.keys.cipher_suite);
         const hlen = tls_handshake.hashLenOf(state.hash_kind);
@@ -543,9 +540,9 @@ pub const QuicTlsHandshakeProvider = struct {
 
 // ==== P1-3 盲区确定性单测：QUIC TLS 握手 provider 端到端冒烟 ====
 
-fn p13BuildTestClientHello(buf: []u8) usize {
+fn p13BuildTestClientHello(buf: []u8, alpn_list: []const u8) usize {
     // 与 tls_handshake.zig 门禁测试同款最小 ClientHello：
-    // 0x1301/0x1302 套件 + X25519 key_share，无 ALPN / 无 quic_tp 扩展。
+    // 0x1301/0x1302 套件 + X25519 key_share，可选 ALPN，无 quic_tp 扩展。
     var n: usize = 0;
     buf[0] = 0x01; // ClientHello
     n = 4;
@@ -591,6 +588,16 @@ fn p13BuildTestClientHello(buf: []u8) usize {
     n += 2;
     @memset(buf[n .. n + 32], 0x99);
     n += 32;
+    if (alpn_list.len > 0) {
+        std.mem.writeInt(u16, buf[n..][0..2], 0x0010, .big);
+        n += 2;
+        std.mem.writeInt(u16, buf[n..][0..2], @intCast(2 + alpn_list.len), .big);
+        n += 2;
+        std.mem.writeInt(u16, buf[n..][0..2], @intCast(alpn_list.len), .big);
+        n += 2;
+        @memcpy(buf[n..][0..alpn_list.len], alpn_list);
+        n += alpn_list.len;
+    }
     std.mem.writeInt(u16, buf[ext_len_offset..][0..2], @intCast(n - ext_start), .big);
     const body_len = n - 4;
     buf[1] = @intCast((body_len >> 16) & 0xFF);
@@ -605,7 +612,7 @@ test "P1-3: quic tls provider processClientHello end-to-end smoke" {
     defer provider.destroy();
 
     var ch_buf: [256]u8 = undefined;
-    const ch_len = p13BuildTestClientHello(&ch_buf);
+    const ch_len = p13BuildTestClientHello(&ch_buf, &.{ 2, 'h', '2', 2, 'h', '3' });
     const transport_params: []const u8 = &.{};
     // create() 返回堆指针：opaque 指针即 provider 本身（&provider 会形成指针的指针）。
     const self_ptr: *anyopaque = @ptrCast(provider);
@@ -630,6 +637,7 @@ test "P1-3: quic tls provider processClientHello end-to-end smoke" {
     try testing.expectEqual(@as(u8, 0x02), flight.server_hello[0]);
     // 后续飞行以 EncryptedExtensions(0x08) 开头。
     try testing.expectEqual(@as(u8, 0x08), flight.handshake_flight[0]);
+    try testing.expectEqualSlices(u8, &.{ 0, 0x10, 0, 5, 0, 3, 2, 'h', '3' }, flight.handshake_flight[6..15]);
     try testing.expect(flight.handshake_flight.len > 0);
     try testing.expectEqual(tp.CipherSuite.aes_128_gcm, flight.cipher_suite);
     try testing.expect(flight.state != null);
@@ -647,13 +655,34 @@ test "P1-3: quic tls provider processClientHello end-to-end smoke" {
     try testing.expectEqual(@as(?[]const u8, null), flight.client_transport_params);
 }
 
+test "quic tls provider rejects absent, non-h3 and malformed ALPN" {
+    const testing = std.testing;
+    var provider = try QuicTlsHandshakeProvider.create(testing.allocator);
+    defer provider.destroy();
+    const self_ptr: *anyopaque = @ptrCast(provider);
+    var ch_buf: [256]u8 = undefined;
+    const offers = [_][]const u8{
+        &.{},
+        &.{ 2, 'h', '2' },
+        &.{ 2, 'h', '3', 5, 'x' },
+        &.{ 2, 'h', '3', 0 },
+    };
+    for (offers) |offer| {
+        const ch_len = p13BuildTestClientHello(&ch_buf, offer);
+        try testing.expectError(
+            error.NoApplicationProtocol,
+            QuicTlsHandshakeProvider.processClientHello(self_ptr, testing.allocator, ch_buf[0..ch_len], &.{}),
+        );
+    }
+}
+
 test "P1-3: quic tls provider processClientFinished rejects malformed verify data" {
     const testing = std.testing;
     var provider = try QuicTlsHandshakeProvider.create(testing.allocator);
     defer provider.destroy();
 
     var ch_buf: [256]u8 = undefined;
-    const ch_len = p13BuildTestClientHello(&ch_buf);
+    const ch_len = p13BuildTestClientHello(&ch_buf, &.{ 2, 'h', '3' });
     // create() 返回堆指针：opaque 指针即 provider 本身（&provider 会形成指针的指针）。
     const self_ptr: *anyopaque = @ptrCast(provider);
 

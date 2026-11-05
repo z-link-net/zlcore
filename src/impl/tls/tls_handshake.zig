@@ -221,6 +221,7 @@ pub const AlpnProtocol = enum {
 pub const HandshakeKeys = struct {
     cipher_suite: CipherSuite = .aes_128_gcm_sha256,
     negotiated_alpn: AlpnProtocol = .none,
+    client_offers_h3: bool = false,
 
     // 协商选择的密钥交换 NamedGroup (例如 0x001d = X25519, 0x11ec = X25519MLKEM768, 0x6399 = X25519Kyber768Draft00)
     negotiated_group: u16 = 0x001d,
@@ -278,6 +279,7 @@ pub const HandshakeKeys = struct {
 
 /// 解析 ClientHello 并执行 ECDHE 密钥交换
 pub fn processClientHello(keys: *HandshakeKeys, data: []const u8) !void {
+    keys.client_offers_h3 = false;
     var ch_data = data;
     if (data.len >= 5 and data[0] == 0x16 and data[1] == 0x03) {
         const rec_len = std.mem.readInt(u16, data[3..5][0..2], .big);
@@ -430,17 +432,22 @@ fn extractKeyShare(keys: *HandshakeKeys, extensions: []const u8) void {
                 ks_pos += key_len;
             }
         } else if (ext_type == 0x0010) { // ALPN (RFC 7301)
+            keys.client_offers_h3 = false;
             if (ext_data.len >= 2) {
                 const alpn_list_len = std.mem.readInt(u16, ext_data[0..2][0..2], .big);
                 var a_pos: usize = 2;
-                const limit = @min(ext_data.len, 2 + alpn_list_len);
+                const limit = ext_data.len;
                 var found_h2 = false;
                 var found_h3 = false;
                 var found_http11 = false;
-                while (a_pos < limit) {
+                var malformed = false;
+                while (alpn_list_len != 0 and 2 + alpn_list_len == limit and a_pos < limit) {
                     const proto_len = ext_data[a_pos];
                     a_pos += 1;
-                    if (a_pos + proto_len > limit) break;
+                    if (proto_len == 0 or a_pos + proto_len > limit) {
+                        malformed = true;
+                        break;
+                    }
                     const proto = ext_data[a_pos .. a_pos + proto_len];
                     if (std.mem.eql(u8, proto, "h2")) {
                         found_h2 = true;
@@ -450,6 +457,13 @@ fn extractKeyShare(keys: *HandshakeKeys, extensions: []const u8) void {
                         found_http11 = true;
                     }
                     a_pos += proto_len;
+                }
+                if (!malformed and a_pos == limit and alpn_list_len != 0 and 2 + alpn_list_len == limit) {
+                    keys.client_offers_h3 = found_h3;
+                } else {
+                    found_h2 = false;
+                    found_h3 = false;
+                    found_http11 = false;
                 }
                 if (found_h2) {
                     keys.negotiated_alpn = .h2;
