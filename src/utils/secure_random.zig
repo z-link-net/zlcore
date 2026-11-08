@@ -33,7 +33,7 @@ pub fn getRandomBytes(buf: []u8) error{RandomFailed}!void {
 // 单元测试
 // ============================================================================
 
-test "getRandomBytes produces non-zero output" {
+test "secure_random: getRandomBytes produces non-zero output" {
     var buf: [32]u8 = undefined;
     try getRandomBytes(&buf);
 
@@ -47,7 +47,7 @@ test "getRandomBytes produces non-zero output" {
     try std.testing.expect(has_nonzero);
 }
 
-test "getRandomBytes fills entire buffer" {
+test "secure_random: getRandomBytes fills entire buffer" {
     var buf: [256]u8 = undefined;
     @memset(&buf, 0);
     try getRandomBytes(&buf);
@@ -60,7 +60,7 @@ test "getRandomBytes fills entire buffer" {
     try std.testing.expect(nonzero_count > 200); // 至少 200 个非零字节
 }
 
-test "getRandomBytes empty buffer is no-op" {
+test "secure_random: getRandomBytes empty buffer is no-op" {
     var buf: [0]u8 = undefined;
     try getRandomBytes(&buf);
 }

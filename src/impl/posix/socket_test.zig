@@ -11,11 +11,11 @@ fn sleepMs(ms: u64) void {
     _ = std.os.linux.nanosleep(&ts, null);
 }
 
-test "POSIX socket conforms to isSocketApi" {
+test "socket: POSIX socket conforms to isSocketApi" {
     try testing.expect(socket_traits.isSocketApi(posix_socket));
 }
 
-test "POSIX worker lifecycle and topology" {
+test "socket: POSIX worker lifecycle and topology" {
     posix_socket.initRuntime();
     try testing.expect(posix_socket.getQueueCount(testing.allocator) == 1);
 
@@ -30,7 +30,7 @@ test "POSIX worker lifecycle and topology" {
     posix_socket.unregisterWorker(worker_id);
 }
 
-test "POSIX UDP loopback send and recv" {
+test "socket: POSIX UDP loopback send and recv" {
     posix_socket.initRuntime();
     const server_port: u16 = 39822;
     const s_handle = try posix_socket.udpOpen(server_port);
@@ -82,7 +82,7 @@ test "POSIX UDP loopback send and recv" {
     try testing.expect(zc_received);
 }
 
-test "POSIX TCP loopback sendBatchMulti" {
+test "socket: POSIX TCP loopback sendBatchMulti" {
     posix_socket.initRuntime();
     const port: u16 = 39823;
     const l_handle = try posix_socket.listen(port);
@@ -116,7 +116,7 @@ test "POSIX TCP loopback sendBatchMulti" {
     try testing.expectEqualStrings("chunk1", recv_buf[0..total_recv]);
 }
 
-test "POSIX dual-stack TCP listen accepts both IPv4 and IPv6" {
+test "socket: POSIX dual-stack TCP listen accepts both IPv4 and IPv6" {
     posix_socket.initRuntime();
     const port: u16 = 39824;
     const l_handle = try posix_socket.listen(port);
@@ -182,7 +182,7 @@ test "POSIX dual-stack TCP listen accepts both IPv4 and IPv6" {
     }
 }
 
-test "POSIX connectWithProto and send on UDS stream" {
+test "socket: POSIX connectWithProto and send on UDS stream" {
     posix_socket.initRuntime();
     const sock_path: [:0]const u8 = "/tmp/test_zl_uds.sock";
     _ = std.os.linux.unlink(sock_path);
@@ -219,7 +219,7 @@ test "POSIX connectWithProto and send on UDS stream" {
     try testing.expectEqualStrings(test_msg, recv_buf[0..n]);
 }
 
-test "POSIX connectWithProto on Connected UDP" {
+test "socket: POSIX connectWithProto on Connected UDP" {
     posix_socket.initRuntime();
     const port: u16 = 39825;
     const srv_rc = std.os.linux.socket(std.posix.AF.INET, std.posix.SOCK.DGRAM | std.posix.SOCK.CLOEXEC, 0);
@@ -247,7 +247,7 @@ test "POSIX connectWithProto on Connected UDP" {
     try testing.expectEqualStrings(test_msg, recv_buf[0..n]);
 }
 
-test "POSIX connectAsync supports proto and resolved_ip duck typing" {
+test "socket: POSIX connectAsync supports proto and resolved_ip duck typing" {
     posix_socket.initRuntime();
     const port: u16 = 39826;
     const l_handle = try posix_socket.listen(port);

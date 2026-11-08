@@ -213,7 +213,9 @@ pub fn initRuntime() !void {
             .session_lost => return error.IpcSessionLost,
             .initing => {
                 waited_for_initializer = true;
-                std.Thread.yield() catch {};
+                std.Thread.yield() catch {
+                    swallowed.note(.thread_yield);
+                };
                 continue;
             },
             .uninit, .failed => {
@@ -797,7 +799,9 @@ pub fn waitForWorkerCountTimeout(n: usize, timeout_ms: u64) bool {
             });
             return false;
         }
-        std.Thread.yield() catch {};
+        std.Thread.yield() catch {
+            swallowed.note(.thread_yield);
+        };
     }
     return true;
 }
@@ -1342,7 +1346,7 @@ pub fn testCacheBoundListener(listener_id: u64, ops: anytype) !u64 {
     return cacheBoundListener(listener_id, ops);
 }
 
-test "in-flight command slot enforces single-owner acquisition" {
+test "ipc_client: in-flight command slot enforces single-owner acquisition" {
     releaseInFlight();
     var pending = PendingCommand{ .expected_type = .close_conn };
     try std.testing.expect(peekInFlight() == null);
@@ -1361,7 +1365,7 @@ test "in-flight command slot enforces single-owner acquisition" {
 
 // ==== P1-4 盲区确定性单测（2026-10-27 第二轮评估）====
 
-test "acceptBatch SHM fast path installs connections and compacts the returned prefix" {
+test "ipc_client: acceptBatch SHM fast path installs connections and compacts the returned prefix" {
     const testing = std.testing;
     const id_a: u64 = 94101;
     const id_b: u64 = 94102;

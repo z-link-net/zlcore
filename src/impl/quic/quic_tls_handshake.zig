@@ -751,7 +751,7 @@ test "P1-3: quic tls provider processClientHello end-to-end smoke" {
     try testing.expectEqual(@as(?[]const u8, null), flight.client_transport_params);
 }
 
-test "quic tls provider rejects absent, non-h3 and malformed ALPN" {
+test "quic_tls_handshake: quic tls provider rejects absent, non-h3 and malformed ALPN" {
     const testing = std.testing;
     var provider = try QuicTlsHandshakeProvider.create(testing.allocator);
     defer provider.destroy();
@@ -815,7 +815,7 @@ test "P1-3: quic tls provider processClientFinished rejects malformed verify dat
     );
 }
 
-test "QUIC TLS emits each configured certificate as a CertificateEntry" {
+test "quic_tls_handshake: QUIC TLS emits each configured certificate as a CertificateEntry" {
     const t = std.testing;
     const cert = &tls_handshake.DEFAULT_CERT_DER;
     const chain = [_][]const u8{ cert, cert };
@@ -846,7 +846,7 @@ test "QUIC TLS emits each configured certificate as a CertificateEntry" {
     try t.expectError(error.InvalidCertificateChain, QuicTlsHandshakeProvider.createWithValidatedCertificateChain(t.allocator, &.{}, tls_handshake.DEFAULT_KEY_SCALAR));
 }
 
-test "QUIC TLS requires the offered P-256 signature scheme" {
+test "quic_tls_handshake: QUIC TLS requires the offered P-256 signature scheme" {
     const t = std.testing;
     var ch: [256]u8 = undefined;
     const len = p13BuildTestClientHello(&ch, &.{ 2, 'h', '3' });

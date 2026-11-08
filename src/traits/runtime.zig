@@ -106,7 +106,7 @@ pub const RuntimeBuilder = struct {
     }
 };
 
-test "RuntimeBuilder defaults to DefaultRuntime" {
+test "runtime: RuntimeBuilder defaults to DefaultRuntime" {
     const allocator = std.testing.allocator;
     var builder = RuntimeBuilder.init(allocator);
     _ = builder.withStackType(.kernel);

@@ -327,7 +327,7 @@ fn cleanTestConnection(c: *conn.Connection) void {
     c.rx_descs.deinit(std.heap.c_allocator);
 }
 
-test "pending RX map and list OOM keep ring ownership and retry without a stream gap" {
+test "pending_rx: pending RX map and list OOM keep ring ownership and retry without a stream gap" {
     const testing = std.testing;
     for ([_]usize{ 0, 1 }) |fail_index| {
         var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
@@ -368,7 +368,7 @@ test "pending RX map and list OOM keep ring ownership and retry without a stream
     }
 }
 
-test "pending RX replay OOM preserves existing prefix and delivers one allocation-free ERR" {
+test "pending_rx: pending RX replay OOM preserves existing prefix and delivers one allocation-free ERR" {
     const testing = std.testing;
     var fixture = try PendingRxTestFixture.init(testing.allocator);
     defer fixture.deinit();
@@ -400,7 +400,7 @@ test "pending RX replay OOM preserves existing prefix and delivers one allocatio
     try testing.expect(event_queue.dequeueLocalEvent(0) == null);
 }
 
-test "pending RX timeout retains terminal identity and bounds unknown connection metadata" {
+test "pending_rx: pending RX timeout retains terminal identity and bounds unknown connection metadata" {
     const testing = std.testing;
     var fixture = try PendingRxTestFixture.init(testing.allocator);
     defer fixture.deinit();
@@ -437,7 +437,7 @@ test "pending RX timeout retains terminal identity and bounds unknown connection
     try testing.expect(event_queue.dequeueLocalEvent(0) == null);
 }
 
-test "pending RX registration handoff replays older data before newly drained data" {
+test "pending_rx: pending RX registration handoff replays older data before newly drained data" {
     const testing = std.testing;
     var fixture = try PendingRxTestFixture.init(testing.allocator);
     defer fixture.deinit();
@@ -460,7 +460,7 @@ test "pending RX registration handoff replays older data before newly drained da
     try testing.expectEqual(@as(usize, 2), accepted.rx_descs.items.len);
 }
 
-test "pending RX readiness event OOM preserves prefix and overrides queued FIN in both receive APIs" {
+test "pending_rx: pending RX readiness event OOM preserves prefix and overrides queued FIN in both receive APIs" {
     const testing = std.testing;
     const transfer = @import("transfer.zig");
     for ([_]bool{ false, true }) |zero_copy| {
@@ -513,7 +513,7 @@ test "pending RX readiness event OOM preserves prefix and overrides queued FIN i
     }
 }
 
-test "pending RX descriptor budget also bounds repeated zero-length records" {
+test "pending_rx: pending RX descriptor budget also bounds repeated zero-length records" {
     const testing = std.testing;
     var fixture = try PendingRxTestFixture.init(testing.allocator);
     defer fixture.deinit();
@@ -533,7 +533,7 @@ test "pending RX descriptor budget also bounds repeated zero-length records" {
     try testing.expectEqual(@as(usize, 0), g_pending_rx_descriptor_count.load(.monotonic));
 }
 
-test "pending RX ring transaction excludes a competing consumer until commit" {
+test "pending_rx: pending RX ring transaction excludes a competing consumer until commit" {
     const testing = std.testing;
     var fixture = try PendingRxTestFixture.init(testing.allocator);
     defer fixture.deinit();
@@ -568,7 +568,7 @@ test "pending RX ring transaction excludes a competing consumer until commit" {
     try testing.expectEqual(@as(u32, 1), fixture.pool.ref_counts[1].load(.acquire));
 }
 
-test "pending RX list growth OOM keeps its queued prefix and retries the ring suffix" {
+test "pending_rx: pending RX list growth OOM keeps its queued prefix and retries the ring suffix" {
     const testing = std.testing;
     var failing = testing.FailingAllocator.init(testing.allocator, .{});
     var fixture = try PendingRxTestFixture.init(failing.allocator());

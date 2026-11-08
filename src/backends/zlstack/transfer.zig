@@ -68,7 +68,7 @@ pub inline fn sendChunkLen(buf_len: usize, buffer_size: usize) usize {
     return @min(buf_len, buffer_size);
 }
 
-test "send chunk length follows POSIX partial-write contract" {
+test "transfer: send chunk length follows POSIX partial-write contract" {
     try std.testing.expectEqual(@as(usize, 2048), sendChunkLen(4096, 2048));
     try std.testing.expectEqual(@as(usize, 2048), sendChunkLen(2048, 2048));
     try std.testing.expectEqual(@as(usize, 512), sendChunkLen(512, 2048));
@@ -329,7 +329,7 @@ fn recvZcWithDrain(conn_id: u64, comptime Drain: type) !conn.ZcBuffer {
     }
 }
 
-test "terminal RX allocation failure maps to reset after queue drains" {
+test "transfer: terminal RX allocation failure maps to reset after queue drains" {
     var c = conn.Connection{
         .conn_id = 99,
         .state = .closed,
@@ -553,7 +553,7 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
     return pushed;
 }
 
-test "recv reports terminal RX failure raised by its own drain immediately" {
+test "transfer: recv reports terminal RX failure raised by its own drain immediately" {
     const OomDrain = struct {
         fn run(c: *conn.Connection) usize {
             c.rx_failed = true;

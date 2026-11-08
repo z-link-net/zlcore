@@ -391,7 +391,7 @@ pub const QuicCryptoProvider = struct {
 // 单元测试
 // ============================================================================
 
-test "QuicCryptoProvider AEAD round-trip" {
+test "quic_crypto: QuicCryptoProvider AEAD round-trip" {
     const allocator = std.testing.allocator;
     const default_crypto = @import("../default/default_crypto.zig");
     var dc = try default_crypto.DefaultCrypto.create(allocator);
@@ -419,7 +419,7 @@ test "QuicCryptoProvider AEAD round-trip" {
     provider.aeadDestroy(ctx);
 }
 
-test "QuicCryptoProvider HKDF" {
+test "quic_crypto: QuicCryptoProvider HKDF" {
     const allocator = std.testing.allocator;
     const default_crypto = @import("../default/default_crypto.zig");
     var dc = try default_crypto.DefaultCrypto.create(allocator);
@@ -441,7 +441,7 @@ test "QuicCryptoProvider HKDF" {
     try std.testing.expectEqual(@as(usize, 32), okm_len);
 }
 
-test "QuicCryptoProvider HP mask" {
+test "quic_crypto: QuicCryptoProvider HP mask" {
     const allocator = std.testing.allocator;
     const default_crypto = @import("../default/default_crypto.zig");
     var dc = try default_crypto.DefaultCrypto.create(allocator);
@@ -467,7 +467,7 @@ test "QuicCryptoProvider HP mask" {
     provider.hpDestroy(ctx);
 }
 
-test "QuicCryptoProvider Initial Secrets derivation (RFC 9001 Appendix A)" {
+test "quic_crypto: QuicCryptoProvider Initial Secrets derivation (RFC 9001 Appendix A)" {
     const allocator = std.testing.allocator;
     const default_crypto = @import("../default/default_crypto.zig");
     var dc = try default_crypto.DefaultCrypto.create(allocator);
@@ -497,7 +497,7 @@ test "QuicCryptoProvider Initial Secrets derivation (RFC 9001 Appendix A)" {
 
 // P3-16: QUIC 端到端加密-解密往返测试
 // 验证 QUIC Initial 密钥派生 → AEAD 加密 → AEAD 解密 的完整链路
-test "QuicCryptoProvider end-to-end encrypt/decrypt roundtrip" {
+test "quic_crypto: QuicCryptoProvider end-to-end encrypt/decrypt roundtrip" {
     const allocator = std.testing.allocator;
     const default_crypto = @import("../default/default_crypto.zig");
     var dc = try default_crypto.DefaultCrypto.create(allocator);

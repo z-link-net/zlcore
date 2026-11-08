@@ -186,7 +186,7 @@ pub fn getDefaultCredentials() !CertificateCredentials {
 // 若无此门禁，内置证书会无声地在生产里走到 Release fail-closed 才暴露。
 // 换证流程：重新生成 DEFAULT_KEY_SCALAR + DEFAULT_CERT_DER，并同步
 // DEFAULT_CERT_EXPIRY_TS 为新证书的 notAfter 时间戳。
-test "builtin certificate keeps >= 90 days remaining validity (expiry warning gate)" {
+test "tls_cert: builtin certificate keeps >= 90 days remaining validity (expiry warning gate)" {
     const testing = std.testing;
     var ts: std.os.linux.timespec = undefined;
     _ = std.os.linux.clock_gettime(.REALTIME, &ts);

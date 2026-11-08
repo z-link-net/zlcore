@@ -18,7 +18,7 @@ pub export fn zlstack_reap_on(_: u16) CSocketEvent {
     return .{ .typ = .recv_ready, .conn_id = 0, .listener_id = 0, .data_ptr = null, .data_len = 0 };
 }
 
-test "bound listener local cache failures compensate the daemon bind" {
+test "socket: bound listener local cache failures compensate the daemon bind" {
     const testing = std.testing;
     const FakeOps = struct {
         fail_allocate: bool = false,
@@ -104,7 +104,7 @@ fn daemonSend(fd: i32, msg_type: zabi.ipc.IpcMsgType, payload: []const u8) !void
     if (std.os.linux.errno(rc) != .SUCCESS) return error.SendFailed;
 }
 
-test "pumpIpc queues accept_ready before matching response" {
+test "socket: pumpIpc queues accept_ready before matching response" {
     const pair = try UdsPair.init();
     defer pair.deinit();
     defer socket.testFinishIpcPump();
@@ -124,7 +124,7 @@ test "pumpIpc queues accept_ready before matching response" {
     try std.testing.expectEqual(@as(?u64, listener_id), event.listener_id);
 }
 
-test "IPC event matrix routes async accepts around one response exactly once" {
+test "socket: IPC event matrix routes async accepts around one response exactly once" {
     const pair = try UdsPair.init();
     defer pair.deinit();
     defer socket.testFinishIpcPump();
@@ -162,7 +162,7 @@ test "IPC event matrix routes async accepts around one response exactly once" {
     try std.testing.expect(socket.reapOn(4) == null);
 }
 
-test "reapOn consumes SHM-generated local event before direct runtime" {
+test "socket: reapOn consumes SHM-generated local event before direct runtime" {
     const conn_id = zabi.Handle.encode(.conn, 11, 2);
     try socket.testQueueShmEvent(2, .{ .typ = .connected, .conn_id = conn_id });
 
@@ -171,7 +171,7 @@ test "reapOn consumes SHM-generated local event before direct runtime" {
     try std.testing.expectEqual(@as(?u64, conn_id), event.conn_id);
 }
 
-test "IPC event matrix reaps each local control and terminal event exactly once" {
+test "socket: IPC event matrix reaps each local control and terminal event exactly once" {
     const conn_id = zabi.Handle.encode(.conn, 14, 6);
     const cases = [_]zabi.EventType{ .connected, .recv_ready, .send_ready, .closed, .reset, .err };
     for (cases) |typ| {

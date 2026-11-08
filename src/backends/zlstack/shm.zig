@@ -545,7 +545,7 @@ pub fn lendPayloadCapacity(chunk_size: usize, headroom: usize) ?usize {
     return chunk_size - headroom;
 }
 
-test "lendPayloadCapacity rejects headroom underflow" {
+test "shm: lendPayloadCapacity rejects headroom underflow" {
     try std.testing.expectEqual(@as(?usize, null), lendPayloadCapacity(256, 256));
     try std.testing.expectEqual(@as(?usize, null), lendPayloadCapacity(128, 256));
     try std.testing.expectEqual(@as(?usize, 3840), lendPayloadCapacity(4096, 256));

@@ -116,14 +116,14 @@ pub const FileCache = struct {
     }
 };
 
-test "FileCache reports missing files and survives empty deinit" {
+test "file_cache: FileCache reports missing files and survives empty deinit" {
     const allocator = std.testing.allocator;
     var cache = FileCache.init(allocator);
     defer cache.deinit();
     try std.testing.expectError(error.FileNotFound, cache.getOrLoad("/nonexistent/zlcore/file_cache/test"));
 }
 
-test "FileCache maps a file once and reuses the same entry" {
+test "file_cache: FileCache maps a file once and reuses the same entry" {
     const allocator = std.testing.allocator;
 
     var path_buf: [128]u8 = undefined;
@@ -153,7 +153,7 @@ test "FileCache maps a file once and reuses the same entry" {
     try std.testing.expectEqual(first, second);
 }
 
-test "FileCache supports 0-byte empty files without mmap failure" {
+test "file_cache: FileCache supports 0-byte empty files without mmap failure" {
     const allocator = std.testing.allocator;
 
     var path_buf: [128]u8 = undefined;

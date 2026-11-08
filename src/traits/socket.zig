@@ -348,11 +348,11 @@ const DriftedProbe = struct {
     }
 };
 
-test "isSocketApi accepts a signature-correct implementation" {
+test "socket: isSocketApi accepts a signature-correct implementation" {
     try std.testing.expect(isSocketApi(ContractProbe));
 }
 
-test "isSocketApi rejects parameter type drift" {
+test "socket: isSocketApi rejects parameter type drift" {
     try std.testing.expect(!isSocketApi(DriftedProbe));
     try std.testing.expect(!isSocketApi(struct {}));
 }
@@ -368,8 +368,7 @@ test "isSocketApi rejects parameter type drift" {
 
 const testing = std.testing;
 
-test "SocketEvent.typ uses zabi.EventType (v1 ABI single source of truth)" {
-    // 验证 SocketEvent.typ 可以承载 7 种 zabi.EventType 事件
+test "socket: SocketEvent.typ uses zabi.EventType (v1 ABI single source of truth)" { // 验证 SocketEvent.typ 可以承载 7 种 zabi.EventType 事件
     // 因为 SocketEvent.typ = zabi.EventType（直接复用），值和名字天然一致
     const events = [_]zabi.EventType{
         .accept_ready, .recv_ready, .send_ready, .closed, .err, .connected, .udp_recv_ready,
@@ -380,7 +379,7 @@ test "SocketEvent.typ uses zabi.EventType (v1 ABI single source of truth)" {
     try testing.expectEqual(@as(c_int, 7), @intFromEnum(events[6]));
 }
 
-test "SocketEvent has data and data_len fields (v1 ABI parity)" {
+test "socket: SocketEvent has data and data_len fields (v1 ABI parity)" {
     const e: SocketEvent = .{
         .typ = .recv_ready,
         .conn_id = 42,
@@ -391,25 +390,25 @@ test "SocketEvent has data and data_len fields (v1 ABI parity)" {
     try testing.expectEqualStrings("hello", e.data.?[0..e.data_len]);
 }
 
-test "SocketEvent data defaults to null/0 (non-data events)" {
+test "socket: SocketEvent data defaults to null/0 (non-data events)" {
     const e: SocketEvent = .{ .typ = .accept_ready, .listener_id = 7 };
     try testing.expectEqual(@as(usize, 0), e.data_len);
     try testing.expectEqual(@as(?[]const u8, null), e.data);
 }
 
-test "SocketEvent accept_ready carries listener_id" {
+test "socket: SocketEvent accept_ready carries listener_id" {
     const e: SocketEvent = .{ .typ = .accept_ready, .listener_id = 0xABCD };
     try testing.expectEqual(zabi.EventType.accept_ready, e.typ);
     try testing.expectEqual(@as(?u64, 0xABCD), e.listener_id);
 }
 
-test "SocketEvent non-accept carries conn_id" {
+test "socket: SocketEvent non-accept carries conn_id" {
     const e: SocketEvent = .{ .typ = .recv_ready, .conn_id = 0x1234 };
     try testing.expectEqual(zabi.EventType.recv_ready, e.typ);
     try testing.expectEqual(@as(?u64, 0x1234), e.conn_id);
 }
 
-test "SocketEvent field set matches v1 ABI contract" {
+test "socket: SocketEvent field set matches v1 ABI contract" {
     const e: SocketEvent = .{
         .typ = .connected,
         .conn_id = 1,
@@ -428,7 +427,7 @@ test "SocketEvent field set matches v1 ABI contract" {
 // ============================================================================
 
 // 任何 reapOn 产出的事件都必须能通过 7 种事件类型的 SocketEvent 构造
-test "SocketEvent all 7 variants are constructible (control-plane contract)" {
+test "socket: SocketEvent all 7 variants are constructible (control-plane contract)" {
     const cases = [_]SocketEvent{
         .{ .typ = .accept_ready, .listener_id = 1, .data = null, .data_len = 0 },
         .{ .typ = .recv_ready, .conn_id = 2, .data = "x", .data_len = 1 },
@@ -465,7 +464,7 @@ test "SocketEvent invariant: null data implies zero data_len" {
 // HandleCodec 编解码测试
 // ============================================================================
 
-test "HandleCodec round-trip posix fd" {
+test "socket: HandleCodec round-trip posix fd" {
     const fds = [_]i32{ 0, 1, 2, 42, 65535, 1_000_000 };
     for (fds) |fd| {
         const h = HandleCodec.encodePosixFd(fd);
@@ -475,7 +474,7 @@ test "HandleCodec round-trip posix fd" {
     }
 }
 
-test "HandleCodec backward compatible with raw posix fd" {
+test "socket: HandleCodec backward compatible with raw posix fd" {
     const raw_fd: Handle = 128;
     const decoded = HandleCodec.decodePosixFd(raw_fd);
     try testing.expectEqual(@as(?i32, 128), decoded);
@@ -488,13 +487,13 @@ test "HandleCodec backward compatible with raw posix fd" {
     try testing.expectEqual(@as(?i32, 128), HandleCodec.decodeExplicitPosixFd(tagged));
 }
 
-test "HandleCodec rejects invalid handle" {
+test "socket: HandleCodec rejects invalid handle" {
     const h: Handle = 0;
     try testing.expect(!HandleCodec.isValid(h));
     try testing.expectEqual(@as(?i32, null), HandleCodec.decodePosixFd(h));
 }
 
-test "BufferView zero-copy detection" {
+test "socket: BufferView zero-copy detection" {
     var dummy: u8 = 0;
     var bv_zc = BufferView{ .data = "hello", .lease_handle = &dummy };
     try testing.expect(bv_zc.isZeroCopy());

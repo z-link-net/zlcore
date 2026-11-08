@@ -8,6 +8,7 @@
 // 相比原互斥锁实现，消除了锁竞争，提升多线程提交性能
 const std = @import("std");
 const traits = @import("../../traits/task_pool.zig");
+const swallowed = @import("../../utils/swallowed.zig");
 
 // 默认任务池，使用 lock-free MPSC 有界环形队列
 pub const DefaultTaskPool = struct {
@@ -157,7 +158,7 @@ pub const DefaultTaskPool = struct {
 
 const testing = std.testing;
 
-test "DefaultTaskPool submit/steal basic" {
+test "default_task_pool: DefaultTaskPool submit/steal basic" {
     var pool = try DefaultTaskPool.init(testing.allocator, 16);
     defer pool.deinit();
 
@@ -173,7 +174,7 @@ test "DefaultTaskPool submit/steal basic" {
     try testing.expectEqual(@as(usize, 0), pool.getPendingCount());
 }
 
-test "DefaultTaskPool steal from empty returns null" {
+test "default_task_pool: DefaultTaskPool steal from empty returns null" {
     var pool = try DefaultTaskPool.init(testing.allocator, 16);
     defer pool.deinit();
 
@@ -181,7 +182,7 @@ test "DefaultTaskPool steal from empty returns null" {
     try testing.expectEqual(@as(usize, 0), pool.getPendingCount());
 }
 
-test "DefaultTaskPool queue full returns error" {
+test "default_task_pool: DefaultTaskPool queue full returns error" {
     var pool = try DefaultTaskPool.init(testing.allocator, 4);
     defer pool.deinit();
 
@@ -199,7 +200,7 @@ test "DefaultTaskPool queue full returns error" {
     try testing.expectError(error.QueueFull, pool.submit(.{ .id = 5, .data = data[0..], .callback = cb }));
 }
 
-test "DefaultTaskPool FIFO order" {
+test "default_task_pool: DefaultTaskPool FIFO order" {
     var pool = try DefaultTaskPool.init(testing.allocator, 16);
     defer pool.deinit();
 
@@ -219,7 +220,7 @@ test "DefaultTaskPool FIFO order" {
     try testing.expect(pool.steal() == null);
 }
 
-test "DefaultTaskPool concurrent submit single steal" {
+test "default_task_pool: DefaultTaskPool concurrent submit single steal" {
     var pool = try DefaultTaskPool.init(testing.allocator, 1024);
     defer pool.deinit();
 
@@ -242,7 +243,9 @@ test "DefaultTaskPool concurrent submit single steal" {
                         .id = @as(u64, thread_id) * 1000 + i,
                         .data = data[0..],
                         .callback = cb,
-                    }) catch {};
+                    }) catch {
+                        swallowed.note(.task_submit);
+                    };
                 }
             }
         }.run, .{ pool, ti });

@@ -2,6 +2,7 @@
 // 每个 Worker 拥有独立的日志队列，避免锁竞争；日志线程轮询所有队列并输出
 const std = @import("std");
 const ring = @import("ring_buffer.zig");
+const swallowed = @import("swallowed.zig");
 
 // 日志消息结构体，包含日志级别、CPU ID、消息内容和长度
 pub const LogMessage = struct {
@@ -75,21 +76,29 @@ pub const LoggerManager = struct {
             var had_work = false;
             for (self.queues) |*q| {
                 while (q.pop()) |log| {
-                    // 日志写入失败无法恢复（stdout 关闭/EPIPE），保持吞错避免
+                    // 日志写入失败无法恢复（stdout 关闭/EPIPE），计数后吞错避免
                     // 日志线程自身崩溃；调用方可通过 stop_flag 判定存活。
-                    emit(out, log) catch {};
+                    emit(out, log) catch {
+                        swallowed.note(.log_write);
+                    };
                     had_work = true;
                 }
             }
-            if (!had_work) io.sleep(.fromMilliseconds(1), .awake) catch {};
+            if (!had_work) io.sleep(.fromMilliseconds(1), .awake) catch {
+                swallowed.note(.sleep);
+            };
         }
         // 退出前把剩余日志清空
         for (self.queues) |*q| {
             while (q.pop()) |log| {
-                emit(out, log) catch {};
+                emit(out, log) catch {
+                    swallowed.note(.log_write);
+                };
             }
         }
-        out.flush() catch {};
+        out.flush() catch {
+            swallowed.note(.log_write);
+        };
     }
 
     fn emit(out: *std.Io.Writer, log: LogMessage) !void {
@@ -102,7 +111,7 @@ pub const LoggerManager = struct {
     }
 };
 
-test "LoggerManager push is bounds-safe and run() stays semantically analyzable" {
+test "logger_thread: LoggerManager push is bounds-safe and run() stays semantically analyzable" {
     const allocator = std.testing.allocator;
     const mgr = try LoggerManager.init(allocator, 2);
     defer mgr.deinit();

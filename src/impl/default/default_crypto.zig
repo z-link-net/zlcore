@@ -354,7 +354,7 @@ const struct_impls = struct {
 };
 
 // 单元测试：验证 DefaultCrypto 的各项加密操作
-test "DefaultCrypto basic operations" {
+test "default_crypto: DefaultCrypto basic operations" {
     const allocator = std.testing.allocator;
     var dc = try DefaultCrypto.create(allocator);
     defer dc.destroy();

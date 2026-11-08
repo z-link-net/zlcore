@@ -76,7 +76,7 @@ pub fn TcpConnPool(comptime T: type) type {
     };
 }
 
-test "TcpConnPool acquire/release round-trip rejects duplicate release" {
+test "conn_pool: TcpConnPool acquire/release round-trip rejects duplicate release" {
     const allocator = std.testing.allocator;
     var pool = try TcpConnPool(u32).init(allocator, 2);
     defer pool.deinit(allocator);

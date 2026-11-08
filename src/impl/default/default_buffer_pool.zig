@@ -180,7 +180,7 @@ pub const DefaultBufferPool = struct {
 
 const testing = std.testing;
 
-test "DefaultBufferPool acquire/release basic" {
+test "default_buffer_pool: DefaultBufferPool acquire/release basic" {
     var pool = try DefaultBufferPool.init(testing.allocator, 64, 4);
     defer pool.deinit();
 
@@ -195,7 +195,7 @@ test "DefaultBufferPool acquire/release basic" {
     pool.release(buf2);
 }
 
-test "DefaultBufferPool exhaust returns null" {
+test "default_buffer_pool: DefaultBufferPool exhaust returns null" {
     var pool = try DefaultBufferPool.init(testing.allocator, 64, 2);
     defer pool.deinit();
 
@@ -208,7 +208,7 @@ test "DefaultBufferPool exhaust returns null" {
     pool.release(buf2);
 }
 
-test "DefaultBufferPool release ignores external buffers" {
+test "default_buffer_pool: DefaultBufferPool release ignores external buffers" {
     var pool = try DefaultBufferPool.init(testing.allocator, 64, 4);
     defer pool.deinit();
 
@@ -218,7 +218,7 @@ test "DefaultBufferPool release ignores external buffers" {
     try testing.expectEqual(before, pool.free_top.load(.monotonic));
 }
 
-test "DefaultBufferPool getStats reports correct hit rate" {
+test "default_buffer_pool: DefaultBufferPool getStats reports correct hit rate" {
     var pool = try DefaultBufferPool.init(testing.allocator, 64, 2);
     defer pool.deinit();
 
@@ -236,7 +236,7 @@ test "DefaultBufferPool getStats reports correct hit rate" {
     try testing.expect(stats.hit_rate > 0.0);
 }
 
-test "DefaultBufferPool concurrent acquire/release" {
+test "default_buffer_pool: DefaultBufferPool concurrent acquire/release" {
     var pool = try DefaultBufferPool.init(testing.allocator, 128, 256);
     defer pool.deinit();
 

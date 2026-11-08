@@ -22,7 +22,7 @@ pub fn CacheAligned(comptime T: type) type {
     };
 }
 
-test "CacheAligned pads to a full cache line and keeps cache-line alignment" {
+test "cache_align: CacheAligned pads to a full cache line and keeps cache-line alignment" {
     const Small = CacheAligned(u64);
     try std.testing.expectEqual(@as(usize, CACHE_LINE_SIZE), @sizeOf(Small));
     // 关键断言：仅 padding 不够，必须显式对齐才能避免数组元素伪共享

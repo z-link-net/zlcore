@@ -1,5 +1,6 @@
 // 自旋互斥锁，基于 std.atomic.Mutex 实现忙等待加锁。
 const std = @import("std");
+const swallowed = @import("swallowed.zig");
 
 // Short critical sections dominate the IPC path. sched_yield() causes an
 // expensive context switch on every collision, so use the CPU pause hint while
@@ -20,7 +21,9 @@ pub const Mutex = struct {
                 spins += 1;
                 std.atomic.spinLoopHint();
             } else {
-                std.Thread.yield() catch {};
+                std.Thread.yield() catch {
+                    swallowed.note(.thread_yield);
+                };
                 spins = 0;
             }
         }

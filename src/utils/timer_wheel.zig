@@ -140,7 +140,7 @@ pub const TimerWheel = struct {
     }
 };
 
-test "zlcore timer wheel basic" {
+test "timer_wheel: zlcore timer wheel basic" {
     var wheel = TimerWheel.init(0);
     var count: usize = 0;
 
@@ -166,7 +166,7 @@ test "zlcore timer wheel basic" {
     try std.testing.expect(!node.isRegistered());
 }
 
-test "zlcore timer wheel remove before fire" {
+test "timer_wheel: zlcore timer wheel remove before fire" {
     var wheel = TimerWheel.init(100);
     var count: usize = 0;
 

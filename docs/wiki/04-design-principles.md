@@ -63,6 +63,8 @@ data race；确需无锁读取必须使用原子类型并在注释中说明内�
 
 ## 6. 错误处理哲学：fail-closed + 可观测吞错
 
+> 通用错误处理与日志写法见跨仓基线 [docs/coding-conventions.md](../../../docs/coding-conventions.md)；本节只保留 zlcore 的 fail-closed/吞错留痕约束。
+
 - **fail-closed**：状态不确定时拒绝而不是放行——IPC 在途槽位冲突直接
   `NotConnected`；证书 `cert_file`/`key_file` 缺一即 `MissingCertFile`/`MissingKeyFile`，
   绝不静默回退内置证书；批量发送无法表达部分写时返回 `error.MessageTooBig`。

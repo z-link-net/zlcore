@@ -289,7 +289,7 @@ fn drainRxRingForWorkerWithAllocators(caller_worker_id: ?u16, rx_allocator: std.
     return count;
 }
 
-test "RX queue OOM preserves prefix and rejects later descriptors" {
+test "event_queue: RX queue OOM preserves prefix and rejects later descriptors" {
     const testing = std.testing;
     var c = conn.Connection{
         .conn_id = 12,
@@ -330,7 +330,7 @@ test "RX queue OOM preserves prefix and rejects later descriptors" {
     try testing.expectEqual(@as(usize, 2), release_count);
 }
 
-test "ERR allocation fallback has one slot per live connection without a fixed queue limit" {
+test "event_queue: ERR allocation fallback has one slot per live connection without a fixed queue limit" {
     worker_epoll.initTestWorkers();
     var connections: [130]conn.Connection = undefined;
     var inserted: usize = 0;
@@ -363,7 +363,7 @@ test "ERR allocation fallback has one slot per live connection without a fixed q
     try std.testing.expect(dequeueLocalEvent(0) == null);
 }
 
-test "real SHM ring drain returns rejected OOM descriptors exactly once" {
+test "event_queue: real SHM ring drain returns rejected OOM descriptors exactly once" {
     const testing = std.testing;
     const path = "/dev/shm/zlcore_rx_oom_ring_test";
     var pool = try zabi.shm_pool.ShmPool.createOrOpen(path, 8, 64, 16, true);
@@ -426,7 +426,7 @@ test "real SHM ring drain returns rejected OOM descriptors exactly once" {
 
 // ==== P1-4 盲区确定性单测（2026-10-27 第二轮评估）====
 
-test "local event queue round-trips FIFO and resets cursor after full drain" {
+test "event_queue: local event queue round-trips FIFO and resets cursor after full drain" {
     const testing = std.testing;
     const w: u16 = 0;
     const actual = runtime.getActualWorkerId(w);

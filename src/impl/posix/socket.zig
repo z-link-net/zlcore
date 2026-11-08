@@ -186,7 +186,9 @@ fn getRegistry() *Registry {
             switch (old_val) {
                 .initialized => return &global_registry.?,
                 .initializing => {
-                    std.Thread.yield() catch {};
+                    std.Thread.yield() catch {
+                        swallowed.note(.thread_yield);
+                    };
                 },
                 else => unreachable,
             }
@@ -1007,7 +1009,9 @@ pub fn rearm(conn_id: u64) void {
         .events = std.os.linux.EPOLL.IN | std.os.linux.EPOLL.OUT | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.ET,
         .data = connEventData(fd),
     };
-    sys_epoll_ctl(tl_epoll_fd, std.os.linux.EPOLL.CTL_MOD, fd, &ev) catch {};
+    sys_epoll_ctl(tl_epoll_fd, std.os.linux.EPOLL.CTL_MOD, fd, &ev) catch {
+        swallowed.note(.epoll_update);
+    };
 }
 
 // 轻量驱动：posix_socket 模式下无专用引擎，直接回退到 waitOn(0)
@@ -1255,7 +1259,7 @@ test {
     _ = @import("socket_test.zig");
 }
 
-test "epoll data tag round-trips fd and listener identity" {
+test "socket: epoll data tag round-trips fd and listener identity" {
     const l_ev = std.os.linux.epoll_event{ .events = 0, .data = listenerEventData(42) };
     try std.testing.expect(eventIsListener(&l_ev));
     try std.testing.expectEqual(@as(std.posix.fd_t, 42), eventFd(&l_ev));
@@ -1270,7 +1274,7 @@ test "epoll data tag round-trips fd and listener identity" {
     try std.testing.expectEqual(@as(std.posix.fd_t, 0x7fffffff), eventFd(&hi));
 }
 
-test "waitOn polls registered listener with no accepted connections and honors timeout" {
+test "socket: waitOn polls registered listener with no accepted connections and honors timeout" {
     const t = std.testing;
     const epfd = try sys_epoll_create1(std.os.linux.EPOLL.CLOEXEC);
     defer sys_close(epfd);

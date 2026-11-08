@@ -667,8 +667,7 @@ pub const MlKem768 = struct {
 // 单元测试
 // ============================================================================
 
-test "SM3 hash empty string (GB/T 32905-2016)" {
-    // GB/T 32905-2016 标准测试向量
+test "sm_crypto: SM3 hash empty string (GB/T 32905-2016)" { // GB/T 32905-2016 标准测试向量
     // SM3("") = 1ab21d8355cfa17f8e61194831e81a8f22bec8c728fefb747ed035eb5082aa2b
     const expected_empty = [32]u8{
         0x1a, 0xb2, 0x1d, 0x83, 0x55, 0xcf, 0xa1, 0x7f,
@@ -681,8 +680,7 @@ test "SM3 hash empty string (GB/T 32905-2016)" {
     try std.testing.expectEqualSlices(u8, &expected_empty, &out);
 }
 
-test "SM3 hash 'abc' (GB/T 32905-2016)" {
-    // GB/T 32905-2016 标准测试向量
+test "sm_crypto: SM3 hash 'abc' (GB/T 32905-2016)" { // GB/T 32905-2016 标准测试向量
     // SM3("abc") = 66c7f0f462eeedd9d1f2d46bdc10e4e24167c4875cf2f7a2297da02b8f4ba8e0
     const expected_abc = [32]u8{
         0x66, 0xc7, 0xf0, 0xf4, 0x62, 0xee, 0xed, 0xd9,
@@ -695,7 +693,7 @@ test "SM3 hash 'abc' (GB/T 32905-2016)" {
     try std.testing.expectEqualSlices(u8, &expected_abc, &out);
 }
 
-test "SM4 block encrypt/decrypt roundtrip" {
+test "sm_crypto: SM4 block encrypt/decrypt roundtrip" {
     const key = [16]u8{ 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10 };
     const pt = [16]u8{ 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10 };
 
@@ -710,8 +708,7 @@ test "SM4 block encrypt/decrypt roundtrip" {
     try std.testing.expectEqualSlices(u8, &pt, &decrypted);
 }
 
-test "SM4 GB/T 33009-2016 standard test vector" {
-    // GB/T 33009-2016 标准测试向量（经 GmSSL 交叉验证）
+test "sm_crypto: SM4 GB/T 33009-2016 standard test vector" { // GB/T 33009-2016 标准测试向量（经 GmSSL 交叉验证）
     // Key:        01234567 89ABCDEF FEDCBA98 76543210
     // Plaintext:  01234567 89ABCDEF FEDCBA98 76543210
     // Ciphertext: 681EDF34 D206965E 86B3E94F 536E4246
@@ -731,8 +728,7 @@ test "SM4 GB/T 33009-2016 standard test vector" {
     try std.testing.expectEqualSlices(u8, &pt, &decrypted);
 }
 
-test "SM4 SBOX is a valid permutation of 0-255" {
-    // SBOX 必须是 0-255 的双射排列（GB/T 33009-2016 规范要求）
+test "sm_crypto: SM4 SBOX is a valid permutation of 0-255" { // SBOX 必须是 0-255 的双射排列（GB/T 33009-2016 规范要求）
     var seen = [_]bool{false} ** 256;
     for (SBOX) |val| {
         try std.testing.expect(!seen[val]); // 不应有重复值
@@ -744,7 +740,7 @@ test "SM4 SBOX is a valid permutation of 0-255" {
     }
 }
 
-test "SM4-GCM encrypt/decrypt roundtrip" {
+test "sm_crypto: SM4-GCM encrypt/decrypt roundtrip" {
     const key = [_]u8{0xAA} ** 16;
     const nonce = [_]u8{0xBB} ** 12;
     const plaintext = "Hello SM4-GCM TLS 1.3!";
@@ -760,7 +756,7 @@ test "SM4-GCM encrypt/decrypt roundtrip" {
     try std.testing.expectEqualStrings(plaintext, pt_buf[0..pt_len]);
 }
 
-test "SM3-HKDF extract and expand" {
+test "sm_crypto: SM3-HKDF extract and expand" {
     const salt = [_]u8{0} ** 32;
     const ikm = [_]u8{0x42} ** 32;
     const prk = sm3HkdfExtract(&salt, &ikm);
@@ -778,7 +774,7 @@ test "SM3-HKDF extract and expand" {
     try std.testing.expect(has_nonzero);
 }
 
-test "SM3-HKDF-Expand-Label" {
+test "sm_crypto: SM3-HKDF-Expand-Label" {
     const secret = [_]u8{0x55} ** 32;
     const derived = sm3HkdfExpandLabel(&secret, "derived", &.{}, 32);
 

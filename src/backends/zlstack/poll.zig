@@ -375,8 +375,7 @@ fn reapOnBatchFfiFallback(worker_id: u16, out: []SocketEvent, count_in: usize) u
     return count;
 }
 
-test "poll public entry points keep their signatures" {
-    // 仅做类型层校验：函数体引用了 daemon 侧导出的符号，测试二进制不链接
+test "poll: poll public entry points keep their signatures" { // 仅做类型层校验：函数体引用了 daemon 侧导出的符号，测试二进制不链接
     // 这些符号，取地址会在链接期失败，因此这里只用 @TypeOf 守卫声明漂移。
     _ = @TypeOf(waitOn);
     _ = @TypeOf(driveOnce);
@@ -388,7 +387,7 @@ test "poll public entry points keep their signatures" {
 
 // ==== P1-4 盲区确定性单测（2026-10-27 第二轮评估）====
 
-test "hasControlPlaneWork blocks busy-skip for every pending source" {
+test "poll: hasControlPlaneWork blocks busy-skip for every pending source" {
     const testing = std.testing;
     // 干净基线：可计数源清零、环引用摘除（其他测试的 global 保存/恢复机制保证无残留）。
     const saved_ctrl = shm.g_control_shm;

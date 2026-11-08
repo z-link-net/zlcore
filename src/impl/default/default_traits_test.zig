@@ -42,7 +42,7 @@ const WatchProbe = struct {
     }
 };
 
-test "DefaultConfig stores, overwrites and releases values through the trait" {
+test "default_traits: DefaultConfig stores, overwrites and releases values through the trait" {
     var cfg = DefaultConfig.init(testing.allocator);
     defer cfg.deinit();
 
@@ -76,7 +76,7 @@ test "DefaultConfig stores, overwrites and releases values through the trait" {
     try testing.expectEqual(@as(i64, 1), c.getInt("runtime.worker_count", 1));
 }
 
-test "DefaultConfig notifies watchers only for the matching key" {
+test "default_traits: DefaultConfig notifies watchers only for the matching key" {
     var cfg = DefaultConfig.init(testing.allocator);
     defer cfg.deinit();
 
@@ -92,8 +92,7 @@ test "DefaultConfig notifies watchers only for the matching key" {
     try testing.expectEqual(@as(usize, 1), probe.hits);
 }
 
-test "DefaultConfig load/save/reload are explicit no-ops" {
-    // 默认实现只做内存 KV，不做文件 IO：接口可调用但不会读写磁盘，
+test "default_traits: DefaultConfig load/save/reload are explicit no-ops" { // 默认实现只做内存 KV，不做文件 IO：接口可调用但不会读写磁盘，
     // 也不会因为路径不存在而失败。上层需要持久化时应替换 Config 实现。
     var cfg = DefaultConfig.init(testing.allocator);
     defer cfg.deinit();
@@ -109,7 +108,7 @@ test "DefaultConfig load/save/reload are explicit no-ops" {
 // DefaultLogger
 // ---------------------------------------------------------------------------
 
-test "DefaultLogger filters by level and exposes setLevel" {
+test "default_traits: DefaultLogger filters by level and exposes setLevel" {
     var logger: DefaultLogger = .{};
     var l = logger.logger();
 
@@ -131,7 +130,7 @@ test "DefaultLogger filters by level and exposes setLevel" {
 // DefaultResourceLimit
 // ---------------------------------------------------------------------------
 
-test "DefaultResourceLimit setters persist and checks stay permissive" {
+test "default_traits: DefaultResourceLimit setters persist and checks stay permissive" {
     var limit = DefaultResourceLimit{};
     var r = limit.resourceLimit();
 
@@ -188,7 +187,7 @@ const TestSource = struct {
     }
 };
 
-test "DefaultMetrics accumulates counters/gauges and snapshots them" {
+test "default_traits: DefaultMetrics accumulates counters/gauges and snapshots them" {
     var m = DefaultMetrics.init(testing.allocator);
     defer m.deinit();
 
@@ -214,7 +213,7 @@ test "DefaultMetrics accumulates counters/gauges and snapshots them" {
     try testing.expectEqual(@as(f64, -7), sampleValue(snap, "inflight_conns").?);
 }
 
-test "DefaultMetrics StatsCollector drains registered sources into the snapshot" {
+test "default_traits: DefaultMetrics StatsCollector drains registered sources into the snapshot" {
     var m = DefaultMetrics.init(testing.allocator);
     defer m.deinit();
 
@@ -237,7 +236,7 @@ test "DefaultMetrics StatsCollector drains registered sources into the snapshot"
 // DefaultEventLoop
 // ---------------------------------------------------------------------------
 
-test "DefaultEventLoop forwards init/wait/reap/post through the trait" {
+test "default_traits: DefaultEventLoop forwards init/wait/reap/post through the trait" {
     var el = try DefaultEventLoop.init(3);
     var ev = el.eventLoop();
 
@@ -266,7 +265,7 @@ test "DefaultEventLoop forwards init/wait/reap/post through the trait" {
 // DefaultRuntime / DefaultWorker 装配链
 // ---------------------------------------------------------------------------
 
-test "DefaultRuntime builder wires config, workers, event loop, pools" {
+test "default_traits: DefaultRuntime builder wires config, workers, event loop, pools" {
     var cfg = DefaultConfig.init(testing.allocator);
     defer cfg.deinit();
     try cfg.set(config_traits.Config.keys.worker_count, "2");

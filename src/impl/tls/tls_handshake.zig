@@ -1017,14 +1017,14 @@ fn constantTimeEql(a: []const u8, b: []const u8) bool {
     return diff == 0;
 }
 
-test "constantTimeEql matches semantics of mem.eql" {
+test "tls_handshake: constantTimeEql matches semantics of mem.eql" {
     try std.testing.expect(constantTimeEql("abcd", "abcd"));
     try std.testing.expect(!constantTimeEql("abcd", "abce"));
     try std.testing.expect(!constantTimeEql("abcd", "abc"));
     try std.testing.expect(constantTimeEql("", ""));
 }
 
-test "tls 1.3 process client hello and build server hello response" {
+test "tls_handshake: tls 1.3 process client hello and build server hello response" {
     const testing = std.testing;
 
     // 构造测试 ClientHello 消息
@@ -1117,8 +1117,7 @@ test "tls 1.3 process client hello and build server hello response" {
     try testing.expect(!allZeros(&keys.app_rx_key));
 }
 
-test "TLS 1.3 ALPN negotiation h2 and http/1.1" {
-    // 构造带 ALPN 扩展 (h2 + http/1.1) 的 ClientHello
+test "tls_handshake: TLS 1.3 ALPN negotiation h2 and http/1.1" { // 构造带 ALPN 扩展 (h2 + http/1.1) 的 ClientHello
     var ch_buf: [512]u8 = undefined;
     ch_buf[0] = 0x01; // ClientHello
     ch_buf[4] = 0x03; // legacy_version TLS 1.2
@@ -1184,8 +1183,7 @@ test "TLS 1.3 ALPN negotiation h2 and http/1.1" {
     try std.testing.expect(resp_len > 0);
 }
 
-test "TLS 1.3 Post-Quantum Cryptography (ML-KEM-768 + X25519 hybrid) handshake and key derivation" {
-    // 该用例依赖显式构建选项 -Denable_tls_test_stub=true 开启的简化握手/无 AAD 记录桩；
+test "tls_handshake: TLS 1.3 Post-Quantum Cryptography (ML-KEM-768 + X25519 hybrid) handshake and key derivation" { // 该用例依赖显式构建选项 -Denable_tls_test_stub=true 开启的简化握手/无 AAD 记录桩；
     // 默认（fail-closed）下按设计返回 InvalidHandshake/InvalidOffset，故未开启时显式跳过。
     if (comptime !@import("build_options").enable_tls_test_stub) return error.SkipZigTest;
 
@@ -1307,7 +1305,7 @@ test "TLS 1.3 Post-Quantum Cryptography (ML-KEM-768 + X25519 hybrid) handshake a
     try testing.expectEqualStrings(test_payload, decrypted);
 }
 
-test "TLS 1.3 0x1302 (AES-256-GCM-SHA384) derives SHA-384 material and 48-byte Finished" {
+test "tls_handshake: TLS 1.3 0x1302 (AES-256-GCM-SHA384) derives SHA-384 material and 48-byte Finished" {
     const testing = std.testing;
 
     // ClientHello: 唯一套件 0x1302 + X25519 key_share
@@ -1387,7 +1385,7 @@ test "TLS 1.3 0x1302 (AES-256-GCM-SHA384) derives SHA-384 material and 48-byte F
     try testing.expectEqual(@as(usize, 48), fin_len);
 }
 
-test "TLS 1.3 client hello without any supported cipher suite fails closed" {
+test "tls_handshake: TLS 1.3 client hello without any supported cipher suite fails closed" {
     const testing = std.testing;
 
     var ch_buf: [128]u8 = undefined;

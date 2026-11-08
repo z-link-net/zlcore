@@ -1,6 +1,7 @@
 // 无锁单生产者单消费者（SPSC）环形缓冲区，基于原子操作实现高性能无等待并发
 // 容量必须为 2 的幂，利用位运算替代取模，读写指针分别对齐到缓存行以避免伪共享
 const std = @import("std");
+const swallowed = @import("swallowed.zig");
 
 /// 高性能无锁无 CAS 的单生产单消费环形缓冲区 (Utils)
 pub fn SpscRing(comptime T: type, comptime capacity: usize) type {
@@ -87,7 +88,7 @@ pub fn SpscRing(comptime T: type, comptime capacity: usize) type {
     };
 }
 
-test "SpscRing keeps FIFO order, rejects overflow and wraps around" {
+test "ring_buffer: SpscRing keeps FIFO order, rejects overflow and wraps around" {
     const testing = std.testing;
     var ring = SpscRing(u32, 4).init();
 
@@ -114,7 +115,7 @@ test "SpscRing keeps FIFO order, rejects overflow and wraps around" {
     try testing.expectEqual(@as(usize, 0), ring.count());
 }
 
-test "SpscRing batch push/pop preserves FIFO order" {
+test "ring_buffer: SpscRing batch push/pop preserves FIFO order" {
     const testing = std.testing;
     var ring = SpscRing(u32, 8).init();
 
@@ -148,7 +149,7 @@ test "SpscRing batch push/pop preserves FIFO order" {
     try testing.expectEqual(@as(usize, 5), ring.count());
 }
 
-test "SpscRing producer/consumer threads observe every element in order" {
+test "ring_buffer: SpscRing producer/consumer threads observe every element in order" {
     const testing = std.testing;
     const total: u64 = 50_000;
     const Ring = SpscRing(u64, 1024);
@@ -157,7 +158,9 @@ test "SpscRing producer/consumer threads observe every element in order" {
         fn run(r: *Ring) void {
             var i: u64 = 0;
             while (i < total) : (i += 1) {
-                while (!r.push(i)) std.Thread.yield() catch {};
+                while (!r.push(i)) std.Thread.yield() catch {
+                    swallowed.note(.thread_yield);
+                };
             }
         }
     };
@@ -172,13 +175,15 @@ test "SpscRing producer/consumer threads observe every element in order" {
             try testing.expectEqual(next, v);
             next += 1;
         } else {
-            std.Thread.yield() catch {};
+            std.Thread.yield() catch {
+                swallowed.note(.thread_yield);
+            };
         }
     }
     try testing.expectEqual(@as(usize, 0), ring.count());
 }
 
-test "SpscRing batch push/pop handles pointer wrapping near usize.max" {
+test "ring_buffer: SpscRing batch push/pop handles pointer wrapping near usize.max" {
     const testing = std.testing;
     var ring = SpscRing(u32, 4).init();
 

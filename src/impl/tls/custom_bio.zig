@@ -103,7 +103,7 @@ pub const ZeroCopyOutputBio = struct {
     }
 };
 
-test "zerocopy bio read and write" {
+test "custom_bio: zerocopy bio read and write" {
     const raw_data = "Hello ZLStack TLS Engine!";
     var input_bio = ZeroCopyInputBio.init(raw_data);
 

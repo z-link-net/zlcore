@@ -69,7 +69,7 @@ pub const Event = struct {
 /// 事件类型直接对齐 zabi.EventType（v1 ABI 唯一真相源）
 pub const EventType = zabi.EventType;
 
-test "EventLoop.EventType aligns with zabi.EventType" {
+test "event_loop: EventLoop.EventType aligns with zabi.EventType" {
     const testing = std.testing;
     try testing.expectEqual(zabi.EventType.accept_ready, EventType.accept_ready);
     try testing.expectEqual(zabi.EventType.recv_ready, EventType.recv_ready);

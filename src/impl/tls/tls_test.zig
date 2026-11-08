@@ -8,8 +8,7 @@ const custom_bio = @import("custom_bio.zig");
 const sw_engine = @import("sw_engine.zig");
 const zabi = @import("zlstack_abi");
 
-test "custom memory bio end-to-end flow" {
-    // 模拟网卡进来的 32 字节数据
+test "tls: custom memory bio end-to-end flow" { // 模拟网卡进来的 32 字节数据
     const raw_pkt = "TLS13_RECORD_DATA_1234567890ABC";
     var in_bio = custom_bio.ZeroCopyInputBio.init(raw_pkt);
 
@@ -26,8 +25,7 @@ test "custom memory bio end-to-end flow" {
     try testing.expectEqualStrings("TLS13", out_bio.getCommitted());
 }
 
-test "software tls engine to abi hardware offload handshake bridge" {
-    // 该用例依赖显式构建选项 -Denable_tls_test_stub=true 开启的简化握手/无 AAD 记录桩；
+test "tls: software tls engine to abi hardware offload handshake bridge" { // 该用例依赖显式构建选项 -Denable_tls_test_stub=true 开启的简化握手/无 AAD 记录桩；
     // 默认（fail-closed）下按设计返回 InvalidHandshake/InvalidOffset，故未开启时显式跳过。
     if (comptime !@import("build_options").enable_tls_test_stub) return error.SkipZigTest;
 
@@ -63,7 +61,7 @@ test "software tls engine to abi hardware offload handshake bridge" {
     try testing.expectEqual(@as(usize, 0), read_bytes);
 }
 
-test "tls 1.3 full rfc8446 server handshake and encrypted data flow" {
+test "tls: tls 1.3 full rfc8446 server handshake and encrypted data flow" {
     const tls_handshake = @import("tls_handshake.zig");
     const tls_record = @import("tls_record.zig");
     const crypto = std.crypto;
@@ -329,7 +327,7 @@ test "tls 1.3 full rfc8446 server handshake and encrypted data flow" {
 }
 
 // P3-15: TLS 0x1302 (AES-256-GCM-SHA384) 套件加解密往返测试
-test "tls 0x1302 aes-256-gcm-sha384 encrypt/decrypt roundtrip" {
+test "tls: tls 0x1302 aes-256-gcm-sha384 encrypt/decrypt roundtrip" {
     const tls_record = @import("tls_record.zig");
 
     // AES-256-GCM 需要 32 字节密钥

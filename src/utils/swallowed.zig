@@ -25,9 +25,19 @@ pub const Site = enum(u8) {
     epoll_register,
     /// CSPRNG 失败（安全相关，必须告警）。
     crypto_random,
+    /// 线程让出失败；仅用于避免裸 catch，不影响重试。
+    thread_yield,
+    /// 异步日志写入/flush 失败（stdout 关闭、EPIPE 等）。
+    log_write,
+    /// 任务池提交失败（队列满）。
+    task_submit,
+    /// 日志线程空闲休眠失败。
+    sleep,
+    /// epoll 已注册 fd 的更新失败。
+    epoll_update,
 };
 
-const SLOT_COUNT = 8;
+const SLOT_COUNT = 16;
 
 var counters = [_]std.atomic.Value(u64){std.atomic.Value(u64).init(0)} ** SLOT_COUNT;
 
@@ -58,7 +68,7 @@ pub fn total() u64 {
     return sum;
 }
 
-test "swallowed counters accumulate per site" {
+test "swallowed: swallowed counters accumulate per site" {
     const before = count(.sockopt);
     try std.testing.expectEqual(before, notePrev(.sockopt));
     note(.sockopt);

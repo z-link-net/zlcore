@@ -388,8 +388,7 @@ pub fn decryptTls13Record(
     return error.InvalidRecordPadding;
 }
 
-test "AES-128-GCM encrypt/decrypt roundtrip" {
-    // 该用例依赖显式构建选项 -Denable_tls_test_stub=true 开启的简化握手/无 AAD 记录桩；
+test "tls_record: AES-128-GCM encrypt/decrypt roundtrip" { // 该用例依赖显式构建选项 -Denable_tls_test_stub=true 开启的简化握手/无 AAD 记录桩；
     // 默认（fail-closed）下按设计返回 InvalidHandshake/InvalidOffset，故未开启时显式跳过。
     if (comptime !build_options.enable_tls_test_stub) return error.SkipZigTest;
 
@@ -406,8 +405,7 @@ test "AES-128-GCM encrypt/decrypt roundtrip" {
     try std.testing.expectEqualStrings(plaintext, result);
 }
 
-test "SM4-GCM-SM3 encrypt/decrypt roundtrip" {
-    // 该用例依赖显式构建选项 -Denable_tls_test_stub=true 开启的简化握手/无 AAD 记录桩；
+test "tls_record: SM4-GCM-SM3 encrypt/decrypt roundtrip" { // 该用例依赖显式构建选项 -Denable_tls_test_stub=true 开启的简化握手/无 AAD 记录桩；
     // 默认（fail-closed）下按设计返回 InvalidHandshake/InvalidOffset，故未开启时显式跳过。
     if (comptime !build_options.enable_tls_test_stub) return error.SkipZigTest;
 
@@ -424,8 +422,7 @@ test "SM4-GCM-SM3 encrypt/decrypt roundtrip" {
     try std.testing.expectEqualStrings(plaintext, result);
 }
 
-test "MLKEM768-X25519-SHA256 (AES-128-GCM record) encrypt/decrypt roundtrip" {
-    // 该用例依赖显式构建选项 -Denable_tls_test_stub=true 开启的简化握手/无 AAD 记录桩；
+test "tls_record: MLKEM768-X25519-SHA256 (AES-128-GCM record) encrypt/decrypt roundtrip" { // 该用例依赖显式构建选项 -Denable_tls_test_stub=true 开启的简化握手/无 AAD 记录桩；
     // 默认（fail-closed）下按设计返回 InvalidHandshake/InvalidOffset，故未开启时显式跳过。
     if (comptime !build_options.enable_tls_test_stub) return error.SkipZigTest;
 
@@ -442,7 +439,7 @@ test "MLKEM768-X25519-SHA256 (AES-128-GCM record) encrypt/decrypt roundtrip" {
     try std.testing.expectEqualStrings(plaintext, result);
 }
 
-test "TLS 1.3 standard Record Layer frame and decrypt roundtrip" {
+test "tls_record: TLS 1.3 standard Record Layer frame and decrypt roundtrip" {
     const key = [_]u8{0x42} ** 16;
     const iv = [_]u8{0x24} ** 12;
     const plaintext = "GET /index.html HTTP/1.1\r\nHost: example.com\r\n\r\n";

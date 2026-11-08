@@ -119,7 +119,7 @@ fn dummyTlsProvider() TlsHandshakeProvider {
     };
 }
 
-test "createEngine returns native V2 driver; ingest/poll/deadline/drain behave" {
+test "quic_facade: createEngine returns native V2 driver; ingest/poll/deadline/drain behave" {
     const alloc = std.testing.allocator;
     const drv = try createEngine(
         alloc,
@@ -150,7 +150,7 @@ test "createEngine returns native V2 driver; ingest/poll/deadline/drain behave" 
 }
 
 // hybrid 请求在未链接 ngtcp2 时应回退 native（不报错）；链接时构造 ngtcp2 V2 句柄。
-test "createEngine hybrid request resolves without error in current build" {
+test "quic_facade: createEngine hybrid request resolves without error in current build" {
     const alloc = std.testing.allocator;
     const drv = try createEngine(
         alloc,

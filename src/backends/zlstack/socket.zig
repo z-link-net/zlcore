@@ -45,7 +45,9 @@ pub const getQueueCount = runtime.getQueueCount;
 pub fn registerWorker(config: socket_traits.WorkerConfig) anyerror!u32 {
     const queue_id = try ipc_client.registerWorker(config);
     if (posix.ensureThreadEpoll()) |posix_epfd| {
-        worker_epoll.mountPosixEpoll(config.worker_id, posix_epfd) catch {};
+        worker_epoll.mountPosixEpoll(config.worker_id, posix_epfd) catch {
+            swallowed.note(.epoll_register);
+        };
     } else |_| {}
     return queue_id;
 }

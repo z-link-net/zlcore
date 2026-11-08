@@ -7,7 +7,7 @@ const std = @import("std");
 const testing = std.testing;
 const zabi = @import("zlstack_abi");
 
-test "AppAcceptEntry layout frozen (AppControlShm accept ring)" {
+test "abi_layout: AppAcceptEntry layout frozen (AppControlShm accept ring)" {
     try testing.expectEqual(@as(usize, 128), @sizeOf(zabi.AppAcceptEntry));
     try testing.expectEqual(@as(usize, 8), @alignOf(zabi.AppAcceptEntry));
     try testing.expectEqual(@as(usize, 0), @offsetOf(zabi.AppAcceptEntry, "conn_id"));

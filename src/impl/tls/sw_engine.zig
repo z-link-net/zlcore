@@ -536,8 +536,7 @@ pub const SoftwareTls = struct {
     }
 };
 
-test "software tls engine initialization and handshake" {
-    // 该用例依赖显式构建选项 -Denable_tls_test_stub=true 开启的简化握手/无 AAD 记录桩；
+test "sw_engine: software tls engine initialization and handshake" { // 该用例依赖显式构建选项 -Denable_tls_test_stub=true 开启的简化握手/无 AAD 记录桩；
     // 默认（fail-closed）下按设计返回 InvalidHandshake/InvalidOffset，故未开启时显式跳过。
     if (comptime !build_options.enable_tls_test_stub) return error.SkipZigTest;
 
@@ -565,7 +564,7 @@ test "software tls engine initialization and handshake" {
     try testing.expectEqual(@as(u16, 16), tx_crypto.key_len);
 }
 
-test "software tls engine real tls 1.3 client hello handshake" {
+test "sw_engine: software tls engine real tls 1.3 client hello handshake" {
     const testing = std.testing;
     var sw_tls = try SoftwareTls.create(testing.allocator);
     defer sw_tls.destroy();
@@ -647,8 +646,7 @@ test "software tls engine real tls 1.3 client hello handshake" {
     try testing.expectEqual(@as(u8, 0x03), out_resp[2]);
 }
 
-test "software tls engine end-to-end real record layer write and read" {
-    // 该用例依赖显式构建选项 -Denable_tls_test_stub=true 开启的简化握手/无 AAD 记录桩；
+test "sw_engine: software tls engine end-to-end real record layer write and read" { // 该用例依赖显式构建选项 -Denable_tls_test_stub=true 开启的简化握手/无 AAD 记录桩；
     // 默认（fail-closed）下按设计返回 InvalidHandshake/InvalidOffset，故未开启时显式跳过。
     if (comptime !build_options.enable_tls_test_stub) return error.SkipZigTest;
 
@@ -718,7 +716,7 @@ test "software tls engine end-to-end real record layer write and read" {
     try testing.expectEqualStrings(server_response, client_decrypted.plaintext);
 }
 
-test "software tls engine requires and verifies client finished before establishing" {
+test "sw_engine: software tls engine requires and verifies client finished before establishing" {
     const testing = std.testing;
     var sw_tls = try SoftwareTls.create(testing.allocator);
     defer sw_tls.destroy();

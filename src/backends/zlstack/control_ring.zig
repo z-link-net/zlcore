@@ -30,7 +30,7 @@ pub fn popCloseBatch(ctrl: *AppControlShm, out: []AppCloseEntry) usize {
 // ----------------------------------------------------------------------------
 // 单元测试
 // ----------------------------------------------------------------------------
-test "control_ring push and pop batch operations" {
+test "control_ring: control_ring push and pop batch operations" {
     var ctrl: AppControlShm = undefined;
     ctrl.init();
 
@@ -57,7 +57,7 @@ test "control_ring push and pop batch operations" {
     try std.testing.expectEqual(@as(usize, 0), popAcceptBatch(&ctrl, out[0..]));
 }
 
-test "control_ring close batch operations" {
+test "control_ring: control_ring close batch operations" {
     var ctrl: AppControlShm = undefined;
     ctrl.init();
 

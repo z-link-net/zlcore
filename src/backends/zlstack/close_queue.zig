@@ -134,8 +134,7 @@ pub fn enqueuePendingClose(conn_id: u64) void {
     _ = g_pending_close_count.fetchAdd(1, .release);
 }
 
-test "enqueuePendingClose keeps count and queue length in sync" {
-    // 该测试只验证不变式（计数 == 队列长度），不触发 OOM 分支。
+test "close_queue: enqueuePendingClose keeps count and queue length in sync" { // 该测试只验证不变式（计数 == 队列长度），不触发 OOM 分支。
     flushPendingCloses();
     const before = pending_closes.items.len;
     enqueuePendingClose(0xDEAD_BEEF);
@@ -152,7 +151,7 @@ test "enqueuePendingClose keeps count and queue length in sync" {
 
 // ==== P1-4 盲区确定性单测（2026-10-27 第二轮评估）====
 
-test "flushPendingCloses drains the queue and clears count when every transport is dead" {
+test "close_queue: flushPendingCloses drains the queue and clears count when every transport is dead" {
     const testing = std.testing;
     const saved_uds = ipc.uds_fd;
     const saved_conns = ipc.ipc_connections;
