@@ -43,10 +43,12 @@ pub fn build(b: *std.Build) void {
     // 引擎默认 native（自研纯 Zig）；下游（如 zlwebserver -Dengine=hybrid）必须传入
     // 相同取值，避免同一编译图内 zlquic 出现两个不同根模块。
     const engine_type = b.option([]const u8, "engine", "zlquic engine implementation (native or hybrid), default native") orelse "native";
+    const native_tracked_packets = b.option(usize, "native-tracked-packets", "Native QUIC per-packet-space tracking capacity") orelse 64;
     const zlquic_dep = b.dependency("zlquic", .{
         .target = target,
         .optimize = optimize,
         .engine = engine_type,
+        .@"native-tracked-packets" = native_tracked_packets,
     });
 
     const lib_mod = b.createModule(.{
