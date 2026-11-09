@@ -117,6 +117,10 @@ pub fn build(b: *std.Build) void {
 
     const run_main_tests = b.addRunArtifact(main_tests);
     const test_step = b.step("test", "Run library tests");
+
+    const style_check = b.addSystemCommand(&.{ "python3", "scripts/check_style.py", "--project", "zlcore" });
+    style_check.setCwd(b.path(".."));
+    test_step.dependOn(&style_check.step);
     test_step.dependOn(&run_main_tests.step);
 
     // These transport contract tests use a local fake provider and SHM fixture;
