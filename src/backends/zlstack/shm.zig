@@ -261,6 +261,15 @@ const LocalMagazine = struct {
 
 threadlocal var tl_magazine: LocalMagazine = .{};
 
+inline fn lockAllocLock(header: *ShmPoolHeader) void {
+    // TTAS: 优先在本地缓存行上只读自旋，避免无谓触发跨核总线独占风暴
+    while (header.alloc_lock.load(.monotonic) or
+        header.alloc_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null)
+    {
+        std.atomic.spinLoopHint();
+    }
+}
+
 pub fn shmAllocBufferWithWatermark(allow_critical: bool) ?u32 {
     // 快速路径：从本地线程私有 Magazine 栈分配 (0 自旋锁，纯下标操作 ~2ns)
     if (tl_magazine.count > 0) {
@@ -274,9 +283,7 @@ pub fn shmAllocBufferWithWatermark(allow_critical: bool) ?u32 {
     const ref_counts = g_ref_counts orelse return null;
 
     // 慢路径：单次获取全局锁，批量从全局 free_stack 预充 MAGAZINE_BATCH_REFILL 块到本地 Magazine
-    while (header.alloc_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-        std.atomic.spinLoopHint();
-    }
+    lockAllocLock(header);
     defer header.alloc_lock.store(false, .release);
 
     if (header.free_stack_top == 0) return null;
@@ -359,9 +366,7 @@ pub fn shmReleaseBuffer(buf_idx: u32) void {
             }
 
             // 本地 Magazine 已满，批量将一半 (32块) 刷回全局 free_stack
-            while (header.alloc_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-                std.atomic.spinLoopHint();
-            }
+            lockAllocLock(header);
             const flush_count = MAGAZINE_BATCH_REFILL;
             var i: usize = 0;
             while (i < flush_count and tl_magazine.count > 0) : (i += 1) {
@@ -425,9 +430,7 @@ pub fn shmDrainLocalMagazine() usize {
     const ref_counts = g_ref_counts orelse return 0;
     if (tl_magazine.count == 0) return 0;
 
-    while (header.alloc_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-        std.atomic.spinLoopHint();
-    }
+    lockAllocLock(header);
     defer header.alloc_lock.store(false, .release);
 
     var drained: usize = 0;
@@ -689,7 +692,8 @@ pub fn poolRxConsumeForWorker(caller_worker_id: ?u16, context: anytype, comptime
         const w_pre = sub_ring.write_index.load(.acquire);
         if (r_pre == w_pre) continue;
 
-        if (sub_ring.drain_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null) continue;
+        if (sub_ring.drain_lock.load(.monotonic) or
+            sub_ring.drain_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null) continue;
         defer sub_ring.drain_lock.store(false, .release);
         const r = sub_ring.read_index.load(.monotonic);
         const w = sub_ring.write_index.load(.acquire);
@@ -728,8 +732,10 @@ pub fn poolRxPopBatchForWorker(caller_worker_id: ?u16, out_descs: []ShmDescripto
         const w_pre = sub_ring.write_index.load(.acquire);
         if (r_pre == w_pre) continue;
 
-        // 非阻塞 tryLock: 保证同一时刻只有一个 worker 收割该 sub-ring
-        if (sub_ring.drain_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null) {
+        // 非阻塞 tryLock: 保证同一时刻只有一个 worker 收割该 sub-ring (TTAS 门控)
+        if (sub_ring.drain_lock.load(.monotonic) or
+            sub_ring.drain_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null)
+        {
             continue; // 正在被其他 worker 收割，立即切换下一个环
         }
         defer sub_ring.drain_lock.store(false, .release);
@@ -785,20 +791,20 @@ pub fn setThreadWorkerInfo(wid: u16, count: u16) void {
 }
 
 pub fn udpSubRingHasPending(shard_index: usize) bool {
-    if (g_udp_rx_ring == null or g_pool_header == null) return false;
+    const header = g_pool_header orelse return false;
     if (shard_index >= zabi.shm_pool.MAX_SHM_SHARDS) return false;
-    const sub_ring = &g_pool_header.?.udp_rx_sub_rings[shard_index];
+    const sub_ring = &header.udp_rx_sub_rings[shard_index];
     const r = sub_ring.read_index.load(.monotonic);
-    const w = sub_ring.write_index.load(.acquire);
+    const w = sub_ring.write_index.load(.monotonic);
     return r != w;
 }
 
 pub fn udpAnySubRingHasPending() bool {
-    if (g_udp_rx_ring == null or g_pool_header == null) return false;
+    const header = g_pool_header orelse return false;
     for (0..zabi.shm_pool.MAX_SHM_SHARDS) |s| {
-        const sub_ring = &g_pool_header.?.udp_rx_sub_rings[s];
+        const sub_ring = &header.udp_rx_sub_rings[s];
         const r = sub_ring.read_index.load(.monotonic);
-        const w = sub_ring.write_index.load(.acquire);
+        const w = sub_ring.write_index.load(.monotonic);
         if (r != w) return true;
     }
     return false;
@@ -806,12 +812,13 @@ pub fn udpAnySubRingHasPending() bool {
 
 /// 检查当前 Worker 专属 Sub-Ring 是否有待处理报文（精准判定，杜绝无流量 Worker 假唤醒空转）
 pub fn udpWorkerSubRingHasPending(wid: ?u16) bool {
-    if (g_udp_rx_ring == null or g_pool_header == null) return false;
+    const header = g_pool_header orelse return false;
     const caller_wid = wid orelse tl_worker_id orelse return udpAnySubRingHasPending();
     const w_step: usize = if (tl_worker_count > 0) @min(@as(usize, tl_worker_count), zabi.shm_pool.MAX_SHM_SHARDS) else zabi.shm_pool.MAX_SHM_SHARDS;
     var s = @as(usize, caller_wid);
     while (s < zabi.shm_pool.MAX_SHM_SHARDS) : (s += w_step) {
-        if (udpSubRingHasPending(s)) return true;
+        const sub_ring = &header.udp_rx_sub_rings[s];
+        if (sub_ring.read_index.load(.monotonic) != sub_ring.write_index.load(.monotonic)) return true;
     }
     return false;
 }
@@ -838,7 +845,9 @@ pub fn poolUdpRxPopBatch(caller_worker_id: ?u16, out_descs: []zabi.shm_pool.ShmU
             const w_pre = sub_ring.write_index.load(.acquire);
             if (r_pre == w_pre) continue;
 
-            if (sub_ring.drain_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null) {
+            if (sub_ring.drain_lock.load(.monotonic) or
+                sub_ring.drain_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null)
+            {
                 continue;
             }
             defer sub_ring.drain_lock.store(false, .release);
@@ -873,7 +882,9 @@ pub fn poolUdpRxPopBatch(caller_worker_id: ?u16, out_descs: []zabi.shm_pool.ShmU
             const w_pre = sub_ring.write_index.load(.acquire);
             if (r_pre == w_pre) continue;
 
-            if (sub_ring.drain_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null) {
+            if (sub_ring.drain_lock.load(.monotonic) or
+                sub_ring.drain_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null)
+            {
                 continue;
             }
             defer sub_ring.drain_lock.store(false, .release);
