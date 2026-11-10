@@ -174,6 +174,12 @@ var global_registry: ?Registry = null;
 var global_registry_state = std.atomic.Value(enum(u8) { uninitialized, initializing, initialized }).init(.uninitialized);
 // 已注册 Worker 计数，用于主线程等待所有 Worker 完成注册后再创建 listener
 var registered_worker_count = std.atomic.Value(u32).init(0);
+// 全局监听器计数，用于无锁快速判定是否有任何监听套接字已安装
+pub var global_listener_count = std.atomic.Value(usize).init(0);
+
+pub fn hasActiveSockets() bool {
+    return tl_fd_count > 0 or global_listener_count.load(.acquire) > 0;
+}
 
 // 获取或初始化全局注册表（线程安全）
 fn getRegistry() *Registry {
@@ -270,6 +276,7 @@ pub fn registerWorker(config: WorkerConfig) !u32 {
             .data = listenerEventData(l_fd),
         };
         try sys_epoll_ctl(epfd, std.os.linux.EPOLL.CTL_ADD, l_fd, &ev);
+        tl_fd_count += 1;
     }
 
     const new_count = registered_worker_count.fetchAdd(1, .acq_rel) + 1;
@@ -407,6 +414,7 @@ pub fn listen(port: u16) !u64 {
     defer reg.mutex.unlock();
 
     try reg.listeners.append(reg.allocator, fd);
+    _ = global_listener_count.fetchAdd(1, .release);
 
     for (reg.worker_epfds.items) |epfd| {
         var ev = std.os.linux.epoll_event{
@@ -439,6 +447,7 @@ pub fn listenOnAllShards(port: u16) !u64 {
         errdefer sys_close(fd);
 
         try reg.listeners.append(reg.allocator, fd);
+        _ = global_listener_count.fetchAdd(1, .release);
         if (first_fd == null) first_fd = fd;
 
         var ev = std.os.linux.epoll_event{
@@ -992,6 +1001,7 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     // tl_fd_count; they must still be polled before the first connection.
     if (tl_epoll_fd == -1) return 0;
     if (tl_ev_idx < tl_ev_count) return tl_ev_count - tl_ev_idx;
+    if (tl_fd_count == 0 and global_listener_count.load(.acquire) == 0) return 0;
     tl_ev_idx = 0;
     tl_ev_count = 0;
     const n = try sys_epoll_wait(tl_epoll_fd, tl_events[0..], timeout_ms);
@@ -1298,6 +1308,8 @@ test "socket: waitOn polls registered listener with no accepted connections and 
     tl_fd_count = 0;
     tl_ev_count = 0;
     tl_ev_idx = 0;
+    global_listener_count.store(1, .release);
+    defer global_listener_count.store(0, .release);
     var before: std.os.linux.timespec = undefined;
     var after: std.os.linux.timespec = undefined;
     _ = std.os.linux.clock_gettime(.MONOTONIC, &before);
