@@ -172,6 +172,7 @@ pub const releaseTxBuffer = udp.udpReleaseTxBuffer;
 pub const setThreadWorkerId = shm.setThreadWorkerId;
 pub const setThreadWorkerInfo = shm.setThreadWorkerInfo;
 pub const udpWorkerSubRingHasPending = shm.udpWorkerSubRingHasPending;
+pub const getUdpSubRing = shm.getUdpSubRing;
 
 // Routing / ownership (conn)
 pub const setConnWorker = conn.setConnWorker;

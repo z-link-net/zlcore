@@ -790,6 +790,12 @@ pub fn setThreadWorkerInfo(wid: u16, count: u16) void {
     tl_worker_count = if (count > 0) count else 1;
 }
 
+pub inline fn getUdpSubRing(shard_index: usize) ?*const zabi.shm_pool.ShmSubRing {
+    const header = g_pool_header orelse return null;
+    if (shard_index >= zabi.shm_pool.MAX_SHM_SHARDS) return null;
+    return &header.udp_rx_sub_rings[shard_index];
+}
+
 pub fn udpSubRingHasPending(shard_index: usize) bool {
     const header = g_pool_header orelse return false;
     if (shard_index >= zabi.shm_pool.MAX_SHM_SHARDS) return false;
