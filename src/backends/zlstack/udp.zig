@@ -362,25 +362,27 @@ pub fn udpSendBatch(handle: UdpHandle, msgs: anytype) usize {
     var valid_count: usize = 0;
 
     for (msgs[0..batch_count]) |m| {
-        if (m.dst.family != .ipv4) break;
+        const dst = if (comptime @hasField(@TypeOf(m), "dst_addr")) m.dst_addr else m.dst;
+        if (dst.family != .ipv4) break;
         const data_ptr = @intFromPtr(m.data.ptr);
         const is_shm = (data_ptr >= buf_start and data_ptr < buf_end);
 
+        const dlen: usize = if (comptime @hasField(@TypeOf(m), "len")) m.len else m.data.len;
         var buf_ptr_idx: u32 = undefined;
-        var write_len = m.data.len;
+        var write_len = dlen;
         if (is_shm) {
             buf_ptr_idx = @intCast((data_ptr - buf_start) / buf_size);
-            write_len = @min(buf_size, m.data.len);
+            write_len = @min(buf_size, dlen);
             is_internal_alloc[valid_count] = false;
         } else {
             buf_ptr_idx = shm.shmAllocBufferWithWatermark(false) orelse break;
             const slice = buffers[buf_ptr_idx * buf_size .. (buf_ptr_idx + 1) * buf_size];
-            write_len = @min(slice.len, m.data.len);
+            write_len = @min(slice.len, dlen);
             @memcpy(slice[0..write_len], m.data[0..write_len]);
             is_internal_alloc[valid_count] = true;
         }
 
-        const encoded_conn_id: u64 = @as(u64, m.dst.ip) << 32 | @as(u64, m.dst.port) << 16 | (@as(u64, sock.local_port) & 0xFFFF);
+        const encoded_conn_id: u64 = @as(u64, dst.ip) << 32 | @as(u64, dst.port) << 16 | (@as(u64, sock.local_port) & 0xFFFF);
         descs[valid_count] = ShmDescriptor{
             .conn_id = encoded_conn_id,
             .buf_index = buf_ptr_idx,
@@ -415,6 +417,8 @@ pub fn udpSendBatch(handle: UdpHandle, msgs: anytype) usize {
 
     return pushed;
 }
+
+pub const udpSendTransmitBatch = udpSendBatch;
 
 pub fn udpRecv(handle: UdpHandle, out: []u8) !UdpRecv {
     const sock = acquireSock(handle) orelse return error.BadFd;

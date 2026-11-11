@@ -122,6 +122,16 @@ pub inline fn sendBatch(handle: Handle, msgs: anytype) usize {
     return sent;
 }
 
+/// 批量发送多个 TransmitDatagram 数据报（零中转结构）
+pub inline fn sendTransmitBatch(handle: Handle, dgrams: anytype) usize {
+    if (comptime @hasDecl(backend_socket, "sendTransmitBatch")) {
+        return backend_socket.sendTransmitBatch(handle, dgrams);
+    } else if (comptime @hasDecl(backend_socket, "sendBatch")) {
+        return backend_socket.sendBatch(handle, dgrams);
+    }
+    return 0;
+}
+
 pub inline fn allocTxBuffer() ?[]u8 {
     if (comptime @hasDecl(backend_socket, "allocTxBuffer")) {
         return backend_socket.allocTxBuffer();

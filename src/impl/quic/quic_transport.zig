@@ -47,6 +47,7 @@ pub const QuicTransportProvider = struct {
         .recvBatch = recvBatch,
         .sendToAddr = sendToAddr,
         .sendBatch = sendBatch,
+        .sendTransmitBatch = sendTransmitBatch,
         .flushTx = flushTx,
         .acquireTxBuffer = acquireTxBuffer,
         .releaseTxBuffer = releaseTxBuffer,
@@ -93,6 +94,11 @@ pub const QuicTransportProvider = struct {
     fn sendBatch(ptr: *anyopaque, handle: tp.UdpHandle, msgs: []const tp.BatchMsg) usize {
         _ = ptr;
         return udp_api.sendBatch(handle, msgs);
+    }
+
+    fn sendTransmitBatch(ptr: *anyopaque, handle: tp.UdpHandle, dgrams: []const tp.TransmitDatagram) usize {
+        _ = ptr;
+        return udp_api.sendTransmitBatch(handle, dgrams);
     }
 
     fn flushTx(ptr: *anyopaque, handle: tp.UdpHandle) void {

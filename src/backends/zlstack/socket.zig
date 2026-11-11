@@ -167,6 +167,7 @@ pub const recvZc = udp.recvZc;
 pub const recvUdpZc = udp.recvUdpZc;
 pub const recvUdpBatchZc = udp.recvUdpBatchZc;
 pub const sendBatch = udp.udpSendBatch;
+pub const sendTransmitBatch = udp.udpSendTransmitBatch;
 pub const allocTxBuffer = udp.udpAllocTxBuffer;
 pub const releaseTxBuffer = udp.udpReleaseTxBuffer;
 pub const udpAllocTxBuffer = udp.udpAllocTxBuffer;
