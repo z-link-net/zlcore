@@ -188,6 +188,7 @@ pub const quic = struct {
 };
 
 test {
+    _ = @import("protocols/udp.zig");
     _ = @import("impl/tls/tls_test.zig");
     _ = @import("impl/tls/sm_crypto.zig");
     _ = @import("impl/tls/tls_record.zig");

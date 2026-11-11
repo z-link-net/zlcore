@@ -8,7 +8,8 @@ const stats = @import("stats.zig");
 /// - `.session_lost`：曾经 ready 后 daemon 断开（EOF/EPIPE）。本地 listener_id /
 ///   conn_id 已在 daemon 侧被级联清理，盲目重连会产生半失效会话；
 ///   恢复语义 = 进程重启（restart_clean.sh），initRuntime 对此状态直接失败。
-pub const InitState = enum(u8) { uninit = 0, initing = 1, ready = 2, failed = 3, session_lost = 4 };
+/// - `.closed`：调用方主动关闭，后续访问同样拒绝复用已释放的控制面 fd。
+pub const InitState = enum(u8) { uninit = 0, initing = 1, ready = 2, failed = 3, session_lost = 4, closed = 5 };
 pub var init_state = std.atomic.Value(u8).init(@intFromEnum(InitState.uninit));
 
 pub inline fn isReady() bool {

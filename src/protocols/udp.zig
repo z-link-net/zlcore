@@ -129,7 +129,50 @@ pub inline fn sendTransmitBatch(handle: Handle, dgrams: anytype) usize {
     } else if (comptime @hasDecl(backend_socket, "sendBatch")) {
         return backend_socket.sendBatch(handle, dgrams);
     }
-    return 0;
+    var sent: usize = 0;
+    for (dgrams) |dgram| {
+        if (dgram.dst_addr.family != .ipv4 or dgram.len > dgram.data.len) break;
+        const dst_ip = std.mem.nativeToBig(u32, dgram.dst_addr.ip);
+        const n = sendTo(handle, dst_ip, dgram.dst_addr.port, dgram.data[0..dgram.len]) catch break;
+        if (n != dgram.len) break;
+        sent += 1;
+    }
+    return sent;
+}
+
+test "udp: posix transmit batch sends the successful prefix" {
+    if (comptime build_options.enable_zlstack) return error.SkipZigTest;
+    const testing = std.testing;
+    const receiver = try open(0);
+    defer close(receiver) catch unreachable; // unreachable-proof: receiver is a live test socket
+    const sender = try open(0);
+    defer close(sender) catch unreachable; // unreachable-proof: sender is a live test socket
+    const fd = socket_traits.HandleCodec.decodePosixFd(receiver).?;
+    var addr: std.posix.sockaddr.in = undefined;
+    var addr_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
+    const rc = std.os.linux.getsockname(fd, @ptrCast(&addr), &addr_len);
+    try testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(rc));
+    const Destination = struct { family: enum { ipv4, ipv6 }, ip: u32, port: u16 };
+    const Datagram = struct { data: []const u8, len: usize, dst_addr: Destination };
+    const dst = Destination{ .family = .ipv4, .ip = 0x7f000001, .port = std.mem.bigToNative(u16, addr.port) };
+    const datagrams = [_]Datagram{
+        .{ .data = "one", .len = 3, .dst_addr = dst },
+        .{ .data = "two", .len = 4, .dst_addr = dst },
+    };
+    try testing.expectEqual(@as(usize, 1), sendTransmitBatch(sender, &datagrams));
+    var buffer: [32]u8 = undefined;
+    const received = try recv(receiver, &buffer);
+    try testing.expectEqualStrings("one", buffer[0..received.n]);
+
+    // POSIX's current UDP API creates AF_INET sockets and carries only an IPv4
+    // address in udpSendTo. IPv6 therefore stops the prefix without attempting
+    // the following IPv4 datagram or treating the handle as another socket type.
+    const ipv6_then_ipv4 = [_]Datagram{
+        .{ .data = "v6", .len = 2, .dst_addr = .{ .family = .ipv6, .ip = 0, .port = dst.port } },
+        .{ .data = "after-v6", .len = 8, .dst_addr = dst },
+    };
+    try testing.expectEqual(@as(usize, 0), sendTransmitBatch(sender, &ipv6_then_ipv4));
+    try testing.expectError(error.WouldBlock, recv(receiver, &buffer));
 }
 
 pub inline fn allocTxBuffer() ?[]u8 {

@@ -274,6 +274,9 @@ pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8)
         return error.ConnectionClosed;
     }
 
+    // A UDP send must either submit the complete datagram or reject it.
+    if (shm.g_buffers != null and buf.len > shm.g_buffer_size) return error.MessageTooLong;
+
     const encoded_conn_id: u64 = @as(u64, dst_ip) << 32 | @as(u64, dst_port) << 16 | (@as(u64, sock.local_port) & 0xFFFF);
 
     const buf_ptr_idx = shm.shmAllocBufferWithWatermark(false) orelse {
@@ -333,10 +336,11 @@ pub fn udpAllocTxBuffer() ?[]u8 {
 pub fn udpReleaseTxBuffer(slice: []u8) void {
     const buffers = shm.g_buffers orelse return;
     const buf_size = shm.g_buffer_size;
+    if (buf_size == 0 or slice.len != buf_size) return;
     const buf_start = @intFromPtr(buffers);
     const total_len = shm.g_buffer_count * buf_size;
     const ptr = @intFromPtr(slice.ptr);
-    if (ptr >= buf_start and ptr < buf_start + total_len) {
+    if (ptr >= buf_start and ptr < buf_start + total_len and (ptr - buf_start) % buf_size == 0) {
         const idx: u32 = @intCast((ptr - buf_start) / buf_size);
         shm.shmReleaseBuffer(idx);
     }
@@ -368,10 +372,15 @@ pub fn udpSendBatch(handle: UdpHandle, msgs: anytype) usize {
         const is_shm = (data_ptr >= buf_start and data_ptr < buf_end);
 
         const dlen: usize = if (comptime @hasField(@TypeOf(m), "len")) m.len else m.data.len;
+        if (dlen > m.data.len or dlen > buf_size) break;
+        if (is_shm and (data_ptr - buf_start) % buf_size != 0) break;
         var buf_ptr_idx: u32 = undefined;
         var write_len = dlen;
         if (is_shm) {
             buf_ptr_idx = @intCast((data_ptr - buf_start) / buf_size);
+            for (descs[0..valid_count]) |prior| {
+                if (prior.buf_index == buf_ptr_idx) return finishUdpBatch(sock, descs[0..valid_count], is_internal_alloc[0..valid_count]);
+            }
             write_len = @min(buf_size, dlen);
             is_internal_alloc[valid_count] = false;
         } else {
@@ -393,14 +402,18 @@ pub fn udpSendBatch(handle: UdpHandle, msgs: anytype) usize {
         valid_count += 1;
     }
 
-    if (valid_count == 0) return 0;
+    return finishUdpBatch(sock, descs[0..valid_count], is_internal_alloc[0..valid_count]);
+}
 
-    const pushed = shm.txPushBatch(descs[0..valid_count]);
-    if (pushed < valid_count) {
+fn finishUdpBatch(sock: *UdpSocket, descs: []const ShmDescriptor, is_internal_alloc: []const bool) usize {
+    if (descs.len == 0) return 0;
+
+    const pushed = shm.txPushBatch(descs);
+    if (pushed < descs.len) {
         // 关键防护（P0.1 租约守恒）：仅释放本函数内部临时申请的描述符。
         // 调用方预租借（is_shm == true）的缓冲区所有权在调用方，由其统一通过 releaseTxBuffer 释放，
         // 杜绝双重释放 (double-free) 导致 SHM 空闲链表损坏。
-        for (descs[pushed..valid_count], is_internal_alloc[pushed..valid_count]) |d, internal| {
+        for (descs[pushed..], is_internal_alloc[pushed..]) |d, internal| {
             if (internal) {
                 shm.shmReleaseBuffer(d.buf_index);
             }
@@ -525,6 +538,169 @@ pub fn recvUdpBatchZc(handle: UdpHandle, out: []@import("../../traits/socket.zig
 }
 
 // ==== P1-3 盲区确定性单测：UDP 热日志采样 / socket 引用计数生命周期 ====
+
+test "udp: batch rejects oversized datagram before acquiring a buffer" {
+    const testing = std.testing;
+    const handle: UdpHandle = 777002;
+    const sock = try UdpSocket.create(handle, 4444);
+    {
+        errdefer releaseSock(sock);
+        udp_mutex.lock();
+        defer udp_mutex.unlock();
+        try udp_sockets.put(handle, sock);
+    }
+    defer {
+        udp_mutex.lock();
+        _ = udp_sockets.remove(handle);
+        udp_mutex.unlock();
+        const idx = udpCacheIdx(handle);
+        g_udp_cache[idx].handle.store(0, .release);
+        g_udp_cache[idx].sock.store(0, .monotonic);
+        releaseSock(sock);
+    }
+    const old_buffers = shm.g_buffers;
+    const old_size = shm.g_buffer_size;
+    const old_count = shm.g_buffer_count;
+    defer {
+        shm.g_buffers = old_buffers;
+        shm.g_buffer_size = old_size;
+        shm.g_buffer_count = old_count;
+    }
+    var backing: [8]u8 = undefined;
+    shm.g_buffers = &backing;
+    shm.g_buffer_size = backing.len;
+    shm.g_buffer_count = 1;
+    const Destination = struct { family: enum { ipv4, ipv6 }, ip: u32, port: u16 };
+    const Datagram = struct { data: []const u8, dst: Destination };
+    const messages = [_]Datagram{.{ .data = "123456789", .dst = .{ .family = .ipv4, .ip = 1, .port = 80 } }};
+    try testing.expectEqual(@as(usize, 0), udpSendBatch(handle, &messages));
+    try testing.expectError(error.MessageTooLong, udpSendTo(handle, 1, 80, "123456789"));
+}
+
+test "udp: batch transfers only the pushed prefix and preserves caller buffers on full ring" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const handle: UdpHandle = 777003;
+    const sock = try UdpSocket.create(handle, 4444);
+    {
+        errdefer releaseSock(sock);
+        udp_mutex.lock();
+        defer udp_mutex.unlock();
+        try udp_sockets.put(handle, sock);
+    }
+    defer {
+        udp_mutex.lock();
+        _ = udp_sockets.remove(handle);
+        udp_mutex.unlock();
+        const idx = udpCacheIdx(handle);
+        g_udp_cache[idx].handle.store(0, .release);
+        g_udp_cache[idx].sock.store(0, .monotonic);
+        releaseSock(sock);
+    }
+
+    var saved_shm = shm.ShmContext{};
+    saved_shm.syncFromGlobals();
+    const saved_tx_fd = ipc.app_tx_eventfd;
+    const header = try allocator.create(shm.ShmPoolHeader);
+    defer allocator.destroy(header);
+    const free_stack = try allocator.alloc(u32, 64);
+    defer allocator.free(free_stack);
+    const refs = try allocator.alloc(std.atomic.Value(u32), 64);
+    defer allocator.free(refs);
+    const backing = try allocator.alloc(u8, 64 * 8);
+    defer allocator.free(backing);
+    var ring: [2]shm.ShmSlot = undefined;
+    defer {
+        _ = shm.shmDrainLocalMagazine();
+        saved_shm.syncToGlobals();
+        ipc.app_tx_eventfd = saved_tx_fd;
+    }
+    try testing.expectEqual(@as(usize, 0), shm.localMagazineCount());
+    header.* = std.mem.zeroes(shm.ShmPoolHeader);
+    header.buffer_count = 64;
+    header.buffer_size = 8;
+    header.ring_capacity = 2;
+    header.ring_mask = 1;
+    header.free_stack_top = 63;
+    for (1..64) |i| free_stack[i - 1] = @intCast(i);
+    for (refs) |*ref| ref.* = .init(0);
+    for (&ring, 0..) |*slot, i| {
+        slot.* = .{ .sequence = .init(i), .desc = undefined };
+    }
+    var fixture = shm.ShmContext{
+        .pool_header = header,
+        .tx_ring = &ring,
+        .ref_counts = refs.ptr,
+        .free_stack = free_stack.ptr,
+        .buffers = backing.ptr,
+        .buffer_size = 8,
+        .buffer_count = 64,
+    };
+    fixture.syncToGlobals();
+    ipc.app_tx_eventfd = -1;
+
+    const borrowed = udpAllocTxBuffer() orelse return error.TestUnexpectedResult;
+    const borrowed_idx: u32 = @intCast((@intFromPtr(borrowed.ptr) - @intFromPtr(backing.ptr)) / 8);
+    _ = shm.shmDrainLocalMagazine();
+    try testing.expectEqual(@as(u32, 62), header.free_stack_top);
+    udpReleaseTxBuffer(borrowed[1..]);
+    udpReleaseTxBuffer(borrowed[0..4]);
+    const borrowed_offset = @intFromPtr(borrowed.ptr) - @intFromPtr(backing.ptr);
+    udpReleaseTxBuffer(backing[borrowed_offset + 1 ..][0..8]);
+    try testing.expectEqual(@as(usize, 0), shm.localMagazineCount());
+
+    const Destination = struct { family: enum { ipv4, ipv6 }, ip: u32, port: u16 };
+    const Datagram = struct { data: []const u8, dst: Destination };
+    const dst = Destination{ .family = .ipv4, .ip = 1, .port = 80 };
+    const msgs = [_]Datagram{
+        .{ .data = borrowed[0..3], .dst = dst },
+        .{ .data = "second", .dst = dst },
+        .{ .data = "third", .dst = dst },
+    };
+    try testing.expectEqual(@as(usize, 2), udpSendBatch(handle, &msgs));
+    try testing.expectEqual(@as(u64, 2), header.tx_write_index.load(.acquire));
+    try testing.expectEqual(borrowed_idx, ring[0].desc.buf_index);
+    try testing.expectEqualStrings("second", backing[ring[1].desc.buf_index * 8 ..][0..6]);
+    _ = shm.shmDrainLocalMagazine();
+    try testing.expectEqual(@as(u32, 61), header.free_stack_top);
+
+    // The daemon owns the pushed prefix; only its completion releases it.
+    shm.shmReleaseBuffer(ring[0].desc.buf_index);
+    shm.shmReleaseBuffer(ring[1].desc.buf_index);
+    _ = shm.shmDrainLocalMagazine();
+    try testing.expectEqual(@as(u32, 63), header.free_stack_top);
+
+    header.tx_write_index.store(0, .release);
+    header.tx_read_index.store(0, .release);
+    for (&ring, 0..) |*slot, i| slot.sequence.store(i, .release);
+    const once = udpAllocTxBuffer() orelse return error.TestUnexpectedResult;
+    _ = shm.shmDrainLocalMagazine();
+    const repeated = [_]Datagram{
+        .{ .data = once[0..2], .dst = dst },
+        .{ .data = once[0..2], .dst = dst },
+        .{ .data = "after", .dst = dst },
+    };
+    try testing.expectEqual(@as(usize, 1), udpSendBatch(handle, &repeated));
+    try testing.expectEqual(@as(u64, 1), header.tx_write_index.load(.acquire));
+    shm.shmReleaseBuffer(ring[0].desc.buf_index);
+    _ = shm.shmDrainLocalMagazine();
+    try testing.expectEqual(@as(u32, 63), header.free_stack_top);
+
+    header.tx_write_index.store(2, .release);
+    header.tx_read_index.store(0, .release);
+    const pending = udpAllocTxBuffer() orelse return error.TestUnexpectedResult;
+    _ = shm.shmDrainLocalMagazine();
+    const full_msgs = [_]Datagram{
+        .{ .data = pending[0..2], .dst = dst },
+        .{ .data = "copy", .dst = dst },
+    };
+    try testing.expectEqual(@as(usize, 0), udpSendBatch(handle, &full_msgs));
+    _ = shm.shmDrainLocalMagazine();
+    try testing.expectEqual(@as(u32, 62), header.free_stack_top);
+    udpReleaseTxBuffer(pending);
+    _ = shm.shmDrainLocalMagazine();
+    try testing.expectEqual(@as(u32, 63), header.free_stack_top);
+}
 
 test "P1-3: sampleHotLog emits first occurrence then every 1024th" {
     const testing = std.testing;

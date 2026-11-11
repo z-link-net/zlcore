@@ -131,6 +131,39 @@ fn registerAppOnFd(fd: i32, msg_type: IpcMsgType, pid: i32, worker_count: u32) !
 }
 
 pub fn closeIpcConnection() void {
+    closeIpcConnectionWithCause(.lost);
+}
+
+pub fn closeIpcConnectionGracefully() void {
+    closeIpcConnectionWithCause(.graceful);
+}
+
+const CloseCause = enum { lost, graceful };
+var ipc_close_mutex = Mutex{};
+
+fn markIpcClosed(cause: CloseCause) bool {
+    // Publish the terminal state before closing fds, so a poller awakened by
+    // our own close cannot mistake it for a daemon disconnect. A prior real
+    // disconnect keeps session_lost and its diagnostic counter.
+    const next_state: runtime.InitState = if (cause == .graceful) .closed else .session_lost;
+    const changed = runtime.init_state.cmpxchgStrong(
+        @intFromEnum(runtime.InitState.ready),
+        @intFromEnum(next_state),
+        .acq_rel,
+        .acquire,
+    ) == null;
+    if (changed and cause == .lost) {
+        _ = stats.g_ipc_session_lost.fetchAdd(1, .monotonic);
+    }
+    return changed and cause == .lost;
+}
+
+fn closeIpcConnectionWithCause(cause: CloseCause) void {
+    ipc_close_mutex.lock();
+    defer ipc_close_mutex.unlock();
+    if (markIpcClosed(cause)) {
+        std.log.err("ZLCORE_SESSION_LOST: main UDS closed; control plane disabled until process restart", .{});
+    }
     // P1-OPT: 关闭所有 UDS 连接。
     for (ipc.ipc_connections[0..ipc.ipc_connection_count]) |*c| {
         if (c.uds_fd >= 0) {
@@ -151,20 +184,9 @@ pub fn closeIpcConnection() void {
     ipc.queue_eventfd = -1;
     ipc.ipc_connected = false;
     ipc.ipc_connection_count = 0;
-    if (peekInFlight()) |pending| pending.discardResponse();
-
-    // P0-fix: 会话终止收口。ready → session_lost 后 initRuntime 不再静默返回成功
-    // （否则 worker 以僵尸态空转且无法感知 daemon 重启）；恢复语义 = 进程重启。
+    // The command owner discards its pending response in its own defer.
+    // Reaching into that thread's stack here would race with its completion.
     _ = shm.shmDrainLocalMagazine();
-    if (runtime.init_state.cmpxchgStrong(
-        @intFromEnum(runtime.InitState.ready),
-        @intFromEnum(runtime.InitState.session_lost),
-        .release,
-        .monotonic,
-    ) == null) {
-        _ = stats.g_ipc_session_lost.fetchAdd(1, .monotonic);
-        std.log.err("ZLCORE_SESSION_LOST: main UDS closed; control plane disabled until process restart", .{});
-    }
 }
 
 fn rollbackPreReadyInit() void {
@@ -211,6 +233,7 @@ pub fn initRuntime() !void {
         switch (@as(runtime.InitState, @enumFromInt(raw_state))) {
             .ready => return,
             .session_lost => return error.IpcSessionLost,
+            .closed => return error.IpcSessionClosed,
             .initing => {
                 waited_for_initializer = true;
                 std.Thread.yield() catch {
@@ -1361,6 +1384,75 @@ test "ipc_client: in-flight command slot enforces single-owner acquisition" {
     try std.testing.expect(peekInFlight() == null);
     try std.testing.expect(claimInFlight(&other));
     releaseInFlight();
+}
+
+test "ipc_client: graceful close and daemon loss retain distinct terminal states" {
+    const saved_state = runtime.init_state.load(.acquire);
+    const saved_count = stats.g_ipc_session_lost.load(.monotonic);
+    defer {
+        runtime.init_state.store(saved_state, .release);
+        stats.g_ipc_session_lost.store(saved_count, .monotonic);
+    }
+
+    runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
+    closeIpcConnectionGracefully();
+    try std.testing.expectEqual(@intFromEnum(runtime.InitState.closed), runtime.init_state.load(.acquire));
+    try std.testing.expectEqual(saved_count, stats.g_ipc_session_lost.load(.monotonic));
+    try std.testing.expectError(error.IpcSessionClosed, initRuntime());
+
+    // A delayed EOF from our own fd close must not relabel the shutdown.
+    try std.testing.expect(!markIpcClosed(.lost));
+    try std.testing.expectEqual(@intFromEnum(runtime.InitState.closed), runtime.init_state.load(.acquire));
+    try std.testing.expectEqual(saved_count, stats.g_ipc_session_lost.load(.monotonic));
+
+    runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
+    try std.testing.expect(markIpcClosed(.lost));
+    try std.testing.expectEqual(@intFromEnum(runtime.InitState.session_lost), runtime.init_state.load(.acquire));
+    try std.testing.expectEqual(saved_count + 1, stats.g_ipc_session_lost.load(.monotonic));
+    try std.testing.expectError(error.IpcSessionLost, initRuntime());
+
+    // Shutdown after a detected failure must not erase the failure.
+    closeIpcConnectionGracefully();
+    try std.testing.expectEqual(@intFromEnum(runtime.InitState.session_lost), runtime.init_state.load(.acquire));
+    try std.testing.expectEqual(saved_count + 1, stats.g_ipc_session_lost.load(.monotonic));
+}
+
+test "ipc_client: repeated graceful close does not close a reused fd" {
+    const saved_state = runtime.init_state.load(.acquire);
+    const saved_connection = ipc.ipc_connections[0];
+    const saved_count = ipc.ipc_connection_count;
+    const saved_uds = ipc.uds_fd;
+    const saved_epoll = ipc.backend_epoll_fd;
+    const saved_queue = ipc.queue_eventfd;
+    const saved_connected = ipc.ipc_connected;
+    defer {
+        runtime.init_state.store(saved_state, .release);
+        ipc.ipc_connections[0] = saved_connection;
+        ipc.ipc_connection_count = saved_count;
+        ipc.uds_fd = saved_uds;
+        ipc.backend_epoll_fd = saved_epoll;
+        ipc.queue_eventfd = saved_queue;
+        ipc.ipc_connected = saved_connected;
+    }
+
+    const first_raw = std.os.linux.eventfd(0, 0);
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(first_raw));
+    const first_fd: i32 = @intCast(first_raw);
+    ipc.ipc_connections[0] = .{ .uds_fd = first_fd, .ipc_connected = true };
+    ipc.ipc_connection_count = 1;
+    ipc.uds_fd = first_fd;
+    ipc.ipc_connected = true;
+    runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
+    closeIpcConnectionGracefully();
+
+    const reused_raw = std.os.linux.eventfd(0, 0);
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(reused_raw));
+    const reused_fd: i32 = @intCast(reused_raw);
+    defer _ = std.os.linux.close(reused_fd);
+    try std.testing.expectEqual(first_fd, reused_fd);
+    closeIpcConnectionGracefully();
+    var one: u64 = 1;
+    try std.testing.expectEqual(@as(usize, 8), std.os.linux.write(reused_fd, std.mem.asBytes(&one).ptr, 8));
 }
 
 // ==== P1-4 盲区确定性单测（2026-10-27 第二轮评估）====
