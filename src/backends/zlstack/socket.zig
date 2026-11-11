@@ -175,6 +175,7 @@ pub const setThreadWorkerId = shm.setThreadWorkerId;
 pub const setThreadWorkerInfo = shm.setThreadWorkerInfo;
 pub const udpWorkerSubRingHasPending = shm.udpWorkerSubRingHasPending;
 pub const getUdpSubRing = shm.getUdpSubRing;
+pub const configureShmMagazine = shm.configureMagazine;
 
 // Routing / ownership (conn)
 pub const setConnWorker = conn.setConnWorker;

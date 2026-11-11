@@ -251,15 +251,30 @@ pub fn getWatermark() WatermarkLevel {
     return .normal;
 }
 
+pub const MAX_MAGAZINE_CAPACITY: usize = 1024;
+pub const DEFAULT_MAGAZINE_CAPACITY: usize = 512;
+pub const DEFAULT_MAGAZINE_BATCH_REFILL: usize = 256;
+
+// 历史编译期常量（保持测试兼容）
 pub const MAGAZINE_CAPACITY: usize = 64;
 pub const MAGAZINE_BATCH_REFILL: usize = 32;
 
+pub var g_magazine_capacity: usize = MAGAZINE_CAPACITY;
+pub var g_magazine_batch_refill: usize = MAGAZINE_BATCH_REFILL;
+
 const LocalMagazine = struct {
-    buffers: [MAGAZINE_CAPACITY]u32 = [_]u32{0} ** MAGAZINE_CAPACITY,
+    buffers: [MAX_MAGAZINE_CAPACITY]u32 = [_]u32{0} ** MAX_MAGAZINE_CAPACITY,
     count: usize = 0,
 };
 
 threadlocal var tl_magazine: LocalMagazine = .{};
+
+pub fn configureMagazine(capacity: usize, refill: usize) void {
+    const clamped_cap = std.math.clamp(capacity, 16, MAX_MAGAZINE_CAPACITY);
+    const clamped_refill = std.math.clamp(refill, 8, clamped_cap);
+    g_magazine_capacity = clamped_cap;
+    g_magazine_batch_refill = clamped_refill;
+}
 
 inline fn lockAllocLock(header: *ShmPoolHeader) void {
     // TTAS: 优先在本地缓存行上只读自旋，避免无谓触发跨核总线独占风暴
@@ -298,7 +313,7 @@ pub fn shmAllocBufferWithWatermark(allow_critical: bool) ?u32 {
         available -= critical_reserve;
     }
 
-    const refill_count = @min(MAGAZINE_BATCH_REFILL, available);
+    const refill_count = @min(g_magazine_batch_refill, available);
     if (refill_count == 0) return null;
 
     var i: usize = 0;
@@ -357,7 +372,7 @@ pub fn shmReleaseBuffer(buf_idx: u32) void {
             if (current != 1) return;
 
             // 快速路径：放入本地 Magazine (0 自旋锁)
-            if (tl_magazine.count < MAGAZINE_CAPACITY) {
+            if (tl_magazine.count < g_magazine_capacity) {
                 // 维持 ref_counts 为 1 供本地复用分配
                 ref_counts[buf_idx].store(1, .release);
                 tl_magazine.buffers[tl_magazine.count] = buf_idx;
@@ -365,9 +380,9 @@ pub fn shmReleaseBuffer(buf_idx: u32) void {
                 return;
             }
 
-            // 本地 Magazine 已满，批量将一半 (32块) 刷回全局 free_stack
+            // 本地 Magazine 已满，批量将一半刷回全局 free_stack
             lockAllocLock(header);
-            const flush_count = MAGAZINE_BATCH_REFILL;
+            const flush_count = g_magazine_batch_refill;
             var i: usize = 0;
             while (i < flush_count and tl_magazine.count > 0) : (i += 1) {
                 tl_magazine.count -= 1;
@@ -1151,6 +1166,17 @@ test "P1-3: shm magazine alloc release drain accounting with synthetic pool" {
     try testing.expect(!rxRingHasPending());
     header.rx_write_index.store(1, .release);
     try testing.expect(rxRingHasPending());
+
+    // Magazine 容量动态配置与边界钳制。
+    configureMagazine(2048, 2048);
+    try testing.expectEqual(MAX_MAGAZINE_CAPACITY, g_magazine_capacity);
+    try testing.expectEqual(MAX_MAGAZINE_CAPACITY, g_magazine_batch_refill);
+    configureMagazine(8, 4);
+    try testing.expectEqual(@as(usize, 16), g_magazine_capacity);
+    try testing.expectEqual(@as(usize, 8), g_magazine_batch_refill);
+    configureMagazine(MAGAZINE_CAPACITY, MAGAZINE_BATCH_REFILL);
+    try testing.expectEqual(MAGAZINE_CAPACITY, g_magazine_capacity);
+    try testing.expectEqual(MAGAZINE_BATCH_REFILL, g_magazine_batch_refill);
 
     completed = true;
 }
