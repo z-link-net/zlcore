@@ -3,8 +3,10 @@
 // tls_handshake.zig 通过别名保持 `tls_handshake.CertificateCredentials` 等原路径兼容。
 
 const std = @import("std");
+const builtin = @import("builtin");
 const EcdsaP256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
 
+/// 内置测试用自签证书（明文注明仅供测试/mock 夹具，严禁用于生产）
 pub const DEFAULT_CERT_PEM: []const u8 =
     "-----BEGIN CERTIFICATE-----\n" ++
     "MIIBfTCCASOgAwIBAgIUYuVDGvXNWAgvvt2LOQqWJxtuTKIwCgYIKoZIzj0EAwIw\n" ++
@@ -18,6 +20,7 @@ pub const DEFAULT_CERT_PEM: []const u8 =
     "4Q==\n" ++
     "-----END CERTIFICATE-----\n";
 
+/// 内置测试用自签私钥（明文注明仅供测试/mock 夹具，严禁用于生产）
 pub const DEFAULT_KEY_PEM: []const u8 =
     "-----BEGIN PRIVATE KEY-----\n" ++
     "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg4Dhq5uk6EJaJshII\n" ++
@@ -99,8 +102,20 @@ pub const CertificateCredentials = struct {
     keypair: EcdsaP256.KeyPair,
     allocator: ?std.mem.Allocator = null,
 
+    /// 获取内置测试凭据。
+    /// 生产模式下（非 test 编译分支且非 Debug/mock 模式）严禁回退使用内置硬编码私钥，
+    /// 未配置凭据时必须 fail-closed 报错（BuiltinCredentialsDisabledInProduction）。
+    /// 内置测试密钥仅限 test 编译分支 (builtin.is_test) 或显式测试 mock。
     pub fn default() !CertificateCredentials {
-        // 检查内置默认证书是否过期（有效期至 2027-10-07）
+        if (!builtin.is_test and builtin.mode != .Debug) {
+            return error.BuiltinCredentialsDisabledInProduction;
+        }
+        return getTestMockCredentials();
+    }
+
+    /// 显式测试/开发 mock 凭据生成函数（仅用于单测、本地调试集成测试）
+    pub fn getTestMockCredentials() !CertificateCredentials {
+        // 检查内置默认测试证书是否过期（有效期至 2027-10-07）
         // 超期后应通过 loadFromFiles 加载外部证书
         var ts: std.os.linux.timespec = undefined;
         _ = std.os.linux.clock_gettime(.REALTIME, &ts);
@@ -109,7 +124,7 @@ pub const CertificateCredentials = struct {
         if (now_ts > expiry_ts) {
             // P3-14: Release 模式下 fail-closed，禁止使用过期证书继续握手。
             // Debug 模式仅 warn，便于开发测试环境使用内置证书。
-            if (@import("builtin").mode != .Debug) {
+            if (builtin.mode != .Debug) {
                 return error.CertificateExpired;
             }
             std.log.warn("内置默认证书已过期，请通过 loadFromFiles 加载有效证书", .{});
@@ -133,7 +148,12 @@ pub const CertificateCredentials = struct {
         const cert_der = try decodeBase64Pem(allocator, cert_pem, "-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----");
         errdefer allocator.free(cert_der);
 
-        const key_der = try decodeBase64Pem(allocator, key_pem, "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----");
+        const key_der = decodeBase64Pem(allocator, key_pem, "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----") catch |err| blk: {
+            if (err == error.MarkerNotFound) {
+                break :blk try decodeBase64Pem(allocator, key_pem, "-----BEGIN EC PRIVATE KEY-----", "-----END EC PRIVATE KEY-----");
+            }
+            return err;
+        };
         defer allocator.free(key_der);
 
         // ASN.1 DER 结构化解析 PKCS#8 PrivateKeyInfo:
@@ -197,4 +217,16 @@ test "tls_cert: builtin certificate keeps >= 90 days remaining validity (expiry 
         std.log.err("内置默认证书剩余有效期不足 90 天（剩余 {d} 天），请在门禁变红前轮换内置证书", .{@divTrunc(remaining, 86400)});
     }
     try testing.expect(remaining >= horizon);
+}
+
+test "tls_cert: default credentials succeed in test environment" {
+    var creds = try CertificateCredentials.default();
+    defer creds.deinit();
+    try std.testing.expect(creds.cert_der.len > 0);
+}
+
+test "tls_cert: mock credentials helper returns valid mock keypair" {
+    var creds = try CertificateCredentials.getTestMockCredentials();
+    defer creds.deinit();
+    try std.testing.expect(creds.cert_der.len > 0);
 }

@@ -164,9 +164,13 @@ pub const SoftwareServerConn = struct {
                     // 配置了 cert_file/key_file 时必须使用该证书，不允许静默回退内置自签证书
                     // GM 定性：这里 fallback 的是 ECDSA P-256 内置证书（非 SM2 证书），
                     // tls_sm4_gcm_sm3 套件仅 SM4 记录层符合国密，签名侧不满足 GB/T 38636。
-                    var default_creds: tls_handshake.CertificateCredentials = try tls_handshake.getDefaultCredentials();
-                    defer default_creds.deinit();
-                    const creds_ptr = self.creds orelse &default_creds;
+                    // 生产模式下未配置凭据将触发 BuiltinCredentialsDisabledInProduction fail-closed。
+                    var fallback_creds: ?tls_handshake.CertificateCredentials = null;
+                    defer if (fallback_creds) |*fc| fc.deinit();
+                    const creds_ptr = if (self.creds) |c| c else blk: {
+                        fallback_creds = try tls_handshake.getDefaultCredentials();
+                        break :blk &fallback_creds.?;
+                    };
                     const resp_len = try tls_handshake.buildServerHelloResponseWithCreds(&hs_keys, creds_ptr, &temp_resp);
                     if (out.len < resp_len) {
                         return traits.HandshakeResult{ .need_write = resp_len };
