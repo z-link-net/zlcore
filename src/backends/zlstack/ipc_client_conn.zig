@@ -130,14 +130,16 @@ pub fn mapIpcError(status: i32) anyerror {
         .ADDR_IN_USE => error.AddressInUse,
         .CLOSED => error.Closed,
         .BUFFER_TOO_SMALL => error.BufferTooSmall,
+        .DNS_NOT_CONFIGURED => error.DnsNotConfigured,
     };
 }
 
 const testing = std.testing;
 
-test "mapIpcError: 13 个已定义状态码逐值映射（与 zlstack-abi error.zig 对齐）" {
+test "mapIpcError: 已定义状态码逐值映射（与 zlstack-abi error.zig 对齐）" {
     const cases = [_]struct { status: i32, expected: anyerror }{
         .{ .status = -1, .expected = error.WouldBlock },
+        .{ .status = -13, .expected = error.DnsNotConfigured },
         .{ .status = -2, .expected = error.BadFd },
         .{ .status = -3, .expected = error.OutOfMemory },
         .{ .status = -4, .expected = error.InvalidArgument },
@@ -155,9 +157,9 @@ test "mapIpcError: 13 个已定义状态码逐值映射（与 zlstack-abi error.
 }
 
 test "mapIpcError: 未知 status 不 trap，统一 IpcUnknownStatus 并保留原值" {
-    // -13 是紧邻已定义区间的下一个码（最可能的新增位置），
+    // -14 是紧邻已定义区间的下一个码（最可能的新增位置），
     // -100 是 UNKNOWN(-99) 之外，INT_MAX 模拟被踩脏/未初始化的 status 字段。
-    const unknown = [_]i32{ -13, -100, std.math.maxInt(i32) };
+    const unknown = [_]i32{ -14, -100, std.math.maxInt(i32) };
     for (unknown) |status| {
         try testing.expectEqual(@as(anyerror, error.IpcUnknownStatus), mapIpcError(status));
         try testing.expectEqual(status, lastUnknownIpcStatus().?);

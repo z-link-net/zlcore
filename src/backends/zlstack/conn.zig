@@ -167,8 +167,17 @@ pub inline fn allocConn() !*Connection {
         c.partial_desc = null;
         c.rx_failed = false;
         c.rx_error_pending = false;
+        c.rx_error_worker_id = 0;
+        c.setState(.init);
+        c.rx_eventfd = -1;
+        c.tx_eventfd = -1;
         c.last_tx_notify_ns.store(0, .monotonic);
         c.mutex = .{};
+        c.ipc_owned = false;
+        c.direct_mode = false;
+        c.owner_worker_id = 0;
+        c.queue_id = 0;
+        c.free_next = null;
         return c;
     }
     const c = try std.heap.c_allocator.create(Connection);
@@ -493,4 +502,29 @@ test "P1-3: eventQueueProjection app-token hashing stays in worker range" {
 
     // 普通 handle 走 decodeShard 分支：结果同样落在 worker 区间。
     try testing.expect(eventQueueProjection(7) < 4);
+}
+
+
+test "conn: pooled connection resets ownership and worker state" {
+    const original = try allocConn();
+    original.setState(.connected);
+    original.ipc_owned = true;
+    original.direct_mode = true;
+    original.owner_worker_id = 9;
+    original.queue_id = 7;
+    original.rx_error_worker_id = 3;
+    original.rx_eventfd = 123;
+    original.tx_eventfd = 124;
+    releaseConn(original);
+    const reused = try allocConn();
+    defer releaseConn(reused);
+    try std.testing.expectEqual(original, reused);
+    try std.testing.expectEqual(ConnState.init, reused.getState());
+    try std.testing.expect(!reused.ipc_owned);
+    try std.testing.expect(!reused.direct_mode);
+    try std.testing.expectEqual(@as(u16, 0), reused.owner_worker_id);
+    try std.testing.expectEqual(@as(u8, 0), reused.queue_id);
+    try std.testing.expectEqual(@as(u16, 0), reused.rx_error_worker_id);
+    try std.testing.expectEqual(@as(i32, -1), reused.rx_eventfd);
+    try std.testing.expectEqual(@as(i32, -1), reused.tx_eventfd);
 }

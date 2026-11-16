@@ -113,6 +113,10 @@ pub fn enqueuePendingClose(conn_id: u64) void {
     pending_closes_mutex.lock();
     const appended = blk: {
         pending_closes.append(std.heap.c_allocator, conn_id) catch break :blk false;
+        // Publish the count before releasing the same lock used by the
+        // consumer. Otherwise a concurrent flush can drain the item and reset
+        // the count before this producer increments it, leaving a phantom.
+        _ = g_pending_close_count.fetchAdd(1, .release);
         break :blk true;
     };
     pending_closes_mutex.unlock();
@@ -129,9 +133,45 @@ pub fn enqueuePendingClose(conn_id: u64) void {
         };
         return;
     }
+}
 
-    // 只有真正入队才计数：g_pending_close_count 必须与 items.len 一一对应。
-    _ = g_pending_close_count.fetchAdd(1, .release);
+test "close_queue: concurrent producers publish queue and count together" {
+    const Runner = struct {
+        done: std.atomic.Value(bool) = .init(false),
+        failures: std.atomic.Value(usize) = .init(0),
+
+        fn produce(self: *@This()) void {
+            for (0..10000) |i| enqueuePendingClose(@intCast(i + 1));
+            self.done.store(true, .release);
+        }
+
+        fn observe(self: *@This()) void {
+            while (!self.done.load(.acquire)) {
+                pending_closes_mutex.lock();
+                if (g_pending_close_count.load(.acquire) != pending_closes.items.len)
+                    _ = self.failures.fetchAdd(1, .monotonic);
+                pending_closes_mutex.unlock();
+            }
+        }
+    };
+    pending_closes_mutex.lock();
+    const saved_len = pending_closes.items.len;
+    const saved_count = g_pending_close_count.load(.acquire);
+    pending_closes_mutex.unlock();
+    try std.testing.expectEqual(saved_len, saved_count);
+    var runner: Runner = .{};
+    const observer = try std.Thread.spawn(.{}, Runner.observe, .{&runner});
+    runner.produce();
+    observer.join();
+    pending_closes_mutex.lock();
+    const final_len = pending_closes.items.len;
+    const final_count = g_pending_close_count.load(.acquire);
+    pending_closes.items.len = saved_len;
+    g_pending_close_count.store(saved_count, .release);
+    pending_closes_mutex.unlock();
+    try std.testing.expectEqual(@as(usize, 0), runner.failures.load(.acquire));
+    try std.testing.expectEqual(saved_len + 10000, final_len);
+    try std.testing.expectEqual(final_len, final_count);
 }
 
 test "close_queue: enqueuePendingClose keeps count and queue length in sync" { // 该测试只验证不变式（计数 == 队列长度），不触发 OOM 分支。

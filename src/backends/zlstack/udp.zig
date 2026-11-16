@@ -98,34 +98,14 @@ inline fn udpCacheIdx(handle: u64) usize {
     return @intCast(handle & UDP_CACHE_MASK);
 }
 
-/// 取引用：优先尝试无锁原子缓存快路径；未命中时带锁查 map 并回填无锁缓存。
+/// Acquire the map reference while holding the lock so close cannot free it.
 fn acquireSock(handle: UdpHandle) ?*UdpSocket {
     if (handle == 0) return null;
-    // 快速路径：原子无锁直接映射缓存
-    const idx = udpCacheIdx(handle);
-    const entry = &g_udp_cache[idx];
-    if (entry.handle.load(.acquire) == handle) {
-        const raw = entry.sock.load(.acquire);
-        if (raw != 0) {
-            const sock: *UdpSocket = @ptrFromInt(raw);
-            const prev_refs = sock.refs.fetchAdd(1, .acquire);
-            if (prev_refs > 0) {
-                if (sock.handle == handle and sockState(sock) != .closed) {
-                    return sock;
-                }
-            }
-            _ = sock.refs.fetchSub(1, .release);
-        }
-    }
-
-    // 慢速路径：带锁查 map 并回填无锁缓存
     udp_mutex.lock();
     defer udp_mutex.unlock();
     const sock = udp_sockets.get(handle) orelse return null;
     if (sockState(sock) == .closed) return null;
     _ = sock.refs.fetchAdd(1, .monotonic);
-    entry.sock.store(@intFromPtr(sock), .monotonic);
-    entry.handle.store(handle, .release);
     return sock;
 }
 
@@ -143,6 +123,16 @@ fn rollbackDaemonListener(listener_id: u64) void {
         // 回滚失败会留下 daemon 侧孤儿端口，必须留痕。
         swallowed.note(.ipc_best_effort);
     };
+}
+
+/// A repeated daemon bind may return the existing app-wide listener handle.
+/// Do not replace the socket and connection objects already owned by the map.
+fn alreadyOpen(handle: UdpHandle, port: u16) !bool {
+    udp_mutex.lock();
+    defer udp_mutex.unlock();
+    const existing = udp_sockets.get(handle) orelse return false;
+    if (existing.local_port != port or sockState(existing) == .closed) return error.BadFd;
+    return true;
 }
 
 pub fn udpOpen(local_port: u16) !UdpHandle {
@@ -163,7 +153,38 @@ pub fn udpOpen(local_port: u16) !UdpHandle {
     if (resp.status != 0) return ipc_client.mapIpcError(resp.status);
 
     const listener_id = resp.listener_id;
+    if (try alreadyOpen(listener_id, local_port)) return listener_id;
 
+    return installUdpSocket(listener_id, local_port);
+}
+
+pub const AutoUdp = struct { handle: UdpHandle, port: u16 };
+
+/// Ask a capable daemon for a fresh, exclusive ephemeral UDP port.
+pub fn udpOpenAuto() !AutoUdp {
+    try ipc_client.initRuntime();
+    if (!ipc_client.supportsUdpAuto()) return error.Unsupported;
+    runtime.lockControlMutex("udpOpenAuto");
+    defer runtime.control_mutex.unlock();
+    const resp = try ipc_client.issueIpcCommand(ipc.uds_fd, zabi.ipc.BindUdpAutoResp, .bind_udp_auto, zabi.ipc.BindUdpAutoReq{}, null, null);
+    if (resp.status != 0) return ipc_client.mapIpcError(resp.status);
+    if (resp.listener_id == 0 or resp.port < 49152 or resp.reserved != 0) {
+        if (resp.listener_id != 0) {
+            udp_mutex.lock();
+            const known = udp_sockets.contains(resp.listener_id);
+            udp_mutex.unlock();
+            if (!known) rollbackDaemonListener(resp.listener_id);
+        }
+        return error.InvalidResponse;
+    }
+    if (try alreadyOpen(resp.listener_id, resp.port)) return error.InvalidResponse;
+    const handle = try installUdpSocket(resp.listener_id, resp.port);
+    return .{ .handle = handle, .port = resp.port };
+}
+
+/// Called with control_mutex held; rollback closes the daemon listener if a
+/// local object cannot be installed.
+fn installUdpSocket(listener_id: u64, local_port: u16) !UdpHandle {
     // 失败路径必须成对回收 {本地 sock, map 条目, daemon listener, conn 对象}，
     // 否则会出现孤儿端口 / 泄漏 / 半初始化状态。
     const sock = UdpSocket.create(listener_id, local_port) catch |err| {
@@ -247,8 +268,9 @@ pub fn udpClose(handle: UdpHandle) !void {
         _ = std.os.linux.close(tx_fd);
     }
 
-    transfer.close(handle) catch {
+    transfer.close(handle) catch |err| {
         swallowed.note(.ipc_best_effort);
+        std.log.warn("udpClose: local close could not be queued handle={} err={}", .{ handle, err });
     };
 
     // drop map 引用；并发中的 send/recv 仍持有引用，最后一个释放者负责 destroy。
@@ -440,11 +462,12 @@ pub fn udpRecv(handle: UdpHandle, out: []u8) !UdpRecv {
     sock.mutex.lock();
     defer sock.mutex.unlock();
 
+    const buffers = shm.g_buffers orelse return error.WouldBlock;
     var udp_desc: zabi.shm_pool.ShmUdpDesc = undefined;
-    if (shm.poolUdpRxPop(&udp_desc)) {
+    if (shm.poolUdpRxForPort(sock.local_port, &udp_desc)) {
         const read_len = @min(out.len, udp_desc.data_len);
         const base_idx = udp_desc.slot_id * shm.g_buffer_size + udp_desc.data_offset;
-        const slice = if (shm.g_buffers) |buffers| buffers[base_idx .. base_idx + udp_desc.data_len] else return error.WouldBlock;
+        const slice = buffers[base_idx .. base_idx + udp_desc.data_len];
         @memcpy(out[0..read_len], slice[0..read_len]);
         shm.shmReleaseBuffer(udp_desc.slot_id);
         return .{
@@ -453,15 +476,6 @@ pub fn udpRecv(handle: UdpHandle, out: []u8) !UdpRecv {
             .remote_ip = udp_desc.src_ip,
             .remote_port = udp_desc.src_port,
         };
-    }
-
-    var desc: ShmDescriptor = undefined;
-    if (shm.poolRxPop(&desc)) {
-        const read_len = @min(out.len, desc.len);
-        const slice = if (shm.g_buffers) |buffers| buffers[desc.buf_index * shm.g_buffer_size .. desc.buf_index * shm.g_buffer_size + desc.len] else return error.WouldBlock;
-        @memcpy(out[0..read_len], slice[desc.offset .. desc.offset + read_len]);
-        shm.shmReleaseBuffer(desc.buf_index);
-        return .{ .n = read_len, .conn_id = handle };
     }
 
     return error.WouldBlock;
@@ -474,10 +488,11 @@ pub fn recvZc(handle: UdpHandle) !conn.ZcBuffer {
     sock.mutex.lock();
     defer sock.mutex.unlock();
 
+    const buffers = shm.g_buffers orelse return error.WouldBlock;
     var udp_desc: zabi.shm_pool.ShmUdpDesc = undefined;
-    if (shm.poolUdpRxPop(&udp_desc)) {
+    if (shm.poolUdpRxForPort(sock.local_port, &udp_desc)) {
         const base_idx = udp_desc.slot_id * shm.g_buffer_size + udp_desc.data_offset;
-        const slice = if (shm.g_buffers) |buffers| buffers[base_idx .. base_idx + udp_desc.data_len] else return error.WouldBlock;
+        const slice = buffers[base_idx .. base_idx + udp_desc.data_len];
         return conn.ZcBuffer{
             .data = slice,
             .handle = @ptrFromInt(@as(usize, udp_desc.slot_id) + 2),
@@ -491,10 +506,11 @@ pub fn recvUdpZc(handle: UdpHandle) !@import("../../traits/socket.zig").UdpDatag
     const sock = acquireSock(handle) orelse return error.BadFd;
     defer releaseSock(sock);
 
+    const buffers = shm.g_buffers orelse return error.WouldBlock;
     var udp_desc: zabi.shm_pool.ShmUdpDesc = undefined;
-    if (shm.poolUdpRxPop(&udp_desc)) {
+    if (shm.poolUdpRxForPort(sock.local_port, &udp_desc)) {
         const base_idx = udp_desc.slot_id * shm.g_buffer_size + udp_desc.data_offset;
-        const slice = if (shm.g_buffers) |buffers| buffers[base_idx .. base_idx + udp_desc.data_len] else return error.WouldBlock;
+        const slice = buffers[base_idx .. base_idx + udp_desc.data_len];
         return .{
             .data = slice,
             .remote_ip = udp_desc.src_ip,
@@ -519,7 +535,8 @@ pub fn recvUdpBatchZc(handle: UdpHandle, out: []@import("../../traits/socket.zig
 
     var descs: [64]zabi.shm_pool.ShmUdpDesc = undefined;
     const max_batch = @min(out.len, 64);
-    const popped = shm.poolUdpRxPopCachedBatch(null, descs[0..max_batch]);
+    var popped: usize = 0;
+    while (popped < max_batch and shm.poolUdpRxForPort(sock.local_port, &descs[popped])) : (popped += 1) {}
     if (popped == 0) return 0;
 
     for (0..popped) |i| {
@@ -751,4 +768,129 @@ test "P1-3: udp sock refcount lifecycle across cached acquire paths" {
     g_udp_cache[idx].handle.store(0, .release);
     g_udp_cache[idx].sock.store(0, .monotonic);
     releaseSock(sock);
+}
+
+test "udp: duplicate daemon handle reuses the existing socket" {
+    const handle: UdpHandle = 0xf123456789;
+    const sock = try UdpSocket.create(handle, 44001);
+    {
+        udp_mutex.lock();
+        defer udp_mutex.unlock();
+        udp_sockets.put(handle, sock) catch |err| {
+            releaseSock(sock);
+            return err;
+        };
+    }
+    defer {
+        udp_mutex.lock();
+        _ = udp_sockets.remove(handle);
+        udp_mutex.unlock();
+        releaseSock(sock);
+    }
+    try std.testing.expect(try alreadyOpen(handle, 44001));
+    try std.testing.expectError(error.BadFd, alreadyOpen(handle, 44002));
+    try std.testing.expectEqual(@as(u32, 1), sock.refs.load(.acquire));
+    sock.state.store(@intFromEnum(conn.ConnState.closed), .release);
+    try std.testing.expectError(error.BadFd, alreadyOpen(handle, 44001));
+}
+
+/// Readiness uses the same worker affinity and destination selection as receive.
+pub fn udpHasPending(handle: UdpHandle) bool {
+    const sock = acquireSock(handle) orelse return false;
+    defer releaseSock(sock);
+    return shm.poolUdpRxForPort(sock.local_port, null);
+}
+
+test "udp: socket receives isolate interleaved ports and transfer leases exactly once" {
+    const testing = std.testing;
+    const first_handle: UdpHandle = 778101;
+    const second_handle: UdpHandle = 778102;
+    const first = try UdpSocket.create(first_handle, 41001);
+    const second = try UdpSocket.create(second_handle, 41002);
+    udp_mutex.lock();
+    defer udp_mutex.unlock();
+    try udp_sockets.put(first_handle, first);
+    try udp_sockets.put(second_handle, second);
+    // acquireSock takes udp_mutex, so release it during the exercise.
+    udp_mutex.unlock();
+    defer {
+        udp_mutex.lock();
+        _ = udp_sockets.remove(first_handle);
+        _ = udp_sockets.remove(second_handle);
+        for ([_]UdpHandle{ first_handle, second_handle }) |handle| {
+            g_udp_cache[udpCacheIdx(handle)].handle.store(0, .release);
+            g_udp_cache[udpCacheIdx(handle)].sock.store(0, .monotonic);
+        }
+        releaseSock(first);
+        releaseSock(second);
+    }
+    const header = try testing.allocator.create(shm.ShmPoolHeader);
+    defer testing.allocator.destroy(header);
+    var saved = shm.ShmContext{};
+    saved.syncFromGlobals();
+    const old_worker = shm.tl_worker_id;
+    defer {
+        _ = shm.shmDrainLocalMagazine();
+        saved.syncToGlobals();
+        shm.tl_worker_id = old_worker;
+    }
+    try testing.expectEqual(@as(usize, 0), shm.localMagazineCount());
+    header.* = std.mem.zeroes(shm.ShmPoolHeader);
+    header.buffer_count = 5;
+    header.buffer_size = 8;
+    header.udp_sub_ring_capacity = 4;
+    header.udp_sub_ring_mask = 3;
+    var refs: [5]std.atomic.Value(u32) = undefined;
+    for (&refs) |*ref| ref.* = .init(1);
+    var free_stack: [5]u32 = undefined;
+    var backing: [40]u8 = @splat(0);
+    var ring: [4 * zabi.shm_pool.MAX_SHM_SHARDS]zabi.shm_pool.ShmUdpDesc = undefined;
+    for (0..4) |i| {
+        ring[i] = std.mem.zeroes(zabi.shm_pool.ShmUdpDesc);
+        ring[i].slot_id = @intCast(i + 1);
+        ring[i].dst_port = if (i % 2 == 0) 41001 else 41002;
+        ring[i].src_port = @intCast(500 + i);
+        ring[i].data_len = 1;
+        backing[(i + 1) * 8] = @intCast('a' + i);
+    }
+    header.udp_rx_sub_rings[0].write_index.store(4, .release);
+    var fixture = shm.ShmContext{
+        .pool_header = header,
+        .udp_rx_ring = &ring,
+        .buffers = &backing,
+        .ref_counts = &refs,
+        .free_stack = &free_stack,
+        .buffer_size = 8,
+        .buffer_count = 5,
+    };
+    fixture.syncToGlobals();
+    shm.tl_worker_id = null;
+    try testing.expect(udpHasPending(first_handle));
+    try testing.expect(udpHasPending(second_handle));
+    const lease = try recvUdpZc(second_handle);
+    try testing.expectEqualStrings("b", lease.data);
+    try testing.expectEqual(@as(u16, 41002), lease.local_port);
+    try testing.expectEqual(@as(u16, 501), lease.remote_port);
+    try testing.expectEqual(@as(usize, 0), shm.localMagazineCount());
+    try testing.expectEqual(@as(u32, 1), refs[2].load(.acquire));
+    var output: [8]u8 = undefined;
+    const copied = try udpRecv(first_handle, &output);
+    try testing.expectEqualStrings("a", output[0..copied.n]);
+    try testing.expectEqual(@as(usize, 1), shm.localMagazineCount());
+    const copied_second = try udpRecv(first_handle, &output);
+    try testing.expectEqualStrings("c", output[0..copied_second.n]);
+    try testing.expect(!udpHasPending(first_handle));
+    try testing.expectError(error.WouldBlock, udpRecv(first_handle, &output));
+    try testing.expect(udpHasPending(second_handle));
+    const last = try recvUdpZc(second_handle);
+    try testing.expectEqualStrings("d", last.data);
+    try testing.expect(!udpHasPending(second_handle));
+    // The two copy receives returned their buffers; ZC leases remain owned by
+    // the caller until their encoded slot handles are explicitly released.
+    try testing.expectEqual(@as(usize, 2), shm.localMagazineCount());
+    shm.shmReleaseBuffer(@intCast(@intFromPtr(lease.lease_handle.?) - 2));
+    shm.shmReleaseBuffer(@intCast(@intFromPtr(last.lease_handle.?) - 2));
+    _ = shm.shmDrainLocalMagazine();
+    try testing.expectEqual(@as(u32, 4), header.free_stack_top);
+    for (refs[1..]) |ref| try testing.expectEqual(@as(u32, 0), ref.load(.acquire));
 }

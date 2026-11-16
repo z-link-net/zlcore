@@ -188,6 +188,8 @@ pub const quic = struct {
 };
 
 test {
+    _ = @import("backends/zlstack/dns_wire.zig");
+    _ = @import("backends/zlstack/dns_query.zig");
     _ = @import("protocols/udp.zig");
     _ = @import("impl/tls/tls_test.zig");
     _ = @import("impl/tls/sm_crypto.zig");

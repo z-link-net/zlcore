@@ -113,6 +113,8 @@ fn releaseInFlight() void {
 }
 
 var test_pending_command: PendingCommand = undefined;
+var dns_config_supported = std.atomic.Value(bool).init(false);
+var udp_auto_supported = std.atomic.Value(bool).init(false);
 
 fn registerAppOnFd(fd: i32, msg_type: IpcMsgType, pid: i32, worker_count: u32) !RegisterAppResp {
     const req = RegisterAppReq{
@@ -386,6 +388,8 @@ pub fn initRuntime() !void {
         shm.g_control_shm = null;
     }
 
+    dns_config_supported.store(resp.negotiated_capabilities & zabi.ipc.NEG_CAP_DNS_CONFIG != 0, .release);
+    udp_auto_supported.store(resp.negotiated_capabilities & zabi.ipc.NEG_CAP_UDP_AUTO != 0, .release);
     runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
     // Task 5.1: 记录协商后的控制环 ABI 信息，便于运维诊断容量是否匹配预期
     if (shm.g_control_shm != null) {
@@ -1513,4 +1517,67 @@ test "ipc_client: acceptBatch SHM fast path installs connections and compacts th
 
     if (conn.removeConnCached(id_a)) |c| conn.releaseConn(c);
     if (conn.removeConnCached(id_b)) |c| conn.releaseConn(c);
+}
+
+/// Returns the daemon DNS settings without probing old daemons.
+pub fn getDnsConfig() !zabi.ipc.GetDnsConfigResp {
+    try initRuntime();
+    if (!dns_config_supported.load(.acquire)) return error.Unsupported;
+    runtime.lockControlMutex("getDnsConfig");
+    defer runtime.control_mutex.unlock();
+    const resp = try issueIpcCommand(ipc.uds_fd, zabi.ipc.GetDnsConfigResp, .get_dns_config, zabi.ipc.GetDnsConfigReq{}, null, null);
+    if (resp.status != 0) return mapIpcError(resp.status);
+    try validateDnsConfig(resp);
+    return resp;
+}
+
+test "ipc_client: DNS config does not probe an unsupported daemon" {
+    const old_state = runtime.init_state.load(.acquire);
+    const old_capability = dns_config_supported.load(.acquire);
+    defer {
+        runtime.init_state.store(old_state, .release);
+        dns_config_supported.store(old_capability, .release);
+    }
+    runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
+    dns_config_supported.store(false, .release);
+    try std.testing.expectError(error.Unsupported, getDnsConfig());
+}
+
+fn validateDnsConfig(resp: zabi.ipc.GetDnsConfigResp) !void {
+    if (resp.version != 1 or resp.server_count > resp.servers.len or resp.timeout_ms < 100 or resp.timeout_ms > 5000 or resp.attempts == 0 or resp.attempts > 3) return error.InvalidDnsConfig;
+    for (resp.servers[0..resp.server_count]) |server| {
+        if (server.port == 0 or server.reserved != 0 or server.ipv4[0] == 0 or server.ipv4[0] == 127 or server.ipv4[0] >= 224) return error.InvalidDnsConfig;
+    }
+}
+
+test "ipc_client: DNS settings reject malformed daemon responses" {
+    var resp = zabi.ipc.GetDnsConfigResp{ .server_count = 1, .timeout_ms = 1000, .attempts = 2 };
+    resp.servers[0] = .{ .ipv4 = .{ 192, 0, 2, 53 }, .port = 53 };
+    try validateDnsConfig(resp);
+    resp.servers[0].ipv4[0] = 127;
+    try std.testing.expectError(error.InvalidDnsConfig, validateDnsConfig(resp));
+    resp.servers[0].ipv4[0] = 192;
+    resp.servers[0].reserved = 1;
+    try std.testing.expectError(error.InvalidDnsConfig, validateDnsConfig(resp));
+    resp.servers[0].reserved = 0;
+    resp.server_count = 3;
+    try std.testing.expectError(error.InvalidDnsConfig, validateDnsConfig(resp));
+}
+
+/// Only call after initRuntime; absent capability means an older daemon.
+pub fn supportsUdpAuto() bool {
+    return udp_auto_supported.load(.acquire);
+}
+
+
+test "ipc_client: automatic UDP bind does not probe an older daemon" {
+    const old_state = runtime.init_state.load(.acquire);
+    const old_capability = udp_auto_supported.load(.acquire);
+    defer {
+        runtime.init_state.store(old_state, .release);
+        udp_auto_supported.store(old_capability, .release);
+    }
+    runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
+    udp_auto_supported.store(false, .release);
+    try std.testing.expectError(error.Unsupported, @import("udp.zig").udpOpenAuto());
 }

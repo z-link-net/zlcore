@@ -229,6 +229,8 @@ fn decodeIpcMsgType(raw: u8) ?zabi.ipc.IpcMsgType {
         @intFromEnum(zabi.ipc.IpcMsgType.async_event) => .async_event,
         @intFromEnum(zabi.ipc.IpcMsgType.bind_port_all) => .bind_port_all,
         @intFromEnum(zabi.ipc.IpcMsgType.bind_udp_port) => .bind_udp_port,
+        @intFromEnum(zabi.ipc.IpcMsgType.get_dns_config) => .get_dns_config,
+        @intFromEnum(zabi.ipc.IpcMsgType.bind_udp_auto) => .bind_udp_auto,
         @intFromEnum(zabi.ipc.IpcMsgType.register_worker) => .register_worker,
         @intFromEnum(zabi.ipc.IpcMsgType.handoff_takeover) => .handoff_takeover,
         @intFromEnum(zabi.ipc.IpcMsgType.share_umem) => .share_umem,
@@ -240,6 +242,8 @@ fn decodeIpcMsgType(raw: u8) ?zabi.ipc.IpcMsgType {
 fn expectedResponseLen(msg_type: zabi.ipc.IpcMsgType) ?usize {
     return switch (msg_type) {
         .register_app => @sizeOf(zabi.ipc.RegisterAppResp),
+        .get_dns_config => @sizeOf(zabi.ipc.GetDnsConfigResp),
+        .bind_udp_auto => @sizeOf(zabi.ipc.BindUdpAutoResp),
         .bind_port, .bind_port_all, .bind_udp_port => @sizeOf(zabi.ipc.BindPortResp),
         .connect_req => @sizeOf(zabi.ipc.ConnectResp),
         .accept_conn => @sizeOf(zabi.ipc.AcceptConnResp),

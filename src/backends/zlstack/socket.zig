@@ -15,6 +15,7 @@ pub const ipc_client = @import("ipc_client.zig");
 pub const transfer = @import("transfer.zig");
 pub const poll = @import("poll.zig");
 pub const udp = @import("udp.zig");
+pub const dns_query = @import("dns_query.zig");
 pub const shm = @import("shm.zig");
 pub const posix = @import("../../impl/posix/socket.zig");
 
@@ -39,6 +40,7 @@ pub const UdpRecv = udp.UdpRecv;
 
 // Runtime lifecycle + UDS control plane (ipc_client)
 pub const initRuntime = ipc_client.initRuntime;
+pub const getDnsConfig = ipc_client.getDnsConfig;
 pub const getWorkersCount = runtime.getWorkersCount;
 pub const setWorkersCount = runtime.setWorkersCount;
 pub const getQueueCount = runtime.getQueueCount;
@@ -160,9 +162,12 @@ pub const reapOnBatch = poll.reapOnBatch;
 
 // UDP (udp)
 pub const udpOpen = udp.udpOpen;
+pub const udpOpenAuto = udp.udpOpenAuto;
 pub const udpClose = udp.udpClose;
 pub const udpSendTo = udp.udpSendTo;
 pub const udpRecv = udp.udpRecv;
+pub const udpHasPending = udp.udpHasPending;
+pub const dns_client = @import("dns_client.zig");
 pub const recvZc = udp.recvZc;
 pub const recvUdpZc = udp.recvUdpZc;
 pub const recvUdpBatchZc = udp.recvUdpBatchZc;
