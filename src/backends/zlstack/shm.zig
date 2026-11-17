@@ -1,6 +1,7 @@
 const std = @import("std");
 const zabi = @import("zlstack_abi");
 const runtime = @import("runtime.zig");
+const swallowed = @import("../../utils/swallowed.zig");
 
 const ShmDescriptor = zabi.ipc.ShmDescriptor;
 
@@ -359,7 +360,7 @@ pub fn shmReleaseSlab(class: SlabClass, buf_idx: u32) void {
     shmReleaseBuffer(buf_idx);
 }
 
-fn shmReleaseBufferChecked(buf_idx: u32) !void {
+pub fn shmReleaseBufferChecked(buf_idx: u32) !void {
     const header = g_pool_header orelse return error.MissingSharedBufferPool;
     const free_stack = g_free_stack orelse return error.MissingSharedBufferPool;
     const ref_counts = g_ref_counts orelse return error.MissingSharedBufferPool;
@@ -941,14 +942,58 @@ pub fn poolUdpRxPopBatch(caller_worker_id: ?u16, out_descs: []zabi.shm_pool.ShmU
     return total_popped;
 }
 
+fn invalidUdpRingMetadata() error{InvalidUdpRingMetadata} {
+    const previous = swallowed.notePrev(.udp_rx_descriptor);
+    if (previous & 1023 == 0) std.log.warn("invalid UDP RX ring metadata (sampled 1/1024)", .{});
+    return error.InvalidUdpRingMetadata;
+}
+
+fn validateUdpDescriptor(desc: zabi.shm_pool.ShmUdpDesc, buffer_count: u32) error{InvalidUdpDescriptor}!void {
+    if (desc.slot_id == 0 or desc.slot_id >= buffer_count or g_buffer_size == 0 or
+        desc.data_offset > g_buffer_size or desc.data_len > g_buffer_size - desc.data_offset)
+    {
+        const previous = swallowed.notePrev(.udp_rx_descriptor);
+        if (previous & 1023 == 0) std.log.warn("invalid UDP RX descriptor slot={} offset={} len={} (sampled 1/1024)", .{ desc.slot_id, desc.data_offset, desc.data_len });
+        return error.InvalidUdpDescriptor;
+    }
+    const start = std.math.mul(usize, @as(usize, desc.slot_id), @as(usize, g_buffer_size)) catch {
+        swallowed.note(.udp_rx_descriptor);
+        return error.InvalidUdpDescriptor;
+    };
+    const offset_end = @as(usize, desc.data_offset) + @as(usize, desc.data_len);
+    _ = std.math.add(usize, start, offset_end) catch {
+        swallowed.note(.udp_rx_descriptor);
+        return error.InvalidUdpDescriptor;
+    };
+}
+
 /// Selectively consume a port while retaining every other descriptor in the ring.
-/// The drain lock excludes consumers; producers cannot reuse the prefix until
-/// read_index is published. No descriptor or buffer ownership is duplicated.
-pub fn poolUdpRxForPort(port: u16, out: ?*zabi.shm_pool.ShmUdpDesc) bool {
+/// Invalid metadata and descriptors remain untouched for explicit recovery.
+pub fn poolUdpRxForPort(port: u16, out: ?*zabi.shm_pool.ShmUdpDesc) error{ InvalidUdpDescriptor, InvalidUdpRingMetadata }!bool {
+    var ignored: ?*anyopaque = null;
+    return poolUdpRxForPortImpl(port, out, &ignored, .none) catch |err| switch (err) {
+        error.InvalidUdpDescriptor, error.InvalidUdpRingMetadata => |e| return e,
+        else => unreachable, // unreachable-proof: claim is disabled for this call
+    };
+}
+
+pub fn poolUdpRxForPortLeased(port: u16, out: *zabi.shm_pool.ShmUdpDesc, lease: *?*anyopaque) !bool {
+    return poolUdpRxForPortImpl(port, out, lease, .leased);
+}
+
+pub fn poolUdpRxForPortReserved(port: u16, out: *zabi.shm_pool.ShmUdpDesc) !bool {
+    var ignored: ?*anyopaque = null;
+    return poolUdpRxForPortImpl(port, out, &ignored, .reserved);
+}
+
+const UdpClaim = enum { none, leased, reserved };
+fn poolUdpRxForPortImpl(port: u16, out: ?*zabi.shm_pool.ShmUdpDesc, lease: *?*anyopaque, comptime mode: UdpClaim) !bool {
     const ring = g_udp_rx_ring orelse return false;
     const header = g_pool_header orelse return false;
     const capacity = header.udp_sub_ring_capacity;
     const mask = header.udp_sub_ring_mask;
+    if (capacity == 0 or capacity > zabi.shm_pool.DEFAULT_UDP_SUB_RING_CAPACITY or
+        !std.math.isPowerOfTwo(capacity) or mask != capacity - 1) return invalidUdpRingMetadata();
     const step: usize = if (tl_worker_id != null)
         (if (tl_worker_count > 0) @min(@as(usize, tl_worker_count), zabi.shm_pool.MAX_SHM_SHARDS) else zabi.shm_pool.MAX_SHM_SHARDS)
     else
@@ -961,13 +1006,20 @@ pub fn poolUdpRxForPort(port: u16, out: ?*zabi.shm_pool.ShmUdpDesc) bool {
         const read = sub.read_index.load(.monotonic);
         const write = sub.write_index.load(.acquire);
         const count = write -% read;
-        if (count > capacity) continue;
+        if (count > capacity) return invalidUdpRingMetadata();
         var offset: usize = 0;
         while (offset < count) : (offset += 1) {
             const index = shard * capacity + ((read +% offset) & mask);
             if (ring[index].dst_port != port) continue;
+            const desc = ring[index];
+            try validateUdpDescriptor(desc, g_buffer_count);
             if (out) |dest| {
-                dest.* = ring[index];
+                switch (mode) {
+                    .none => {},
+                    .leased => lease.* = try @import("udp_lease.zig").claim(desc.slot_id),
+                    .reserved => try @import("udp_lease.zig").reserve(desc.slot_id),
+                }
+                dest.* = desc;
                 var move = offset;
                 while (move > 0) : (move -= 1) {
                     ring[shard * capacity + ((read +% move) & mask)] =
@@ -1022,9 +1074,20 @@ pub fn poolUdpRxClearPort(port: u16) !usize {
         for (0..count) |offset| {
             const desc = ring[shard * capacity + ((read +% offset) & header.udp_sub_ring_mask)];
             if (desc.dst_port == port and release_error == null) {
-                shmReleaseBufferChecked(desc.slot_id) catch |err| {
-                    release_error = err;
-                };
+                if (desc.slot_id == 0 or desc.slot_id >= header.buffer_count) {
+                    release_error = error.InvalidBufferSlot;
+                } else {
+                    validateUdpDescriptor(desc, header.buffer_count) catch |err| {
+                        release_error = err;
+                    };
+                    const udp_lease = @import("udp_lease.zig");
+                    if (release_error == null) udp_lease.reserve(desc.slot_id) catch |err| {
+                        release_error = err;
+                    };
+                    if (release_error == null) udp_lease.releaseReservedRetained(desc.slot_id) catch |err| {
+                        release_error = err;
+                    };
+                }
                 if (release_error == null) {
                     shard_removed += 1;
                     continue;
@@ -1296,10 +1359,14 @@ test "udp: selective receive preserves full ring peers and ownership across wrap
     const old_header = g_pool_header;
     const old_ring = g_udp_rx_ring;
     const old_worker = tl_worker_id;
+    const old_buffer_count = g_buffer_count;
+    const old_buffer_size = g_buffer_size;
     defer {
         g_pool_header = old_header;
         g_udp_rx_ring = old_ring;
         tl_worker_id = old_worker;
+        g_buffer_count = old_buffer_count;
+        g_buffer_size = old_buffer_size;
     }
     const header = try std.testing.allocator.create(ShmPoolHeader);
     defer std.testing.allocator.destroy(header);
@@ -1309,6 +1376,8 @@ test "udp: selective receive preserves full ring peers and ownership across wrap
     var ring: [4 * zabi.shm_pool.MAX_SHM_SHARDS]zabi.shm_pool.ShmUdpDesc = undefined;
     g_pool_header = header;
     g_udp_rx_ring = &ring;
+    g_buffer_count = 5;
+    g_buffer_size = 8;
     tl_worker_id = null;
     const sub = &header.udp_rx_sub_rings[0];
     sub.read_index.store(6, .monotonic);
@@ -1316,22 +1385,29 @@ test "udp: selective receive preserves full ring peers and ownership across wrap
     for (0..4) |i| {
         var descriptor = std.mem.zeroes(zabi.shm_pool.ShmUdpDesc);
         descriptor.dst_port = if (i % 2 == 0) 100 else 200;
-        descriptor.slot_id = @intCast(i);
+        descriptor.slot_id = @intCast(i + 1);
         ring[(6 + i) & 3] = descriptor;
     }
-    try std.testing.expect(!poolUdpRxForPort(300, null));
+    try std.testing.expect(!try poolUdpRxForPort(300, null));
     try std.testing.expectEqual(@as(u64, 6), sub.read_index.load(.monotonic));
     var descriptor: zabi.shm_pool.ShmUdpDesc = undefined;
-    for ([_]u32{ 1, 3 }) |slot| {
-        try std.testing.expect(poolUdpRxForPort(200, &descriptor));
+    for ([_]u32{ 2, 4 }) |slot| {
+        try std.testing.expect(try poolUdpRxForPort(200, &descriptor));
         try std.testing.expectEqual(slot, descriptor.slot_id);
     }
-    try std.testing.expect(!poolUdpRxForPort(200, &descriptor));
-    for ([_]u32{ 0, 2 }) |slot| {
-        try std.testing.expect(poolUdpRxForPort(100, &descriptor));
+    try std.testing.expect(!try poolUdpRxForPort(200, &descriptor));
+    for ([_]u32{ 1, 3 }) |slot| {
+        try std.testing.expect(try poolUdpRxForPort(100, &descriptor));
         try std.testing.expectEqual(slot, descriptor.slot_id);
     }
     try std.testing.expectEqual(sub.write_index.load(.monotonic), sub.read_index.load(.monotonic));
+    const read = sub.read_index.load(.monotonic);
+    header.udp_sub_ring_mask = 7;
+    try std.testing.expectError(error.InvalidUdpRingMetadata, poolUdpRxForPort(100, &descriptor));
+    header.udp_sub_ring_mask = 3;
+    sub.write_index.store(read + 5, .release);
+    try std.testing.expectError(error.InvalidUdpRingMetadata, poolUdpRxForPort(100, &descriptor));
+    try std.testing.expectEqual(read, sub.read_index.load(.monotonic));
 }
 
 test "udp: clear port drains all full shards and releases only matching buffers" {
@@ -1340,6 +1416,7 @@ test "udp: clear port drains all full shards and releases only matching buffers"
     const old_free_stack = g_free_stack;
     const old_ref_counts = g_ref_counts;
     const old_buffer_count = g_buffer_count;
+    const old_buffer_size = g_buffer_size;
     const old_magazine_capacity = g_magazine_capacity;
     const old_worker = tl_worker_id;
     const old_worker_count = tl_worker_count;
@@ -1349,6 +1426,7 @@ test "udp: clear port drains all full shards and releases only matching buffers"
         g_free_stack = old_free_stack;
         g_ref_counts = old_ref_counts;
         g_buffer_count = old_buffer_count;
+        g_buffer_size = old_buffer_size;
         g_magazine_capacity = old_magazine_capacity;
         tl_worker_id = old_worker;
         tl_worker_count = old_worker_count;
@@ -1372,6 +1450,7 @@ test "udp: clear port drains all full shards and releases only matching buffers"
     g_free_stack = &free_stack;
     g_ref_counts = &ref_counts;
     g_buffer_count = 16;
+    g_buffer_size = 2048;
     g_magazine_capacity = 0;
     tl_worker_id = 1;
     tl_worker_count = 4;
@@ -1417,6 +1496,7 @@ test "udp: clear port reports contention and malformed shared ring metadata" {
     const old_free_stack = g_free_stack;
     const old_ref_counts = g_ref_counts;
     const old_buffer_count = g_buffer_count;
+    const old_buffer_size = g_buffer_size;
     const old_magazine_capacity = g_magazine_capacity;
     defer {
         g_pool_header = old_header;
@@ -1424,6 +1504,7 @@ test "udp: clear port reports contention and malformed shared ring metadata" {
         g_free_stack = old_free_stack;
         g_ref_counts = old_ref_counts;
         g_buffer_count = old_buffer_count;
+        g_buffer_size = old_buffer_size;
         g_magazine_capacity = old_magazine_capacity;
     }
     _ = shmDrainLocalMagazine();
@@ -1440,6 +1521,7 @@ test "udp: clear port reports contention and malformed shared ring metadata" {
     g_free_stack = &free_stack;
     g_ref_counts = &ref_counts;
     g_buffer_count = 4;
+    g_buffer_size = 2048;
     g_magazine_capacity = 0;
     g_pool_header = header;
     g_udp_rx_ring = &ring;
@@ -1486,6 +1568,7 @@ test "udp: clear port preserves descriptors when their buffers cannot be release
     const old_free_stack = g_free_stack;
     const old_ref_counts = g_ref_counts;
     const old_buffer_count = g_buffer_count;
+    const old_buffer_size = g_buffer_size;
     const old_magazine_capacity = g_magazine_capacity;
     defer {
         g_pool_header = old_header;
@@ -1493,6 +1576,7 @@ test "udp: clear port preserves descriptors when their buffers cannot be release
         g_free_stack = old_free_stack;
         g_ref_counts = old_ref_counts;
         g_buffer_count = old_buffer_count;
+        g_buffer_size = old_buffer_size;
         g_magazine_capacity = old_magazine_capacity;
     }
     _ = shmDrainLocalMagazine();
@@ -1511,6 +1595,7 @@ test "udp: clear port preserves descriptors when their buffers cannot be release
     g_free_stack = &free_stack;
     g_ref_counts = &ref_counts;
     g_buffer_count = 4;
+    g_buffer_size = 2048;
     g_magazine_capacity = 0;
 
     const sub = &header.udp_rx_sub_rings[0];

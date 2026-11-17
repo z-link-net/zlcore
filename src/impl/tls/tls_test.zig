@@ -265,6 +265,8 @@ test "tls: tls 1.3 full rfc8446 server handshake and encrypted data flow" {
     const c_master_secret = HkdfSha256.extract(&c_derived_hs, &zero_32);
     const c_c_ap_traffic = crypto.tls.hkdfExpandLabel(HkdfSha256, c_master_secret, "c ap traffic", &c_th_after_sf, 32);
     const c_s_ap_traffic = crypto.tls.hkdfExpandLabel(HkdfSha256, c_master_secret, "s ap traffic", &c_th_after_sf, 32);
+    try testing.expectEqualSlices(u8, &c_c_ap_traffic, s_keys.app_rx_secret[0..32]);
+    try testing.expectEqualSlices(u8, &c_s_ap_traffic, s_keys.app_tx_secret[0..32]);
 
     const c_ap_key = crypto.tls.hkdfExpandLabel(HkdfSha256, c_c_ap_traffic, "key", &.{}, 16);
     const c_ap_iv = crypto.tls.hkdfExpandLabel(HkdfSha256, c_c_ap_traffic, "iv", &.{}, 12);
@@ -376,6 +378,64 @@ test "tls: tls 0x1302 aes-256-gcm-sha384 encrypt/decrypt roundtrip" {
 }
 
 // P3-19: TLS record 层 Fuzz 测试——随机输入不应导致 panic
+test "tls: KeyUpdate SHA256 SHA384 independent vectors and direction isolation" {
+    const hs = @import("tls_handshake.zig");
+    // Python hashlib/hmac 独立生成：secret=bytes(range(Hash.length))，
+    // HMAC(secret, uint16(length)||len(label)||"tls13 "||label||0||1)。
+    const cases = [_]struct { suite: hs.CipherSuite, secret: []const u8, key: []const u8, iv: []const u8 }{
+        .{
+            .suite = .aes_128_gcm_sha256,
+            .secret = "2cecd0a17506ef5fa73edc062d6e7b5397cf074ec1b4d8f99a120772932f0b45",
+            .key = "05cdc7251fb9f925889f80ebc1fd385f",
+            .iv = "4ef68fed17d39b5f23bb4b30",
+        },
+        .{
+            .suite = .aes_256_gcm_sha384,
+            .secret = "401331b63e9d59f202e8f041042d9516f4cd7fa2e2ee14631d3b49fc340d7af37fc2c0c9f252d8036f81ec5b85cbe5db",
+            .key = "eb354f3b48924ed78de34dd8aa6a6a0a51d857ddad1454d5cfa7b69f60712911",
+            .iv = "8478ffbe4f2e5450789775b3",
+        },
+    };
+    for (cases) |case| {
+        var keys: hs.HandshakeKeys = .{ .cipher_suite = case.suite, .transcript = hs.TranscriptHash.initFor(case.suite) };
+        const hlen = hs.hashLenFor(case.suite);
+        for (&keys.app_rx_secret, 0..) |*v, i| v.* = @intCast(i);
+        keys.app_tx_secret = keys.app_rx_secret;
+        keys.rx_seq = 17;
+        keys.tx_seq = 23;
+        keys.transcript.update("unchanged after KeyUpdate");
+        var before: [48]u8 = [_]u8{0} ** 48;
+        keys.transcript.final(before[0..hlen]);
+        const old_tx_secret = keys.app_tx_secret;
+        const old_tx_key = keys.app_tx_key;
+        const old_tx_iv = keys.app_tx_iv;
+        var expected_secret: [48]u8 = [_]u8{0} ** 48;
+        var expected_key: [48]u8 = [_]u8{0} ** 48;
+        var expected_iv: [12]u8 = undefined;
+        _ = try std.fmt.hexToBytes(&expected_secret, case.secret);
+        _ = try std.fmt.hexToBytes(&expected_key, case.key);
+        _ = try std.fmt.hexToBytes(&expected_iv, case.iv);
+        hs.updateApplicationRx(&keys);
+        try testing.expectEqualSlices(u8, &expected_secret, &keys.app_rx_secret);
+        try testing.expectEqualSlices(u8, &expected_key, &keys.app_rx_key);
+        try testing.expectEqualSlices(u8, &expected_iv, &keys.app_rx_iv);
+        try testing.expectEqual(@as(u64, 0), keys.rx_seq);
+        try testing.expectEqual(@as(u64, 23), keys.tx_seq);
+        try testing.expectEqualSlices(u8, &old_tx_secret, &keys.app_tx_secret);
+        try testing.expectEqualSlices(u8, &old_tx_key, &keys.app_tx_key);
+        try testing.expectEqualSlices(u8, &old_tx_iv, &keys.app_tx_iv);
+        hs.updateApplicationTx(&keys);
+        try testing.expectEqualSlices(u8, &expected_secret, &keys.app_tx_secret);
+        try testing.expectEqualSlices(u8, &expected_key, &keys.app_tx_key);
+        try testing.expectEqualSlices(u8, &expected_iv, &keys.app_tx_iv);
+        try testing.expectEqualSlices(u8, &expected_secret, &keys.app_rx_secret);
+        try testing.expectEqual(@as(u64, 0), keys.tx_seq);
+        var after: [48]u8 = [_]u8{0} ** 48;
+        keys.transcript.final(after[0..hlen]);
+        try testing.expectEqualSlices(u8, &before, &after);
+    }
+}
+
 test "tls record fuzz: random inputs do not panic" {
     const tls_record = @import("tls_record.zig");
     var prng = std.Random.DefaultPrng.init(0xDEADBEEF);

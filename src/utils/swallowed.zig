@@ -35,6 +35,10 @@ pub const Site = enum(u8) {
     sleep,
     /// epoll 已注册 fd 的更新失败。
     epoll_update,
+    /// 无返回通道的 TX eventfd 唤醒失败。
+    tx_eventfd_notify,
+    /// 共享 UDP 接收环发现无法安全消费的描述符或元数据。
+    udp_rx_descriptor,
 };
 
 const SLOT_COUNT = 16;

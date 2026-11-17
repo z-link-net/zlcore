@@ -1,6 +1,7 @@
 const std = @import("std");
 const zabi = @import("zlstack_abi");
 const ipc = @import("ipc.zig");
+const runtime = @import("runtime.zig");
 const shm = @import("shm.zig");
 const stats = @import("stats.zig");
 const swallowed = @import("../../utils/swallowed.zig");
@@ -21,8 +22,27 @@ fn checkRxTerminal(c: *const conn.Connection) error{ConnectionResetByPeer}!void 
 threadlocal var tl_pending_tx_notifies: usize = 0;
 threadlocal var tl_unique_fds: [16]i32 = [_]i32{-1} ** 16;
 threadlocal var tl_fd_count: usize = 0;
+threadlocal var tl_retained_app_fd: i32 = -1;
 
 pub const TX_NOTIFY_BATCH_THRESHOLD: usize = 64;
+const max_notify_interrupts = 16;
+
+/// EAGAIN on a nonblocking eventfd means its counter is already saturated and
+/// therefore readable. Other failures are not evidence of a successful wake.
+fn writeTxEventfd(fd: i32, comptime writeFn: anytype) std.os.linux.E {
+    const value: u64 = 1;
+    for (0..max_notify_interrupts) |_| {
+        const result = writeFn(fd, @as([*]const u8, @ptrCast(&value)), @sizeOf(u64));
+        const err = std.os.linux.errno(result);
+        switch (err) {
+            .SUCCESS => return if (result == @sizeOf(u64)) .SUCCESS else .IO,
+            .AGAIN => return .SUCCESS,
+            .INTR => continue,
+            else => return err,
+        }
+    }
+    return .INTR;
+}
 
 /// 把 fd 并入当前线程的待通知集合。集合满 16 个时先落盘再复用槽位：
 /// 原实现「满则静默丢弃」会让第 17 个 fd 的唤醒永久丢失，daemon 阻塞在
@@ -48,18 +68,176 @@ pub fn notifyTxFd(tx_fd: i32) void {
     }
 }
 
-/// 无条件清空当前线程的聚合状态。即使 pending 为 0 也要重置 fd 表，
-/// 否则 addPendingTxFd 会在「表满但无待通知」时越界写入。
+/// Shared app fd interruptions remain retryable while the session is live.
+/// Private or failed fds are never retained past their owner's close.
 pub fn flushPendingTxNotify() void {
+    flushPendingTxNotifyWith(std.os.linux.write);
+}
+
+pub fn hasPendingTxNotify() bool {
+    return tl_pending_tx_notifies != 0;
+}
+
+fn flushPendingTxNotifyWith(comptime writeFn: anytype) void {
+    var retained: usize = 0;
     if (tl_pending_tx_notifies > 0) {
-        const val: u64 = 1;
         for (tl_unique_fds[0..tl_fd_count]) |ufd| {
-            _ = std.os.linux.write(ufd, @ptrCast(&val), 8);
+            if (ufd == tl_retained_app_fd and
+                (ufd != ipc.app_tx_eventfd or runtime.init_state.load(.acquire) != @intFromEnum(runtime.InitState.ready)))
+            {
+                // A deferred shared wake must never target a replacement fd
+                // after its IPC session has ended.
+                swallowed.note(.tx_eventfd_notify);
+                continue;
+            }
+            const err = writeTxEventfd(ufd, writeFn);
             _ = stats.ipc_tx_eventfd_write.fetchAdd(1, .monotonic);
+            if (err == .INTR and ufd == ipc.app_tx_eventfd and ufd >= 0) {
+                tl_unique_fds[retained] = ufd;
+                retained += 1;
+                continue;
+            }
+            if (err != .SUCCESS) {
+                const previous = swallowed.notePrev(.tx_eventfd_notify);
+                if (previous & 1023 == 0) std.log.warn("TX eventfd wake failed fd={} errno={} (sampled 1/1024)", .{ ufd, @intFromEnum(err) });
+            }
         }
     }
-    tl_pending_tx_notifies = 0;
-    tl_fd_count = 0;
+    tl_fd_count = retained;
+    tl_pending_tx_notifies = retained;
+    tl_retained_app_fd = if (retained != 0) tl_unique_fds[0] else -1;
+}
+
+test "transfer: interrupted shared wake stays pending until later success" {
+    const Fake = struct {
+        var interrupted: bool = true;
+        fn write(_: i32, _: [*]const u8, _: usize) usize {
+            if (interrupted) return @bitCast(-@as(isize, @intFromEnum(std.os.linux.E.INTR)));
+            return @sizeOf(u64);
+        }
+    };
+    flushPendingTxNotify();
+    const saved_fd = ipc.app_tx_eventfd;
+    defer ipc.app_tx_eventfd = saved_fd;
+    const saved_state = runtime.init_state.swap(@intFromEnum(runtime.InitState.ready), .acq_rel);
+    defer runtime.init_state.store(saved_state, .release);
+    ipc.app_tx_eventfd = 123456;
+    Fake.interrupted = true;
+    notifyTxFd(ipc.app_tx_eventfd);
+    notifyTxFd(123457); // private fd must not survive a close/reuse boundary
+    const dropped_before = swallowed.count(.tx_eventfd_notify);
+    flushPendingTxNotifyWith(Fake.write);
+    try std.testing.expect(hasPendingTxNotify());
+    try std.testing.expectEqual(@as(usize, 1), tl_fd_count);
+    try std.testing.expectEqual(ipc.app_tx_eventfd, tl_unique_fds[0]);
+    try std.testing.expectEqual(dropped_before + 1, swallowed.count(.tx_eventfd_notify));
+    Fake.interrupted = false;
+    flushPendingTxNotifyWith(Fake.write);
+    try std.testing.expect(!hasPendingTxNotify());
+    try std.testing.expectEqual(@as(usize, 0), tl_fd_count);
+}
+
+test "transfer: deferred shared wake is discarded after session ends" {
+    const Fake = struct {
+        var attempts: usize = 0;
+        fn interrupt(_: i32, _: [*]const u8, _: usize) usize {
+            attempts += 1;
+            return @bitCast(-@as(isize, @intFromEnum(std.os.linux.E.INTR)));
+        }
+    };
+    flushPendingTxNotify();
+    const saved_fd = ipc.app_tx_eventfd;
+    defer ipc.app_tx_eventfd = saved_fd;
+    const saved_state = runtime.init_state.swap(@intFromEnum(runtime.InitState.ready), .acq_rel);
+    defer runtime.init_state.store(saved_state, .release);
+    ipc.app_tx_eventfd = 123456;
+    Fake.attempts = 0;
+    notifyTxFd(ipc.app_tx_eventfd);
+    flushPendingTxNotifyWith(Fake.interrupt);
+    try std.testing.expect(hasPendingTxNotify());
+    const before = Fake.attempts;
+    runtime.init_state.store(@intFromEnum(runtime.InitState.closed), .release);
+    flushPendingTxNotifyWith(Fake.interrupt);
+    try std.testing.expect(!hasPendingTxNotify());
+    try std.testing.expectEqual(before, Fake.attempts);
+}
+
+test "transfer: deferred wake cannot hit a reused eventfd after session close" {
+    const Fake = struct {
+        fn interrupt(_: i32, _: [*]const u8, _: usize) usize {
+            return @bitCast(-@as(isize, @intFromEnum(std.os.linux.E.INTR)));
+        }
+    };
+    flushPendingTxNotify();
+    const saved_fd = ipc.app_tx_eventfd;
+    defer ipc.app_tx_eventfd = saved_fd;
+    const saved_state = runtime.init_state.swap(@intFromEnum(runtime.InitState.ready), .acq_rel);
+    defer runtime.init_state.store(saved_state, .release);
+    const first = std.os.linux.eventfd(0, std.os.linux.EFD.NONBLOCK | std.os.linux.EFD.CLOEXEC);
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(first));
+    const fd: i32 = @intCast(first);
+    ipc.app_tx_eventfd = fd;
+    notifyTxFd(fd);
+    flushPendingTxNotifyWith(Fake.interrupt);
+    try std.testing.expect(hasPendingTxNotify());
+    _ = std.os.linux.close(fd);
+    const replacement = std.os.linux.eventfd(0, std.os.linux.EFD.NONBLOCK | std.os.linux.EFD.CLOEXEC);
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(replacement));
+    const new_fd: i32 = @intCast(replacement);
+    defer _ = std.os.linux.close(new_fd);
+    try std.testing.expectEqual(fd, new_fd);
+    runtime.init_state.store(@intFromEnum(runtime.InitState.closed), .release);
+    flushPendingTxNotify();
+    try std.testing.expect(!hasPendingTxNotify());
+    var value: u64 = 0;
+    const result = std.os.linux.read(new_fd, @ptrCast(&value), @sizeOf(u64));
+    try std.testing.expectEqual(std.os.linux.E.AGAIN, std.os.linux.errno(result));
+}
+
+test "transfer: interrupted eventfd wake retries and reports exhaustion" {
+    const Fake = struct {
+        var attempts: usize = 0;
+        var always_interrupt: bool = false;
+        fn write(_: i32, _: [*]const u8, _: usize) usize {
+            attempts += 1;
+            if (always_interrupt or attempts == 1) return @bitCast(-@as(isize, @intFromEnum(std.os.linux.E.INTR)));
+            return @sizeOf(u64);
+        }
+    };
+    Fake.attempts = 0;
+    Fake.always_interrupt = false;
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, writeTxEventfd(7, Fake.write));
+    try std.testing.expectEqual(@as(usize, 2), Fake.attempts);
+    Fake.attempts = 0;
+    Fake.always_interrupt = true;
+    try std.testing.expectEqual(std.os.linux.E.INTR, writeTxEventfd(7, Fake.write));
+    try std.testing.expectEqual(@as(usize, max_notify_interrupts), Fake.attempts);
+}
+
+test "transfer: saturated eventfd remains readable and invalid fd is reported" {
+    const raw = std.os.linux.eventfd(0, std.os.linux.EFD.NONBLOCK | std.os.linux.EFD.CLOEXEC);
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(raw));
+    const fd: i32 = @intCast(raw);
+    defer _ = std.os.linux.close(fd);
+    const max_value: u64 = std.math.maxInt(u64) - 1;
+    try std.testing.expectEqual(@as(usize, 8), std.os.linux.write(fd, @ptrCast(&max_value), 8));
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, writeTxEventfd(fd, std.os.linux.write));
+    var read_value: u64 = 0;
+    try std.testing.expectEqual(@as(usize, 8), std.os.linux.read(fd, @ptrCast(&read_value), 8));
+    try std.testing.expectEqual(max_value, read_value);
+    try std.testing.expectEqual(std.os.linux.E.BADF, writeTxEventfd(-1, std.os.linux.write));
+}
+
+test "transfer: failed eventfd flush records the dropped wake" {
+    flushPendingTxNotify();
+    const raw = std.os.linux.eventfd(0, std.os.linux.EFD.NONBLOCK | std.os.linux.EFD.CLOEXEC);
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(raw));
+    const fd: i32 = @intCast(raw);
+    _ = std.os.linux.close(fd);
+    const before = swallowed.count(.tx_eventfd_notify);
+    notifyTxFd(fd);
+    flushPendingTxNotify();
+    try std.testing.expectEqual(before + 1, swallowed.count(.tx_eventfd_notify));
 }
 
 /// 单次 send 最多写入的字节数（POSIX 部分写语义）。
@@ -346,6 +524,8 @@ test "transfer: terminal RX allocation failure maps to reset after queue drains"
 }
 
 pub fn releaseZcBuffer(handle: *anyopaque) void {
+    const udp_lease = @import("udp_lease.zig");
+    if (udp_lease.isTagged(handle)) return udp_lease.release(handle);
     const val = @intFromPtr(handle);
     if (val > 1) {
         shm.shmReleaseBuffer(@intCast(val - 2));

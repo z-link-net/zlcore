@@ -33,6 +33,9 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     try ipc_client.initRuntime();
     // P0-PERF: 准备等待或出队前，排空所有延迟聚合的 TX eventfd 通知
     transfer.flushPendingTxNotify();
+    // A signal storm can exhaust the bounded eventfd write retries. Do not
+    // sleep while this thread still owns a shared-fd wake to retry.
+    if (transfer.hasPendingTxNotify()) return error.WouldBlock;
     const actual_id = runtime.getActualWorkerId(worker_id);
     const ws = &worker_epoll.g_worker_states[actual_id % worker_epoll.g_worker_states.len];
     ws.wait_mutex.lock();

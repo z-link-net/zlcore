@@ -245,6 +245,10 @@ pub const HandshakeKeys = struct {
     handshake_rx_key: [48]u8 = [_]u8{0} ** 48,
     handshake_rx_iv: [12]u8 = [_]u8{0} ** 12,
 
+    // 应用 traffic secret 按服务端收发方向保存，仅使用套件 Hash.length 字节。
+    app_rx_secret: [48]u8 = [_]u8{0} ** 48,
+    app_tx_secret: [48]u8 = [_]u8{0} ** 48,
+
     // 应用密钥
     app_tx_key: [48]u8 = [_]u8{0} ** 48,
     app_tx_iv: [12]u8 = [_]u8{0} ** 12,
@@ -868,8 +872,10 @@ fn deriveApplicationCrypto(keys: *HandshakeKeys, flight: *const ServerFlightCryp
     var master_secret: [48]u8 = undefined;
     hkdfExtract(kind, derived_hs[0..hlen], zeros[0..hlen], master_secret[0..hlen]);
 
-    var c_ap_traffic: [48]u8 = undefined;
-    var s_ap_traffic: [48]u8 = undefined;
+    var c_ap_traffic: [48]u8 = [_]u8{0} ** 48;
+    var s_ap_traffic: [48]u8 = [_]u8{0} ** 48;
+    defer crypto.secureZero(u8, &c_ap_traffic);
+    defer crypto.secureZero(u8, &s_ap_traffic);
     expandLabel(kind, master_secret[0..hlen], "c ap traffic", keys.transcript_after_sf[0..hlen], c_ap_traffic[0..hlen]);
     expandLabel(kind, master_secret[0..hlen], "s ap traffic", keys.transcript_after_sf[0..hlen], s_ap_traffic[0..hlen]);
     var c_ap_iv: [12]u8 = undefined;
@@ -888,6 +894,38 @@ fn deriveApplicationCrypto(keys: *HandshakeKeys, flight: *const ServerFlightCryp
     @memcpy(keys.app_rx_key[0..key_len], c_ap_key[0..key_len]);
     @memcpy(&keys.app_tx_iv, &s_ap_iv);
     @memcpy(&keys.app_rx_iv, &c_ap_iv);
+    keys.app_rx_secret = c_ap_traffic;
+    keys.app_tx_secret = s_ap_traffic;
+}
+
+fn updateApplicationTraffic(suite: CipherSuite, secret: *[48]u8, key: *[48]u8, iv: *[12]u8) void {
+    const kind = hashKindFor(suite);
+    const hlen = hashLenOf(kind);
+    const key_len: usize = switch (suite) {
+        .aes_256_gcm_sha384, .chacha20_poly1305_sha256 => 32,
+        else => 16,
+    };
+    var next_secret: [48]u8 = [_]u8{0} ** 48;
+    defer crypto.secureZero(u8, &next_secret);
+    // RFC 8446 §7.2：只 Expand，不重新 Extract，也不涉及 transcript。
+    expandLabel(kind, secret[0..hlen], "traffic upd", &.{}, next_secret[0..hlen]);
+    crypto.secureZero(u8, secret);
+    secret.* = next_secret;
+    crypto.secureZero(u8, key);
+    expandLabel(kind, secret[0..hlen], "key", &.{}, key[0..key_len]);
+    expandLabel(kind, secret[0..hlen], "iv", &.{}, iv);
+}
+
+/// 消费完整 KeyUpdate 所在旧 epoch record 后更新服务端 RX，重置序列号。
+pub fn updateApplicationRx(keys: *HandshakeKeys) void {
+    updateApplicationTraffic(keys.cipher_suite, &keys.app_rx_secret, &keys.app_rx_key, &keys.app_rx_iv);
+    keys.rx_seq = 0;
+}
+
+/// 用旧 TX 完整发送 KeyUpdate 后更新服务端 TX，重置序列号。
+pub fn updateApplicationTx(keys: *HandshakeKeys) void {
+    updateApplicationTraffic(keys.cipher_suite, &keys.app_tx_secret, &keys.app_tx_key, &keys.app_tx_iv);
+    keys.tx_seq = 0;
 }
 
 /// 使用调用方提供的证书/私钥构建服务端握手飞行。

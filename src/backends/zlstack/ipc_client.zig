@@ -115,6 +115,7 @@ fn releaseInFlight() void {
 var test_pending_command: PendingCommand = undefined;
 var dns_config_supported = std.atomic.Value(bool).init(false);
 var udp_auto_supported = std.atomic.Value(bool).init(false);
+var udp_ownership_prepare_supported = std.atomic.Value(bool).init(false);
 
 fn registerAppOnFd(fd: i32, msg_type: IpcMsgType, pid: i32, worker_count: u32) !RegisterAppResp {
     const req = RegisterAppReq{
@@ -228,6 +229,42 @@ fn rollbackPreReadyInit() void {
     if (peekInFlight()) |pending| pending.discardResponse();
 }
 
+const RegisteredPoolMapping = struct {
+    memory: []align(std.heap.page_size_min) u8,
+    regions: zabi.shm_pool.ShmPool.PoolRegionOffsets,
+};
+
+// 映射与校验完成前不发布全局指针；失败由本函数撤销映射和 fd，
+// 上层 initRuntime 的回滚负责关闭 UDS，使 daemon 能撤销本次注册。
+fn mapRegisteredPool(resp: RegisterAppResp) !RegisteredPoolMapping {
+    const mapped_size = std.math.cast(usize, resp.pool_size) orelse return error.SizeMismatch;
+    if (mapped_size < @sizeOf(shm.ShmPoolHeader)) return error.ShmTooSmall;
+    const path_len = std.mem.indexOfScalar(u8, &resp.hugepage_path, 0) orelse return error.InvalidPoolPath;
+    if (path_len == 0 or resp.hugepage_path[0] != '/') return error.InvalidPoolPath;
+    var path_buf: [128:0]u8 = undefined;
+    const path_z = try std.fmt.bufPrintZ(&path_buf, "{s}", .{resp.hugepage_path[0..path_len]});
+    const fd_raw = std.os.linux.open(path_z.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+    if (std.os.linux.errno(fd_raw) != .SUCCESS) return error.PoolOpenFailed;
+    const fd: i32 = @intCast(fd_raw);
+    defer _ = std.os.linux.close(fd);
+
+    // 先检查 backing object，避免短文件 mmap 成功后在读头时触发 SIGBUS。
+    var stat: std.os.linux.Statx = undefined;
+    const stat_rc = std.os.linux.statx(fd, "", std.os.linux.AT.EMPTY_PATH, .{ .SIZE = true }, &stat);
+    if (std.os.linux.errno(stat_rc) != .SUCCESS) return error.StatFailed;
+    if (stat.size < mapped_size) return error.ShmTooSmall;
+    const memory = try std.posix.mmap(null, mapped_size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+    errdefer std.posix.munmap(memory);
+    const regions = try zabi.shm_pool.ShmPool.validateMappedPool(memory, resp.negotiated_ring_capacity, resp.negotiated_abi_version);
+    if (resp.rx_ring_offset != regions.rx_ring or resp.tx_ring_offset != regions.tx_ring or
+        resp.control_shm_offset != regions.control_shm or
+        resp.control_shm_size != zabi.AppControlShm.calculateTotalSize(resp.negotiated_ring_capacity))
+    {
+        return error.InvalidPoolOffsets;
+    }
+    return .{ .memory = memory, .regions = regions };
+}
+
 pub fn initRuntime() !void {
     var waited_for_initializer = false;
     while (true) {
@@ -325,50 +362,15 @@ pub fn initRuntime() !void {
 
     worker_epoll.registerAppRxEventfdInWorkerEpolls();
 
-    std.log.info("initRuntime SUCCESS: uds_fd={} worker_count={} ipc_connections={}", .{ ipc.uds_fd, runtime.g_worker_count, ipc.ipc_connection_count });
-
-    const hugepage_path_len = std.mem.indexOfScalar(u8, &resp.hugepage_path, 0) orelse resp.hugepage_path.len;
-    const path_slice = resp.hugepage_path[0..hugepage_path_len];
-
-    var path_buf: [256:0]u8 = undefined;
-    const path_z = try std.fmt.bufPrintZ(&path_buf, "{s}", .{path_slice});
-
-    const fd_raw2 = std.os.linux.open(path_z.ptr, @bitCast(@as(u32, 2)), 0o666);
-    const errno = std.os.linux.errno(fd_raw2);
-    if (errno != .SUCCESS) {
-        std.log.err("initRuntime: open pool file failed, path: {s}, errno: {any}", .{ path_slice, errno });
-        return error.PoolOpenFailed;
-    }
-    const pool_fd: i32 = @intCast(fd_raw2);
-
-    const mmap_ptr = std.posix.mmap(
-        null,
-        resp.pool_size,
-        .{ .READ = true, .WRITE = true },
-        .{ .TYPE = .SHARED },
-        pool_fd,
-        0,
-    ) catch |err| {
-        _ = std.os.linux.close(pool_fd);
-        std.log.err("initRuntime: mmap pool file failed: {any}", .{err});
-        return err;
-    };
-    _ = std.os.linux.close(pool_fd);
-
-    shm.g_pool_header = @ptrCast(@alignCast(mmap_ptr.ptr));
-    const base_addr = @intFromPtr(mmap_ptr.ptr);
-
-    const ring_capacity = shm.g_pool_header.?.ring_capacity;
-    const buffer_count = shm.g_pool_header.?.buffer_count;
-
-    // F3: 复用 ABI 单一权威布局源，不再在消费端手工复刻 region 偏移走位
-    // （原写法 max_lend_entries 未取 @max(buffer_count,...)，与 ABI 存在潜在分歧）。
-    // control_capacity 只影响 .total_size/.control_shm（本处不消费，控制环位置直接取
-    // resp.control_shm_offset），传入 v1 默认值不影响 rx..buffers 各偏移。
-    const header = shm.g_pool_header.?;
-    const header_size: usize = if (header.layout_hash == 0) zabi.shm_pool.ShmPool.LEGACY_HEADER_SIZE else @sizeOf(zabi.shm_pool.ShmPoolHeader);
-    const reg = zabi.shm_pool.ShmPool.poolRegionOffsetsWithHeaderSize(buffer_count, header.buffer_size, ring_capacity, zabi.AppControlShm.RING_CAPACITY, header_size);
+    const mapped = try mapRegisteredPool(resp);
+    const reg = mapped.regions;
+    const header: *shm.ShmPoolHeader = @ptrCast(@alignCast(mapped.memory.ptr));
+    const base_addr = @intFromPtr(mapped.memory.ptr);
+    const buffer_count = header.buffer_count;
     const max_lend_entries = reg.max_lend_entries;
+
+    // 此后的指针发布不可失败；校验错误不会留下指向已撤销映射的全局状态。
+    shm.g_pool_header = header;
 
     shm.g_rx_ring = @as([*]shm.ShmSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + reg.rx_ring)))));
     shm.g_tx_ring = @as([*]shm.ShmSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + reg.tx_ring)))));
@@ -380,16 +382,12 @@ pub fn initRuntime() !void {
     shm.g_udp_rx_ring = @as([*]zabi.shm_pool.ShmUdpDesc, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + reg.udp_rx_ring)))));
     shm.g_buffers = @as([*]u8, @ptrFromInt(base_addr + reg.buffers));
     shm.g_buffer_count = buffer_count;
-    shm.g_buffer_size = shm.g_pool_header.?.buffer_size;
-
-    if (resp.control_shm_offset > 0) {
-        shm.g_control_shm = @as(*zabi.AppControlShm, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + resp.control_shm_offset)))));
-    } else {
-        shm.g_control_shm = null;
-    }
+    shm.g_buffer_size = header.buffer_size;
+    shm.g_control_shm = @ptrCast(@alignCast(mapped.memory[reg.control_shm..].ptr));
 
     dns_config_supported.store(resp.negotiated_capabilities & zabi.ipc.NEG_CAP_DNS_CONFIG != 0, .release);
     udp_auto_supported.store(resp.negotiated_capabilities & zabi.ipc.NEG_CAP_UDP_AUTO != 0, .release);
+    udp_ownership_prepare_supported.store(resp.negotiated_capabilities & zabi.ipc.NEG_CAP_UDP_OWNERSHIP_PREPARE != 0, .release);
     runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
     // Task 5.1: 记录协商后的控制环 ABI 信息，便于运维诊断容量是否匹配预期
     if (shm.g_control_shm != null) {
@@ -517,6 +515,32 @@ fn waitForIpcResponseOnConn(c: *ipc.IpcConnection, pending: *PendingCommand) !vo
     }
 }
 
+// The record owns its descriptors until both requested outputs are populated.
+// On error, the caller's closeFds defer retains responsibility for every fd.
+fn decodeCommandResponse(comptime Resp: type, msg_type: IpcMsgType, record: *ipc.IpcRecord, rx_fd_out: ?*i32, tx_fd_out: ?*i32) !Resp {
+    if (rx_fd_out) |out| out.* = -1;
+    if (tx_fd_out) |out| out.* = -1;
+    if (record.payload_len != @sizeOf(Resp)) return error.InvalidResponse;
+    const response: *align(1) const Resp = @ptrCast(record.payload[0..@sizeOf(Resp)].ptr);
+    if (msg_type == .register_app) {
+        if (comptime Resp != RegisterAppResp) return error.InvalidResponse;
+        // Legacy registration may legitimately use per-connection eventfds.
+        if (response.status == 0) {
+            if (record.fd_count != 0 and record.fd_count != 2) return error.InvalidResponse;
+        } else if (record.fd_count != 0) return error.InvalidResponse;
+    }
+    if (record.fd_count != 0) {
+        if (record.fd_count != 2) return error.InvalidResponse;
+        const rx = rx_fd_out orelse return error.InvalidResponse;
+        const tx = tx_fd_out orelse return error.InvalidResponse;
+        if (rx == tx or record.fds[0] < 0 or record.fds[1] < 0 or record.fds[0] == record.fds[1]) return error.InvalidResponse;
+        rx.* = record.fds[0];
+        tx.* = record.fds[1];
+        record.fd_count = 0;
+    }
+    return response.*;
+}
+
 /// P0-PERF: issueIpcCommandOnConn — issue an IPC command on a SPECIFIC connection
 /// using that connection's per-connection mutex.
 /// This allows concurrent accept() calls on different UDS connections.
@@ -556,12 +580,7 @@ fn issueIpcCommandOnConn(
     };
     var record = pending.takeResponse() orelse return error.MissingResponse;
     defer record.closeFds();
-    if (record.payload_len != @sizeOf(Resp)) return error.InvalidResponse;
-    if (rx_fd_out) |out| out.* = if (record.fd_count == 2) record.fds[0] else -1;
-    if (tx_fd_out) |out| out.* = if (record.fd_count == 2) record.fds[1] else -1;
-    if (record.fd_count == 2) record.fd_count = 0;
-    const response: *align(1) const Resp = @ptrCast(record.payload[0..@sizeOf(Resp)].ptr);
-    return response.*;
+    return decodeCommandResponse(Resp, msg_type, &record, rx_fd_out, tx_fd_out);
 }
 
 /// Atomic round-robin counter for accept connection selection.
@@ -656,12 +675,7 @@ pub fn issueIpcCommand(fd: i32, comptime Resp: type, msg_type: IpcMsgType, req: 
     };
     var record = pending.takeResponse() orelse return error.MissingResponse;
     defer record.closeFds();
-    if (record.payload_len != @sizeOf(Resp)) return error.InvalidResponse;
-    if (rx_fd_out) |out| out.* = if (record.fd_count == 2) record.fds[0] else -1;
-    if (tx_fd_out) |out| out.* = if (record.fd_count == 2) record.fds[1] else -1;
-    if (record.fd_count == 2) record.fd_count = 0;
-    const response: *align(1) const Resp = @ptrCast(record.payload[0..@sizeOf(Resp)].ptr);
-    return response.*;
+    return decodeCommandResponse(Resp, msg_type, &record, rx_fd_out, tx_fd_out);
 }
 
 pub fn testPrepareIpcPump(fd: i32, expected_type: IpcMsgType) void {
@@ -1565,6 +1579,47 @@ test "ipc_client: DNS settings reject malformed daemon responses" {
 }
 
 /// Only call after initRuntime; absent capability means an older daemon.
+/// Prepare an inert sidecar only after the daemon advertises this command.
+/// The caller owns the returned mapping; this does not activate UDP ownership.
+pub fn prepareUdpOwnership() !zabi.udp_ownership.Mapping {
+    try initRuntime();
+    if (!udp_ownership_prepare_supported.load(.acquire)) return error.Unsupported;
+    runtime.lockControlMutex("prepareUdpOwnership");
+    defer runtime.control_mutex.unlock();
+    if (!ipc.ipc_connected or !isUdsFd(ipc.uds_fd)) return error.NotConnected;
+    var pending = PendingCommand{ .expected_type = .prepare_udp_ownership };
+    if (!claimInFlight(&pending)) return error.IpcBusy;
+    defer {
+        pending.discardResponse();
+        releaseInFlight();
+    }
+    const req = zabi.ipc.PrepareUdpOwnershipReq{};
+    ipc.sendIpcRecord(ipc.uds_fd, .prepare_udp_ownership, std.mem.asBytes(&req)) catch |err| {
+        if (err == error.SendFailed) closeIpcConnection();
+        return err;
+    };
+    waitForIpcResponse(&pending) catch |err| {
+        if (err == error.Eof) closeIpcConnection();
+        return err;
+    };
+    var record = pending.takeResponse() orelse return error.MissingResponse;
+    defer record.closeFds();
+    return decodePreparedUdpOwnership(&record, shm.g_buffer_count);
+}
+
+fn decodePreparedUdpOwnership(record: *ipc.IpcRecord, expected_count: u32) !zabi.udp_ownership.Mapping {
+    if (record.payload_len != @sizeOf(zabi.ipc.PrepareUdpOwnershipResp)) return error.InvalidResponse;
+    const resp: *align(1) const zabi.ipc.PrepareUdpOwnershipResp = @ptrCast(record.payload[0..@sizeOf(zabi.ipc.PrepareUdpOwnershipResp)].ptr);
+    if (resp.status != 0) {
+        if (record.fd_count != 0) return error.InvalidResponse;
+        return mapIpcError(resp.status);
+    }
+    if (record.fd_count != 1 or record.fds[0] < 0 or resp.version != 1 or resp.reserved != 0 or resp.entry_count != expected_count) return error.InvalidResponse;
+    const size = zabi.udp_ownership.Table.requiredBytes(expected_count) catch return error.InvalidResponse;
+    if (resp.mapped_bytes != size) return error.InvalidResponse;
+    return zabi.udp_ownership.Mapping.attach(record.fds[0], expected_count, resp.incarnation) catch return error.InvalidResponse;
+}
+
 pub fn supportsUdpAuto() bool {
     return udp_auto_supported.load(.acquire);
 }
@@ -1580,4 +1635,340 @@ test "ipc_client: automatic UDP bind does not probe an older daemon" {
     runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
     udp_auto_supported.store(false, .release);
     try std.testing.expectError(error.Unsupported, @import("udp.zig").udpOpenAuto());
+}
+
+// 普通 tmpfs 文件即可覆盖客户端真实 open/statx/mmap，不依赖 hugepage。
+// O_EXCL 先占名，绝不截断或清理其他测试/进程的文件。
+fn testRegisteredPool(tag: []const u8, version: u32) !zabi.shm_pool.ShmPool {
+    var path_buf: [128:0]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&path_buf, "/dev/shm/zlcore-ipc-{d}-{s}-v{d}", .{ std.os.linux.getpid(), tag, version });
+    const raw = std.os.linux.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600);
+    if (std.os.linux.errno(raw) != .SUCCESS) return error.TestPoolCreateFailed;
+    defer _ = std.os.linux.close(@intCast(raw));
+    errdefer _ = std.os.linux.unlink(path);
+    return zabi.shm_pool.ShmPool.createOrOpenWithControlCapacity(path, 8, 64, 8, if (version == 1) 32768 else 65536, version, true);
+}
+
+fn testRegisterResponse(pool: *const zabi.shm_pool.ShmPool) RegisterAppResp {
+    const base = @intFromPtr(pool.header);
+    var resp = RegisterAppResp{
+        .status = 0,
+        .hugepage_path = @splat(0),
+        .pool_size = pool.header.pool_size,
+        .rx_ring_offset = @intFromPtr(pool.rx_ring.ptr) - base,
+        .tx_ring_offset = @intFromPtr(pool.tx_ring.ptr) - base,
+        .control_shm_offset = @intFromPtr(pool.control_shm) - base,
+        .control_shm_size = zabi.AppControlShm.calculateTotalSize(pool.control_shm.ring_capacity),
+        .negotiated_abi_version = pool.control_shm.abi_version,
+        .negotiated_ring_capacity = pool.control_shm.ring_capacity,
+    };
+    @memcpy(resp.hugepage_path[0..pool.hugepage_path.len], pool.hugepage_path);
+    return resp;
+}
+
+const TestShmSnapshot = struct {
+    globals: shm.ShmContext,
+    default_context: shm.ShmContext,
+
+    fn capture() TestShmSnapshot {
+        var globals: shm.ShmContext = .{};
+        globals.syncFromGlobals();
+        return .{ .globals = globals, .default_context = shm.default_context };
+    }
+
+    fn expectUnchanged(self: TestShmSnapshot) !void {
+        const after = capture();
+        // 比较指针身份（不解引用可能失效的旧指针），也覆盖数量与 UMEM 状态。
+        try std.testing.expect(std.meta.eql(self.globals, after.globals));
+        try std.testing.expect(std.meta.eql(self.default_context, after.default_context));
+    }
+};
+
+const TestProcResources = struct {
+    fds: usize,
+    mappings: usize,
+
+    fn capture(path: []const u8) !TestProcResources {
+        const dir = std.c.opendir("/proc/self/fd") orelse return error.TestProcOpenFailed;
+        var fds: usize = 0;
+        {
+            defer _ = std.c.closedir(dir);
+            while (std.c.readdir(dir)) |entry| {
+                const name = std.mem.sliceTo(&entry.name, 0);
+                if (!std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..")) fds += 1;
+            }
+        }
+        const raw = std.os.linux.open("/proc/self/maps", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        if (std.os.linux.errno(raw) != .SUCCESS) return error.TestProcOpenFailed;
+        const fd: i32 = @intCast(raw);
+        defer _ = std.os.linux.close(fd);
+        var contents: [256 * 1024]u8 = undefined;
+        var used: usize = 0;
+        while (true) {
+            // 不允许截断后误报“无泄漏”。
+            if (used == contents.len) return error.TestMapsTooLarge;
+            const n = std.os.linux.read(fd, contents[used..].ptr, contents.len - used);
+            if (std.os.linux.errno(n) != .SUCCESS) return error.TestProcReadFailed;
+            if (n == 0) break;
+            used += n;
+        }
+        var mappings: usize = 0;
+        var lines = std.mem.splitScalar(u8, contents[0..used], '\n');
+        while (lines.next()) |line| {
+            if (std.mem.endsWith(u8, line, path)) mappings += 1;
+        }
+        return .{ .fds = fds, .mappings = mappings };
+    }
+};
+
+fn testRejectedMapping(resp: RegisterAppResp, path: []const u8, expected: anyerror) !void {
+    const before = try TestProcResources.capture(path);
+    const snapshot = TestShmSnapshot.capture();
+    for (0..8) |_| {
+        if (mapRegisteredPool(resp)) |mapped| {
+            std.posix.munmap(mapped.memory);
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expectEqual(expected, err);
+        }
+        try std.testing.expectEqual(before, try TestProcResources.capture(path));
+        try snapshot.expectUnchanged();
+    }
+}
+
+test "ipc_client: registered v1 and v2 files map creator regions without publishing globals" {
+    for ([_]u32{ 1, 2 }) |version| {
+        var pool = try testRegisteredPool("valid", version);
+        defer pool.close();
+        defer pool.unlink();
+        const resp = testRegisterResponse(&pool);
+        const before = try TestProcResources.capture(pool.hugepage_path);
+        try std.testing.expectEqual(@as(usize, 1), before.mappings);
+        const snapshot = TestShmSnapshot.capture();
+        {
+            const mapped = try mapRegisteredPool(resp);
+            defer std.posix.munmap(mapped.memory);
+            try std.testing.expectEqual(pool.mapped_size, mapped.memory.len);
+            try std.testing.expect(mapped.memory.ptr != @as([*]u8, @ptrCast(pool.header)));
+            const after = try TestProcResources.capture(pool.hugepage_path);
+            try std.testing.expectEqual(before.fds, after.fds);
+            try std.testing.expectEqual(before.mappings + 1, after.mappings);
+            // 期望来自 creator 的实际指针，不用被测 helper 的偏移自证。
+            const base = @intFromPtr(pool.header);
+            inline for (.{ "rx_ring", "tx_ring", "ref_counts", "free_stack", "lend_stack", "accept_ring", "close_ring", "udp_rx_ring", "buffers" }) |field| {
+                try std.testing.expectEqual(@intFromPtr(@field(pool, field).ptr) - base, @field(mapped.regions, field));
+            }
+            try std.testing.expectEqual(@intFromPtr(pool.control_shm) - base, mapped.regions.control_shm);
+            const control: *const zabi.AppControlShm = @ptrCast(@alignCast(mapped.memory[resp.control_shm_offset..].ptr));
+            try std.testing.expectEqual(version, control.abi_version);
+            try std.testing.expectEqual(pool.control_shm.ring_capacity, control.ring_capacity);
+            // 双向可见性证明重新打开的是同一 backing，而非匿名/缓存映射。
+            pool.buffers[0] = 0x5a;
+            const buffer_offset = @intFromPtr(pool.buffers.ptr) - base;
+            try std.testing.expectEqual(@as(u8, 0x5a), mapped.memory[buffer_offset]);
+            mapped.memory[buffer_offset + 1] = 0xa5;
+            try std.testing.expectEqual(@as(u8, 0xa5), pool.buffers[1]);
+            try snapshot.expectUnchanged();
+        }
+        try std.testing.expectEqual(before, try TestProcResources.capture(pool.hugepage_path));
+    }
+}
+
+test "ipc_client: malformed registered files and responses leave no fd mapping or global changes" {
+    for ([_]u32{ 1, 2 }) |version| {
+        var pool = try testRegisteredPool("invalid", version);
+        defer pool.close();
+        defer pool.unlink();
+        const resp = testRegisterResponse(&pool);
+        inline for (.{
+            .{ "layout_hash", 0, error.LayoutMismatch },
+            .{ "layout_hash", pool.header.layout_hash ^ 1, error.LayoutMismatch },
+            .{ "pool_size", pool.header.pool_size - 1, error.SizeMismatch },
+            .{ "ring_capacity", 0, error.InvalidRingCapacity },
+            .{ "ring_capacity", 6, error.InvalidRingCapacity },
+            .{ "ring_mask", 0, error.RingParamMismatch },
+            .{ "sub_ring_capacity", 0, error.RingParamMismatch },
+            .{ "lifecycle_ring_mask", 0, error.RingParamMismatch },
+            .{ "udp_sub_ring_mask", 0, error.RingParamMismatch },
+        }) |case| {
+            const saved = @field(pool.header, case[0]);
+            defer @field(pool.header, case[0]) = saved;
+            @field(pool.header, case[0]) = @intCast(case[1]);
+            try testRejectedMapping(resp, pool.hugepage_path, case[2]);
+        }
+        inline for (.{
+            .{ "pool_size", 0, error.ShmTooSmall },
+            .{ "pool_size", resp.pool_size - 1, error.SizeMismatch },
+            .{ "pool_size", resp.pool_size + 1, error.ShmTooSmall },
+            .{ "rx_ring_offset", resp.pool_size, error.InvalidPoolOffsets },
+            .{ "rx_ring_offset", resp.rx_ring_offset + 1, error.InvalidPoolOffsets },
+            .{ "tx_ring_offset", std.math.maxInt(u64), error.InvalidPoolOffsets },
+            .{ "tx_ring_offset", resp.tx_ring_offset + 1, error.InvalidPoolOffsets },
+            .{ "control_shm_offset", resp.pool_size, error.InvalidPoolOffsets },
+            .{ "control_shm_offset", resp.control_shm_offset + 1, error.InvalidPoolOffsets },
+            .{ "control_shm_size", std.math.maxInt(u64), error.InvalidPoolOffsets },
+            .{ "control_shm_size", resp.control_shm_size - 1, error.InvalidPoolOffsets },
+            .{ "negotiated_abi_version", 3, error.InvalidControlHeader },
+            .{ "negotiated_ring_capacity", 3, error.InvalidRingCapacity },
+        }) |case| {
+            var bad = resp;
+            @field(bad, case[0]) = @intCast(case[1]);
+            try testRejectedMapping(bad, pool.hugepage_path, case[2]);
+        }
+        // 合法版本/容量也必须与文件内控制头匹配。
+        inline for (.{ "abi_version", "ring_capacity", "ring_mask" }) |field| {
+            const saved = @field(pool.control_shm, field);
+            defer @field(pool.control_shm, field) = saved;
+            @field(pool.control_shm, field) = if (std.mem.eql(u8, field, "abi_version")) 3 - version else saved / 2;
+            try testRejectedMapping(resp, pool.hugepage_path, error.InvalidControlHeader);
+        }
+        for (0..3) |path_case| {
+            var bad = resp;
+            switch (path_case) {
+                0 => bad.hugepage_path = @splat(0),
+                1 => bad.hugepage_path[0] = '.',
+                else => bad.hugepage_path = @splat('/'),
+            }
+            try testRejectedMapping(bad, pool.hugepage_path, error.InvalidPoolPath);
+        }
+        // 最后缩到零；此后不再访问 creator 映射，避免测试本身触发 SIGBUS。
+        try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(std.os.linux.ftruncate(pool.fd, 0)));
+        try testRejectedMapping(resp, pool.hugepage_path, error.ShmTooSmall);
+    }
+}
+
+test "ipc client: registration response enforces descriptor ownership and count" {
+    const Factory = struct {
+        fn record(status: i32, count: u8) !ipc.IpcRecord {
+            var result = ipc.IpcRecord{
+                .header = .{ .msg_type = .register_app, .len = @sizeOf(RegisterAppResp) },
+                .payload_len = @sizeOf(RegisterAppResp),
+            };
+            errdefer result.closeFds();
+            var response = std.mem.zeroes(RegisterAppResp);
+            response.status = status;
+            @memcpy(result.payload[0..@sizeOf(RegisterAppResp)], std.mem.asBytes(&response));
+            while (result.fd_count < count) {
+                const raw = std.os.linux.eventfd(0, std.os.linux.EFD.CLOEXEC);
+                if (std.os.linux.errno(raw) != .SUCCESS) return error.EventfdFailed;
+                result.fds[result.fd_count] = @intCast(raw);
+                result.fd_count += 1;
+            }
+            return result;
+        }
+    };
+    for ([_]struct { status: i32, count: u8 }{
+        .{ .status = 0, .count = 1 },
+        .{ .status = 0, .count = 3 },
+        .{ .status = -1, .count = 2 },
+    }) |case| {
+        var record = try Factory.record(case.status, case.count);
+        const fds = record.fds;
+        var rx: i32 = 111;
+        var tx: i32 = 222;
+        try std.testing.expectError(error.InvalidResponse, decodeCommandResponse(RegisterAppResp, .register_app, &record, &rx, &tx));
+        try std.testing.expectEqual(@as(i32, -1), rx);
+        try std.testing.expectEqual(@as(i32, -1), tx);
+        record.closeFds();
+        for (fds[0..case.count]) |fd| try std.testing.expectEqual(std.os.linux.E.BADF, std.os.linux.errno(std.os.linux.fcntl(fd, std.os.linux.F.GETFD, 0)));
+    }
+    var legacy = try Factory.record(0, 0);
+    defer legacy.closeFds();
+    var legacy_rx: i32 = 111;
+    var legacy_tx: i32 = 222;
+    _ = try decodeCommandResponse(RegisterAppResp, .register_app, &legacy, &legacy_rx, &legacy_tx);
+    try std.testing.expectEqual(@as(i32, -1), legacy_rx);
+    try std.testing.expectEqual(@as(i32, -1), legacy_tx);
+    var success = try Factory.record(0, 2);
+    defer success.closeFds();
+    var rx: i32 = -1;
+    var tx: i32 = -1;
+    _ = try decodeCommandResponse(RegisterAppResp, .register_app, &success, &rx, &tx);
+    try std.testing.expectEqual(@as(u8, 0), success.fd_count);
+    try std.testing.expect(rx >= 0 and tx >= 0 and rx != tx);
+    _ = std.os.linux.close(rx);
+    _ = std.os.linux.close(tx);
+    var failure = try Factory.record(-1, 0);
+    defer failure.closeFds();
+    _ = try decodeCommandResponse(RegisterAppResp, .register_app, &failure, &rx, &tx);
+    try std.testing.expectEqual(@as(i32, -1), rx);
+    try std.testing.expectEqual(@as(i32, -1), tx);
+}
+
+test "ipc client: unsolicited descriptors stay owned by the record" {
+    const raw_a = std.os.linux.eventfd(0, std.os.linux.EFD.CLOEXEC);
+    if (std.os.linux.errno(raw_a) != .SUCCESS) return error.EventfdFailed;
+    const fd_a: i32 = @intCast(raw_a);
+    const raw_b = std.os.linux.eventfd(0, std.os.linux.EFD.CLOEXEC);
+    if (std.os.linux.errno(raw_b) != .SUCCESS) {
+        _ = std.os.linux.close(fd_a);
+        return error.EventfdFailed;
+    }
+    const fd_b: i32 = @intCast(raw_b);
+    var record = ipc.IpcRecord{ .header = .{ .msg_type = .get_dns_config, .len = @sizeOf(zabi.ipc.GetDnsConfigResp) }, .payload_len = @sizeOf(zabi.ipc.GetDnsConfigResp), .fd_count = 2 };
+    defer record.closeFds();
+    record.fds[0] = fd_a;
+    record.fds[1] = fd_b;
+    @memset(record.payload[0..record.payload_len], 0);
+    try std.testing.expectError(error.InvalidResponse, decodeCommandResponse(zabi.ipc.GetDnsConfigResp, .get_dns_config, &record, null, null));
+    record.closeFds();
+    try std.testing.expectEqual(std.os.linux.E.BADF, std.os.linux.errno(std.os.linux.fcntl(fd_a, std.os.linux.F.GETFD, 0)));
+    try std.testing.expectEqual(std.os.linux.E.BADF, std.os.linux.errno(std.os.linux.fcntl(fd_b, std.os.linux.F.GETFD, 0)));
+}
+
+test "ipc client: ownership prepare refuses an unadvertised command" {
+    const old_state = runtime.init_state.load(.acquire);
+    const old_supported = udp_ownership_prepare_supported.load(.acquire);
+    defer {
+        runtime.init_state.store(old_state, .release);
+        udp_ownership_prepare_supported.store(old_supported, .release);
+    }
+    runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
+    udp_ownership_prepare_supported.store(false, .release);
+    try std.testing.expectError(error.Unsupported, prepareUdpOwnership());
+}
+
+test "ipc client: ownership response checks metadata and transfers exactly one fd" {
+    var source = try zabi.udp_ownership.Mapping.create(8);
+    defer source.deinit();
+    const duplicate_raw = std.os.linux.fcntl(source.fd, std.os.linux.F.DUPFD_CLOEXEC, 0);
+    if (std.os.linux.errno(duplicate_raw) != .SUCCESS) return error.TestDuplicateFailed;
+    var record = ipc.IpcRecord{
+        .header = .{ .msg_type = .prepare_udp_ownership, .len = @sizeOf(zabi.ipc.PrepareUdpOwnershipResp) },
+        .payload_len = @sizeOf(zabi.ipc.PrepareUdpOwnershipResp),
+        .fd_count = 1,
+    };
+    defer record.closeFds();
+    record.fds[0] = @intCast(duplicate_raw);
+    var response = zabi.ipc.PrepareUdpOwnershipResp{
+        .entry_count = 8,
+        .mapped_bytes = source.memory.len,
+        .incarnation = source.table.header.pool_incarnation,
+    };
+    @memcpy(record.payload[0..@sizeOf(@TypeOf(response))], std.mem.asBytes(&response));
+    record.fd_count = 0;
+    try std.testing.expectError(error.InvalidResponse, decodePreparedUdpOwnership(&record, 8));
+    record.fd_count = 1;
+    response.version = 2;
+    @memcpy(record.payload[0..@sizeOf(@TypeOf(response))], std.mem.asBytes(&response));
+    try std.testing.expectError(error.InvalidResponse, decodePreparedUdpOwnership(&record, 8));
+    response.version = 1;
+    response.mapped_bytes -= 1;
+    @memcpy(record.payload[0..@sizeOf(@TypeOf(response))], std.mem.asBytes(&response));
+    try std.testing.expectError(error.InvalidResponse, decodePreparedUdpOwnership(&record, 8));
+    response.mapped_bytes += 1;
+    @memcpy(record.payload[0..@sizeOf(@TypeOf(response))], std.mem.asBytes(&response));
+    try std.testing.expectError(error.InvalidResponse, decodePreparedUdpOwnership(&record, 7));
+    response.incarnation[0] ^= 1;
+    @memcpy(record.payload[0..@sizeOf(@TypeOf(response))], std.mem.asBytes(&response));
+    try std.testing.expectError(error.InvalidResponse, decodePreparedUdpOwnership(&record, 8));
+    response.incarnation[0] ^= 1;
+    @memcpy(record.payload[0..@sizeOf(@TypeOf(response))], std.mem.asBytes(&response));
+    var received = try decodePreparedUdpOwnership(&record, 8);
+    defer received.deinit();
+    record.closeFds();
+    const generation = try (try source.table.cell(1)).begin();
+    try (try source.table.cell(1)).publish(generation);
+    try (try received.table.cell(1)).claim(generation);
+    try (try received.table.cell(1)).release(generation);
 }

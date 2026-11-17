@@ -78,6 +78,10 @@ const UdpSocket = struct {
 
 var udp_sockets = std.AutoHashMap(UdpHandle, *UdpSocket).init(std.heap.c_allocator);
 var udp_mutex = Mutex{};
+// Protected by runtime.control_mutex. A successful async close does not mean
+// the daemon has consumed it, so a subsequent bind must not reinstall the
+// exact same handle while its close can still be pending.
+var recently_closed_udp: [65536]UdpHandle = @splat(0);
 
 inline fn sockState(sock: *const UdpSocket) conn.ConnState {
     return @enumFromInt(sock.state.load(.acquire));
@@ -135,6 +139,11 @@ fn alreadyOpen(handle: UdpHandle, port: u16) !bool {
     return true;
 }
 
+/// Caller holds control_mutex, which serializes this check with udpClose.
+fn rejectPendingRebind(port: u16, handle: UdpHandle) !void {
+    if (handle != 0 and recently_closed_udp[port] == handle) return error.WouldBlock;
+}
+
 pub fn udpOpen(local_port: u16) !UdpHandle {
     try ipc_client.initRuntime();
 
@@ -153,9 +162,12 @@ pub fn udpOpen(local_port: u16) !UdpHandle {
     if (resp.status != 0) return ipc_client.mapIpcError(resp.status);
 
     const listener_id = resp.listener_id;
+    try rejectPendingRebind(local_port, listener_id);
     if (try alreadyOpen(listener_id, local_port)) return listener_id;
 
-    return installUdpSocket(listener_id, local_port);
+    const handle = try installUdpSocket(listener_id, local_port);
+    recently_closed_udp[local_port] = 0;
+    return handle;
 }
 
 pub const AutoUdp = struct { handle: UdpHandle, port: u16 };
@@ -177,8 +189,10 @@ pub fn udpOpenAuto() !AutoUdp {
         }
         return error.InvalidResponse;
     }
+    try rejectPendingRebind(resp.port, resp.listener_id);
     if (try alreadyOpen(resp.listener_id, resp.port)) return error.InvalidResponse;
     const handle = try installUdpSocket(resp.listener_id, resp.port);
+    recently_closed_udp[resp.port] = 0;
     return .{ .handle = handle, .port = resp.port };
 }
 
@@ -232,6 +246,8 @@ fn installUdpSocket(listener_id: u64, local_port: u16) !UdpHandle {
 }
 
 pub fn udpClose(handle: UdpHandle) !void {
+    runtime.lockControlMutex("udpClose");
+    defer runtime.control_mutex.unlock();
     // 立即失效无锁缓存条目
     const idx = udpCacheIdx(handle);
     const entry = &g_udp_cache[idx];
@@ -248,6 +264,7 @@ pub fn udpClose(handle: UdpHandle) !void {
     udp_mutex.unlock();
 
     const sock = kv.value;
+    recently_closed_udp[sock.local_port] = handle;
     // 先从 map 摘除（新使用者拿不到指针），再把状态置终态阻断存量使用者的快路径。
     sock.state.store(@intFromEnum(conn.ConnState.closed), .release);
 
@@ -259,6 +276,10 @@ pub fn udpClose(handle: UdpHandle) !void {
 
     // 关闭 fd 前先落盘本线程挂起的 TX 通知：避免 fd 号被复用后，
     // 延迟 flush 把 eventfd 计数写到无关 fd 上。
+    // A sender on another thread may have left the shared fd in its own
+    // notification batch. Wake the daemon after all admitted sends finish;
+    // flushing this thread's batch alone cannot publish the sender's batch.
+    if (ipc.app_tx_eventfd >= 0) transfer.notifyTxFd(ipc.app_tx_eventfd);
     transfer.flushPendingTxNotify();
 
     if (rx_fd >= 0) {
@@ -288,6 +309,8 @@ pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8)
     };
     defer releaseSock(sock);
 
+    sock.mutex.lock();
+    defer sock.mutex.unlock();
     const state = sockState(sock);
     if (state != .bound) {
         if (sampleHotLog(&udp_closed_logs)) {
@@ -342,6 +365,10 @@ pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8)
     const tx_fd = if (sock_tx_fd >= 0) sock_tx_fd else ipc.app_tx_eventfd;
     if (tx_fd >= 0) {
         transfer.notifyTxFd(tx_fd);
+        // A private fd may be closed by another thread; flush it before
+        // releasing the socket lock. Shared app fd is explicitly woken by
+        // udpClose after admitted senders finish.
+        if (tx_fd != ipc.app_tx_eventfd) transfer.flushPendingTxNotify();
     }
 
     return write_len;
@@ -373,6 +400,8 @@ pub fn udpSendBatch(handle: UdpHandle, msgs: anytype) usize {
     const sock = acquireSock(handle) orelse return 0;
     defer releaseSock(sock);
 
+    sock.mutex.lock();
+    defer sock.mutex.unlock();
     const state = sockState(sock);
     if (state != .bound) return 0;
 
@@ -447,6 +476,7 @@ fn finishUdpBatch(sock: *UdpSocket, descs: []const ShmDescriptor, is_internal_al
         const tx_fd = if (sock_tx_fd >= 0) sock_tx_fd else ipc.app_tx_eventfd;
         if (tx_fd >= 0) {
             transfer.notifyTxFd(tx_fd);
+            if (tx_fd != ipc.app_tx_eventfd) transfer.flushPendingTxNotify();
         }
     }
 
@@ -461,15 +491,16 @@ pub fn udpRecv(handle: UdpHandle, out: []u8) !UdpRecv {
 
     sock.mutex.lock();
     defer sock.mutex.unlock();
+    if (sockState(sock) != .bound) return error.ConnectionClosed;
 
     const buffers = shm.g_buffers orelse return error.WouldBlock;
     var udp_desc: zabi.shm_pool.ShmUdpDesc = undefined;
-    if (shm.poolUdpRxForPort(sock.local_port, &udp_desc)) {
+    if (try shm.poolUdpRxForPortReserved(sock.local_port, &udp_desc)) {
         const read_len = @min(out.len, udp_desc.data_len);
-        const base_idx = udp_desc.slot_id * shm.g_buffer_size + udp_desc.data_offset;
+        const base_idx = @as(usize, udp_desc.slot_id) * shm.g_buffer_size + udp_desc.data_offset;
         const slice = buffers[base_idx .. base_idx + udp_desc.data_len];
         @memcpy(out[0..read_len], slice[0..read_len]);
-        shm.shmReleaseBuffer(udp_desc.slot_id);
+        try @import("udp_lease.zig").releaseReserved(udp_desc.slot_id);
         return .{
             .n = read_len,
             .conn_id = handle,
@@ -487,15 +518,17 @@ pub fn recvZc(handle: UdpHandle) !conn.ZcBuffer {
 
     sock.mutex.lock();
     defer sock.mutex.unlock();
+    if (sockState(sock) != .bound) return error.ConnectionClosed;
 
     const buffers = shm.g_buffers orelse return error.WouldBlock;
     var udp_desc: zabi.shm_pool.ShmUdpDesc = undefined;
-    if (shm.poolUdpRxForPort(sock.local_port, &udp_desc)) {
-        const base_idx = udp_desc.slot_id * shm.g_buffer_size + udp_desc.data_offset;
+    var lease: ?*anyopaque = null;
+    if (try shm.poolUdpRxForPortLeased(sock.local_port, &udp_desc, &lease)) {
+        const base_idx = @as(usize, udp_desc.slot_id) * shm.g_buffer_size + udp_desc.data_offset;
         const slice = buffers[base_idx .. base_idx + udp_desc.data_len];
         return conn.ZcBuffer{
             .data = slice,
-            .handle = @ptrFromInt(@as(usize, udp_desc.slot_id) + 2),
+            .handle = lease.?,
         };
     }
 
@@ -506,17 +539,21 @@ pub fn recvUdpZc(handle: UdpHandle) !@import("../../traits/socket.zig").UdpDatag
     const sock = acquireSock(handle) orelse return error.BadFd;
     defer releaseSock(sock);
 
+    sock.mutex.lock();
+    defer sock.mutex.unlock();
+    if (sockState(sock) != .bound) return error.ConnectionClosed;
     const buffers = shm.g_buffers orelse return error.WouldBlock;
     var udp_desc: zabi.shm_pool.ShmUdpDesc = undefined;
-    if (shm.poolUdpRxForPort(sock.local_port, &udp_desc)) {
-        const base_idx = udp_desc.slot_id * shm.g_buffer_size + udp_desc.data_offset;
+    var lease: ?*anyopaque = null;
+    if (try shm.poolUdpRxForPortLeased(sock.local_port, &udp_desc, &lease)) {
+        const base_idx = @as(usize, udp_desc.slot_id) * shm.g_buffer_size + udp_desc.data_offset;
         const slice = buffers[base_idx .. base_idx + udp_desc.data_len];
         return .{
             .data = slice,
             .remote_ip = udp_desc.src_ip,
             .remote_port = udp_desc.src_port,
             .local_port = udp_desc.dst_port,
-            .lease_handle = @ptrFromInt(@as(usize, udp_desc.slot_id) + 2),
+            .lease_handle = lease.?,
             .gso_size = udp_desc.gso_size,
         };
     }
@@ -530,24 +567,32 @@ pub fn recvUdpBatchZc(handle: UdpHandle, out: []@import("../../traits/socket.zig
     const sock = acquireSock(handle) orelse return 0;
     defer releaseSock(sock);
 
+    sock.mutex.lock();
+    defer sock.mutex.unlock();
+    if (sockState(sock) != .bound) return 0;
     const buffers = shm.g_buffers orelse return 0;
     const buf_size = shm.g_buffer_size;
 
     var descs: [64]zabi.shm_pool.ShmUdpDesc = undefined;
+    var leases: [64]?*anyopaque = [_]?*anyopaque{null} ** 64;
     const max_batch = @min(out.len, 64);
     var popped: usize = 0;
-    while (popped < max_batch and shm.poolUdpRxForPort(sock.local_port, &descs[popped])) : (popped += 1) {}
+    while (popped < max_batch) {
+        const ready = shm.poolUdpRxForPortLeased(sock.local_port, &descs[popped], &leases[popped]) catch break;
+        if (!ready) break;
+        popped += 1;
+    }
     if (popped == 0) return 0;
 
     for (0..popped) |i| {
         const d = &descs[i];
-        const base_idx = d.slot_id * buf_size + d.data_offset;
+        const base_idx = @as(usize, d.slot_id) * buf_size + d.data_offset;
         out[i] = .{
             .data = buffers[base_idx .. base_idx + d.data_len],
             .remote_ip = d.src_ip,
             .remote_port = d.src_port,
             .local_port = d.dst_port,
-            .lease_handle = @ptrFromInt(@as(usize, d.slot_id) + 2),
+            .lease_handle = leases[i].?,
             .gso_size = d.gso_size,
         };
     }
@@ -656,6 +701,15 @@ test "udp: batch transfers only the pushed prefix and preserves caller buffers o
     fixture.syncToGlobals();
     ipc.app_tx_eventfd = -1;
 
+    // A sender may stop polling while another thread closes this socket. The
+    // successful batch must publish its notification before the sender exits.
+    const raw_eventfd = std.os.linux.eventfd(0, std.os.linux.EFD.NONBLOCK | std.os.linux.EFD.CLOEXEC);
+    try testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(raw_eventfd));
+    const eventfd: i32 = @intCast(raw_eventfd);
+    defer _ = std.os.linux.close(eventfd);
+    transfer.flushPendingTxNotify();
+    sock.tx_eventfd.store(eventfd, .release);
+
     const borrowed = udpAllocTxBuffer() orelse return error.TestUnexpectedResult;
     const borrowed_idx: u32 = @intCast((@intFromPtr(borrowed.ptr) - @intFromPtr(backing.ptr)) / 8);
     _ = shm.shmDrainLocalMagazine();
@@ -675,6 +729,10 @@ test "udp: batch transfers only the pushed prefix and preserves caller buffers o
         .{ .data = "third", .dst = dst },
     };
     try testing.expectEqual(@as(usize, 2), udpSendBatch(handle, &msgs));
+    var notification: u64 = 0;
+    const read_result = std.os.linux.read(eventfd, @ptrCast(&notification), @sizeOf(u64));
+    try testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(read_result));
+    try testing.expectEqual(@as(u64, 1), notification);
     try testing.expectEqual(@as(u64, 2), header.tx_write_index.load(.acquire));
     try testing.expectEqual(borrowed_idx, ring[0].desc.buf_index);
     try testing.expectEqualStrings("second", backing[ring[1].desc.buf_index * 8 ..][0..6]);
@@ -687,6 +745,16 @@ test "udp: batch transfers only the pushed prefix and preserves caller buffers o
     _ = shm.shmDrainLocalMagazine();
     try testing.expectEqual(@as(u32, 63), header.free_stack_top);
 
+    header.tx_write_index.store(0, .release);
+    header.tx_read_index.store(0, .release);
+    for (&ring, 0..) |*slot, i| slot.sequence.store(i, .release);
+    try testing.expectEqual(@as(usize, 1), try udpSendTo(handle, 1, 80, "x"));
+    notification = 0;
+    const single_read = std.os.linux.read(eventfd, @ptrCast(&notification), @sizeOf(u64));
+    try testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(single_read));
+    try testing.expectEqual(@as(u64, 1), notification);
+    shm.shmReleaseBuffer(ring[0].desc.buf_index);
+    _ = shm.shmDrainLocalMagazine();
     header.tx_write_index.store(0, .release);
     header.tx_read_index.store(0, .release);
     for (&ring, 0..) |*slot, i| slot.sequence.store(i, .release);
@@ -794,11 +862,154 @@ test "udp: duplicate daemon handle reuses the existing socket" {
     try std.testing.expectError(error.BadFd, alreadyOpen(handle, 44001));
 }
 
+test "udp: pending close blocks the old handle only for its port" {
+    runtime.lockControlMutex("testPendingUdpRebind");
+    defer runtime.control_mutex.unlock();
+    const port: u16 = 44003;
+    const other_port: u16 = 44004;
+    const saved = recently_closed_udp[port];
+    const other_saved = recently_closed_udp[other_port];
+    defer {
+        recently_closed_udp[port] = saved;
+        recently_closed_udp[other_port] = other_saved;
+    }
+    recently_closed_udp[port] = 0x1234;
+    recently_closed_udp[other_port] = 0;
+    try std.testing.expectError(error.WouldBlock, rejectPendingRebind(port, 0x1234));
+    try rejectPendingRebind(port, 0x1235);
+    try rejectPendingRebind(other_port, 0x1234);
+}
+
+test "udp: close wakes the shared TX fd for another sender thread" {
+    const testing = std.testing;
+    const handle: UdpHandle = 0xf123456791;
+    const raw_fd = std.os.linux.eventfd(0, std.os.linux.EFD.NONBLOCK | std.os.linux.EFD.CLOEXEC);
+    try testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(raw_fd));
+    const eventfd: i32 = @intCast(raw_fd);
+    defer _ = std.os.linux.close(eventfd);
+    const saved_fd = ipc.app_tx_eventfd;
+    ipc.app_tx_eventfd = eventfd;
+    defer ipc.app_tx_eventfd = saved_fd;
+    runtime.lockControlMutex("testSharedUdpWake");
+    const saved_closed = recently_closed_udp[44006];
+    runtime.control_mutex.unlock();
+    defer {
+        runtime.lockControlMutex("testSharedUdpWakeCleanup");
+        recently_closed_udp[44006] = saved_closed;
+        runtime.control_mutex.unlock();
+    }
+
+    const sock = try UdpSocket.create(handle, 44006);
+    udp_mutex.lock();
+    udp_sockets.put(handle, sock) catch |err| {
+        udp_mutex.unlock();
+        releaseSock(sock);
+        return err;
+    };
+    udp_mutex.unlock();
+    var closed = false;
+    // Unit fixture has no daemon; retire the queued close before restoring
+    // the shared fd even if a later assertion fails.
+    defer if (closed) @import("close_queue.zig").flushPendingCloses();
+    defer if (!closed) {
+        udp_mutex.lock();
+        _ = udp_sockets.remove(handle);
+        udp_mutex.unlock();
+        releaseSock(sock);
+    };
+    const c = try conn.allocConn();
+    c.conn_id = handle;
+    conn.putConnCached(handle, c) catch |err| {
+        conn.releaseConn(c);
+        return err;
+    };
+    defer if (!closed) {
+        if (conn.removeConnCached(handle)) |left| conn.releaseConn(left);
+    };
+
+    const Sender = struct {
+        fn run(s: *UdpSocket, fd: i32) void {
+            s.mutex.lock();
+            defer s.mutex.unlock();
+            transfer.notifyTxFd(fd);
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Sender.run, .{ sock, eventfd });
+    thread.join();
+    var count: u64 = 0;
+    const before = std.os.linux.read(eventfd, @ptrCast(&count), @sizeOf(u64));
+    try testing.expectEqual(std.os.linux.E.AGAIN, std.os.linux.errno(before));
+    try udpClose(handle);
+    closed = true;
+    const after = std.os.linux.read(eventfd, @ptrCast(&count), @sizeOf(u64));
+    try testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(after));
+    try testing.expectEqual(@as(u64, 1), count);
+}
+
+test "udp: retained socket operations reject after close" {
+    const handle: UdpHandle = 0xf123456790;
+    const sock = try UdpSocket.create(handle, 44005);
+    udp_mutex.lock();
+    udp_sockets.put(handle, sock) catch |err| {
+        udp_mutex.unlock();
+        releaseSock(sock);
+        return err;
+    };
+    udp_mutex.unlock();
+    defer {
+        udp_mutex.lock();
+        _ = udp_sockets.remove(handle);
+        udp_mutex.unlock();
+        releaseSock(sock);
+    }
+    const Runner = struct {
+        handle: UdpHandle,
+        mode: u8,
+        rejected: bool = false,
+        fn run(self: *@This()) void {
+            var buf: [16]u8 = undefined;
+            var batch: [1]@import("../../traits/socket.zig").UdpDatagramView = undefined;
+            switch (self.mode) {
+                0 => { _ = udpRecv(self.handle, &buf) catch |err| { self.rejected = err == error.ConnectionClosed; return; }; },
+                1 => { _ = recvZc(self.handle) catch |err| { self.rejected = err == error.ConnectionClosed; return; }; },
+                2 => { _ = recvUdpZc(self.handle) catch |err| { self.rejected = err == error.ConnectionClosed; return; }; },
+                3 => self.rejected = recvUdpBatchZc(self.handle, &batch) == 0,
+                else => {
+                    const Destination = struct { family: enum { ipv4, ipv6 }, ip: u32, port: u16 };
+                    const Datagram = struct { data: []const u8, dst: Destination };
+                    const messages = [_]Datagram{.{ .data = "x", .dst = .{ .family = .ipv4, .ip = 1, .port = 53 } }};
+                    self.rejected = udpSendBatch(self.handle, &messages) == 0;
+                },
+            }
+        }
+    };
+    for (0..5) |mode| {
+        sock.state.store(@intFromEnum(conn.ConnState.bound), .release);
+        sock.mutex.lock();
+        var runner: Runner = .{ .handle = handle, .mode = @intCast(mode) };
+        const thread = std.Thread.spawn(.{}, Runner.run, .{&runner}) catch |err| {
+            sock.mutex.unlock();
+            return err;
+        };
+        var spins: usize = 0;
+        while (sock.refs.load(.acquire) != 2 and spins < 10_000_000) : (spins += 1) std.atomic.spinLoopHint();
+        if (sock.refs.load(.acquire) != 2) {
+            sock.mutex.unlock();
+            thread.join();
+            return error.TestUnexpectedResult;
+        }
+        sock.state.store(@intFromEnum(conn.ConnState.closed), .release);
+        sock.mutex.unlock();
+        thread.join();
+        try std.testing.expect(runner.rejected);
+    }
+}
+
 /// Readiness uses the same worker affinity and destination selection as receive.
 pub fn udpHasPending(handle: UdpHandle) bool {
     const sock = acquireSock(handle) orelse return false;
     defer releaseSock(sock);
-    return shm.poolUdpRxForPort(sock.local_port, null);
+    return shm.poolUdpRxForPort(sock.local_port, null) catch false;
 }
 
 test "udp: socket receives isolate interleaved ports and transfer leases exactly once" {
@@ -888,9 +1099,174 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     // The two copy receives returned their buffers; ZC leases remain owned by
     // the caller until their encoded slot handles are explicitly released.
     try testing.expectEqual(@as(usize, 2), shm.localMagazineCount());
-    shm.shmReleaseBuffer(@intCast(@intFromPtr(lease.lease_handle.?) - 2));
-    shm.shmReleaseBuffer(@intCast(@intFromPtr(last.lease_handle.?) - 2));
+    transfer.releaseZcBuffer(lease.lease_handle.?);
+    transfer.releaseZcBuffer(last.lease_handle.?);
     _ = shm.shmDrainLocalMagazine();
     try testing.expectEqual(@as(u32, 4), header.free_stack_top);
     for (refs[1..]) |ref| try testing.expectEqual(@as(u32, 0), ref.load(.acquire));
+
+    // A corrupt range must remain owned by the ring; it must not expose the
+    // adjacent buffer, nor be silently released as if its ownership were valid.
+    const corrupt_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
+    var corrupt = std.mem.zeroes(zabi.shm_pool.ShmUdpDesc);
+    corrupt.slot_id = corrupt_slot;
+    corrupt.dst_port = 41001;
+    corrupt.data_offset = 7;
+    corrupt.data_len = 2;
+    const read_before = header.udp_rx_sub_rings[0].read_index.load(.acquire);
+    ring[read_before & 3] = corrupt;
+    header.udp_rx_sub_rings[0].write_index.store(read_before + 1, .release);
+    try testing.expectError(error.InvalidUdpDescriptor, udpRecv(first_handle, &output));
+    try testing.expectError(error.InvalidUdpDescriptor, recvZc(first_handle));
+    try testing.expectError(error.InvalidUdpDescriptor, recvUdpZc(first_handle));
+    try testing.expectError(error.InvalidUdpDescriptor, shm.poolUdpRxClearPort(41001));
+    var views: [1]@import("../../traits/socket.zig").UdpDatagramView = undefined;
+    try testing.expectEqual(@as(usize, 0), recvUdpBatchZc(first_handle, &views));
+    try testing.expectEqual(read_before, header.udp_rx_sub_rings[0].read_index.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), refs[corrupt_slot].load(.acquire));
+    ring[read_before & 3].slot_id = 0;
+    try testing.expectError(error.InvalidUdpDescriptor, udpRecv(first_handle, &output));
+    ring[read_before & 3].slot_id = header.buffer_count;
+    try testing.expectError(error.InvalidUdpDescriptor, udpRecv(first_handle, &output));
+    try testing.expectEqual(read_before, header.udp_rx_sub_rings[0].read_index.load(.acquire));
+    ring[read_before & 3].slot_id = corrupt_slot;
+    ring[read_before & 3].data_offset = 0;
+    ring[read_before & 3].data_len = 1;
+    _ = try udpRecv(first_handle, &output);
+    _ = shm.shmDrainLocalMagazine();
+    try testing.expectEqual(@as(u32, 4), header.free_stack_top);
+
+    // A batch returns its valid prefix without consuming the corrupt suffix.
+    const prefix_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
+    const suffix_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
+    const batch_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
+    var item = std.mem.zeroes(zabi.shm_pool.ShmUdpDesc);
+    item.dst_port = 41001;
+    item.slot_id = prefix_slot;
+    item.data_len = 1;
+    ring[batch_read & 3] = item;
+    item.slot_id = suffix_slot;
+    item.data_offset = 7;
+    item.data_len = 2;
+    ring[(batch_read + 1) & 3] = item;
+    header.udp_rx_sub_rings[0].write_index.store(batch_read + 2, .release);
+    var pair: [2]@import("../../traits/socket.zig").UdpDatagramView = undefined;
+    try testing.expectEqual(@as(usize, 1), recvUdpBatchZc(first_handle, &pair));
+    try testing.expectEqual(batch_read + 1, header.udp_rx_sub_rings[0].read_index.load(.acquire));
+    try testing.expectError(error.InvalidUdpDescriptor, udpRecv(first_handle, &output));
+    transfer.releaseZcBuffer(pair[0].lease_handle.?);
+    ring[(batch_read + 1) & 3].data_offset = 0;
+    ring[(batch_read + 1) & 3].data_len = 1;
+    _ = try udpRecv(first_handle, &output);
+    _ = shm.shmDrainLocalMagazine();
+    try testing.expectEqual(@as(u32, 4), header.free_stack_top);
+
+    // Copyable zero-copy views must not return the same pool slot twice.
+    const leased_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
+    const lease_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
+    var lease_desc = std.mem.zeroes(zabi.shm_pool.ShmUdpDesc);
+    lease_desc.slot_id = leased_slot;
+    lease_desc.dst_port = 41001;
+    lease_desc.data_len = 1;
+    ring[lease_read & 3] = lease_desc;
+    header.udp_rx_sub_rings[0].write_index.store(lease_read + 1, .release);
+    const duplicate = try recvUdpZc(first_handle);
+    transfer.releaseZcBuffer(duplicate.lease_handle.?);
+    const after_first_release = shm.localMagazineCount();
+    transfer.releaseZcBuffer(duplicate.lease_handle.?);
+    try testing.expectEqual(after_first_release, shm.localMagazineCount());
+
+    // A copied old handle must not release the same slot after it is reused.
+    const reused_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(leased_slot, reused_slot);
+    const reused_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
+    ring[reused_read & 3] = lease_desc;
+    header.udp_rx_sub_rings[0].write_index.store(reused_read + 1, .release);
+    const current = try recvUdpZc(first_handle);
+    // A duplicate descriptor cannot be consumed while its slot is leased.
+    const busy_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
+    ring[busy_read & 3] = lease_desc;
+    header.udp_rx_sub_rings[0].write_index.store(busy_read + 1, .release);
+    try testing.expectError(error.UdpLeaseBusy, recvUdpZc(first_handle));
+    try testing.expectError(error.UdpLeaseBusy, udpRecv(first_handle, &output));
+    try testing.expectError(error.UdpLeaseBusy, shm.poolUdpRxClearPort(41001));
+    try testing.expectEqual(busy_read, header.udp_rx_sub_rings[0].read_index.load(.acquire));
+    const before_stale_release = shm.localMagazineCount();
+    transfer.releaseZcBuffer(duplicate.lease_handle.?);
+    try testing.expectEqual(before_stale_release, shm.localMagazineCount());
+    transfer.releaseZcBuffer(current.lease_handle.?);
+    try testing.expectError(error.UdpLeaseBusy, recvUdpZc(first_handle));
+    try testing.expectError(error.UdpLeaseBusy, udpRecv(first_handle, &output));
+    try testing.expectError(error.UdpLeaseBusy, shm.poolUdpRxClearPort(41001));
+    try testing.expectEqual(busy_read, header.udp_rx_sub_rings[0].read_index.load(.acquire));
+    try testing.expectEqual(before_stale_release, shm.localMagazineCount());
+    // The test fixture can prove the duplicate is synthetic and recover it.
+    header.udp_rx_sub_rings[0].read_index.store(busy_read + 1, .release);
+    @import("udp_lease.zig").testOnlyUnquarantine(reused_slot);
+    shm.shmReleaseBuffer(reused_slot);
+    _ = shm.shmDrainLocalMagazine();
+    try testing.expectEqual(@as(u32, 4), header.free_stack_top);
+
+    // A copy/cleanup reservation also blocks a zero-copy claim until returned.
+    const reserved_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
+    lease_desc.slot_id = reserved_slot;
+    const reserved_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
+    ring[reserved_read & 3] = lease_desc;
+    header.udp_rx_sub_rings[0].write_index.store(reserved_read + 1, .release);
+    try @import("udp_lease.zig").reserve(reserved_slot);
+    try testing.expectError(error.UdpLeaseBusy, recvUdpZc(first_handle));
+    try testing.expectEqual(@as(usize, 0), recvUdpBatchZc(first_handle, &pair));
+    try testing.expectError(error.UdpLeaseBusy, shm.poolUdpRxClearPort(41001));
+    try testing.expectEqual(reserved_read, header.udp_rx_sub_rings[0].read_index.load(.acquire));
+    try testing.expectError(error.UdpLeaseBusy, @import("udp_lease.zig").releaseReserved(reserved_slot));
+    try testing.expectError(error.UdpLeaseBusy, recvUdpZc(first_handle));
+    header.udp_rx_sub_rings[0].read_index.store(reserved_read + 1, .release);
+    @import("udp_lease.zig").testOnlyUnquarantine(reserved_slot);
+    shm.shmReleaseBuffer(reserved_slot);
+    _ = shm.shmDrainLocalMagazine();
+    try testing.expectEqual(@as(u32, 4), header.free_stack_top);
+
+    // Exactly one of two concurrent releases returns the slot to the pool.
+    const concurrent_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
+    lease_desc.slot_id = concurrent_slot;
+    const concurrent_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
+    ring[concurrent_read & 3] = lease_desc;
+    header.udp_rx_sub_rings[0].write_index.store(concurrent_read + 1, .release);
+    const concurrent = try recvUdpZc(first_handle);
+    _ = shm.shmDrainLocalMagazine();
+    const Release = struct {
+        fn run(token: *anyopaque) void {
+            transfer.releaseZcBuffer(token);
+            _ = shm.shmDrainLocalMagazine();
+        }
+    };
+    const release_thread_a = try std.Thread.spawn(.{}, Release.run, .{concurrent.lease_handle.?});
+    const release_thread_b = try std.Thread.spawn(.{}, Release.run, .{concurrent.lease_handle.?});
+    release_thread_a.join();
+    release_thread_b.join();
+    try testing.expectEqual(@as(u32, 4), header.free_stack_top);
+
+    // Reproduce the remaining ABI gap: a descriptor first observed after the
+    // slot has been returned and reallocated is indistinguishable from a new
+    // packet, and releasing it can expose the live owner's slot again.
+    const old_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
+    lease_desc.slot_id = old_slot;
+    const old_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
+    ring[old_read & 3] = lease_desc;
+    header.udp_rx_sub_rings[0].write_index.store(old_read + 1, .release);
+    const old_view = try recvUdpZc(first_handle);
+    transfer.releaseZcBuffer(old_view.lease_handle.?);
+    const live_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(old_slot, live_slot);
+    const late_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
+    ring[late_read & 3] = lease_desc;
+    header.udp_rx_sub_rings[0].write_index.store(late_read + 1, .release);
+    const stale_view = try recvUdpZc(first_handle);
+    transfer.releaseZcBuffer(stale_view.lease_handle.?);
+    const alias_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(live_slot, alias_slot);
+    // Both simulated owners alias one slot: return it exactly once.
+    shm.shmReleaseBuffer(alias_slot);
+    _ = shm.shmDrainLocalMagazine();
+    try testing.expectEqual(@as(u32, 4), header.free_stack_top);
 }

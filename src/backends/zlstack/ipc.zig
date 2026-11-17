@@ -231,31 +231,12 @@ fn decodeIpcMsgType(raw: u8) ?zabi.ipc.IpcMsgType {
         @intFromEnum(zabi.ipc.IpcMsgType.bind_udp_port) => .bind_udp_port,
         @intFromEnum(zabi.ipc.IpcMsgType.get_dns_config) => .get_dns_config,
         @intFromEnum(zabi.ipc.IpcMsgType.bind_udp_auto) => .bind_udp_auto,
+        @intFromEnum(zabi.ipc.IpcMsgType.prepare_udp_ownership) => .prepare_udp_ownership,
         @intFromEnum(zabi.ipc.IpcMsgType.register_worker) => .register_worker,
         @intFromEnum(zabi.ipc.IpcMsgType.handoff_takeover) => .handoff_takeover,
         @intFromEnum(zabi.ipc.IpcMsgType.share_umem) => .share_umem,
         @intFromEnum(zabi.ipc.IpcMsgType.set_tls_crypto) => .set_tls_crypto,
         else => null,
-    };
-}
-
-fn expectedResponseLen(msg_type: zabi.ipc.IpcMsgType) ?usize {
-    return switch (msg_type) {
-        .register_app => @sizeOf(zabi.ipc.RegisterAppResp),
-        .get_dns_config => @sizeOf(zabi.ipc.GetDnsConfigResp),
-        .bind_udp_auto => @sizeOf(zabi.ipc.BindUdpAutoResp),
-        .bind_port, .bind_port_all, .bind_udp_port => @sizeOf(zabi.ipc.BindPortResp),
-        .connect_req => @sizeOf(zabi.ipc.ConnectResp),
-        .accept_conn => @sizeOf(zabi.ipc.AcceptConnResp),
-        .accept_conn_batch => @sizeOf(zabi.ipc.AcceptBatchResp),
-        .close_conn => @sizeOf(zabi.ipc.CloseConnResp),
-        .close_conn_batch => @sizeOf(zabi.ipc.CloseBatchResp),
-        .register_worker => @sizeOf(zabi.ipc.RegisterWorkerResp),
-        .async_event => @sizeOf(zabi.ipc.AsyncEvent),
-        .handoff_takeover => @sizeOf(zabi.ipc.HandoffTakeoverResp),
-        .share_umem => @sizeOf(zabi.ipc.ShareUmemResp),
-        .set_tls_crypto => @sizeOf(zabi.ipc.SetTlsCryptoResp),
-        .register_async => null,
     };
 }
 
@@ -304,8 +285,6 @@ pub fn recvIpcRecordNonBlocking(fd: i32) !?IpcRecord {
     const rc = std.os.linux.syscall3(std.os.linux.SYS.recvmsg, @intCast(fd), @intFromPtr(&msg), std.os.linux.MSG.DONTWAIT | std.os.linux.MSG.CMSG_CLOEXEC);
     const errno = std.os.linux.errno(rc);
     if (errno != .SUCCESS) return if (errno == .AGAIN) null else error.ReceiveFailed;
-    if (rc == 0) return error.Eof;
-
     const total_len: usize = @intCast(rc);
     var record = IpcRecord{ .header = undefined, .payload_len = 0 };
     errdefer record.closeFds();
@@ -340,6 +319,47 @@ pub fn recvIpcRecordNonBlocking(fd: i32) !?IpcRecord {
         }
         return error.TruncatedRecord;
     }
+    // Collect every installed RIGHTS fd before reporting an unexpected control
+    // message, so a preceding credential message cannot hide a later fd.
+    var cmsg_offset: usize = 0;
+    var invalid_control = false;
+    while (cmsg_offset < msg.controllen) {
+        const remaining = msg.controllen - cmsg_offset;
+        if (remaining < @sizeOf(std.os.linux.cmsghdr)) return error.InvalidControlMessage;
+        const cmsg: *align(1) const std.os.linux.cmsghdr = @ptrCast(&control[cmsg_offset]);
+        const cmsg_len = cmsg.len;
+        if (cmsg_len < @sizeOf(std.os.linux.cmsghdr) or cmsg_len > remaining) return error.InvalidControlMessage;
+        if (cmsg.level == std.os.linux.SOL.SOCKET and cmsg.type == std.os.linux.SCM.RIGHTS) {
+            const fd_bytes = cmsg_len - @sizeOf(std.os.linux.cmsghdr);
+            if (fd_bytes % @sizeOf(i32) != 0) return error.InvalidControlMessage;
+            const received: [*]align(1) const i32 = @ptrCast(&control[cmsg_offset + @sizeOf(std.os.linux.cmsghdr)]);
+            for (received[0 .. fd_bytes / @sizeOf(i32)]) |received_fd| {
+                if (record.fd_count == max_record_fds) {
+                    if (received_fd >= 0) _ = std.os.linux.close(received_fd);
+                    invalid_control = true;
+                } else {
+                    record.fds[record.fd_count] = received_fd;
+                    record.fd_count += 1;
+                }
+            }
+        } else {
+            invalid_control = true;
+        }
+        const aligned = std.mem.alignForward(usize, cmsg_len, @alignOf(std.os.linux.cmsghdr));
+        if (aligned > remaining) {
+            if (cmsg_len != remaining) return error.InvalidControlMessage;
+            cmsg_offset = msg.controllen;
+        } else {
+            cmsg_offset += aligned;
+        }
+    }
+    if (invalid_control) return error.InvalidControlMessage;
+    for (record.fds[0..record.fd_count]) |received_fd| {
+        if (!validateReceivedFd(received_fd)) return error.InvalidReceivedFd;
+    }
+
+    // Zero-length SEQPACKET records may still carry installed SCM_RIGHTS.
+    if (total_len == 0) return error.Eof;
     if (total_len < ipc_header_len) return error.InvalidHeader;
     const msg_type = decodeIpcMsgType(raw[4]) orelse return error.InvalidHeader;
     record.header = .{
@@ -353,30 +373,17 @@ pub fn recvIpcRecordNonBlocking(fd: i32) !?IpcRecord {
     if (record.header.len != record.payload_len or total_len != ipc_header_len + record.header.len) return error.InvalidHeader;
     @memcpy(record.payload[0..record.payload_len], raw[ipc_header_len..total_len]);
 
-    if (msg.controllen != 0) {
-        if (msg.controllen < @sizeOf(std.os.linux.cmsghdr)) return error.InvalidControlMessage;
-        const cmsg: *align(1) const std.os.linux.cmsghdr = @ptrCast(&control[0]);
-        const cmsg_len = cmsg.len;
-        if (cmsg.level != std.os.linux.SOL.SOCKET or cmsg.type != std.os.linux.SCM.RIGHTS or
-            cmsg_len < @sizeOf(std.os.linux.cmsghdr) or cmsg_len > msg.controllen)
-            return error.InvalidControlMessage;
-        const fd_bytes = cmsg_len - @sizeOf(std.os.linux.cmsghdr);
-        if (fd_bytes % @sizeOf(i32) != 0 or fd_bytes / @sizeOf(i32) > max_record_fds) return error.InvalidControlMessage;
-        const received: [*]align(1) const i32 = @ptrCast(&control[@sizeOf(std.os.linux.cmsghdr)]);
-        record.fd_count = @intCast(fd_bytes / @sizeOf(i32));
-        for (record.fds[0..record.fd_count], 0..) |*out, idx| out.* = received[idx];
-        for (record.fds[0..record.fd_count]) |received_fd| {
-            if (!validateReceivedFd(received_fd)) return error.InvalidReceivedFd;
-        }
-    }
-
-    const expected_len = expectedResponseLen(record.header.msg_type) orelse return error.InvalidHeader;
+    const expected_len = zabi.ipc.expectedResponseLen(record.header.msg_type) orelse return error.InvalidHeader;
     if (record.payload_len != expected_len) return error.InvalidHeader;
     // 单条 accept_conn/connect_req 成功返回 2 个 fd；
     // register_app 共享通道模式返回 2 个 fd（rx/tx eventfd），旧模式返回 0 个 fd；
     // 批量 accept 在共享通道模式返回 0 个 fd，旧模式返回 2*count 个 fd。
     if (record.header.msg_type == .register_app) {
         if (record.fd_count != 2 and record.fd_count != 0) return error.UnexpectedFdCount;
+    } else if (record.header.msg_type == .prepare_udp_ownership) {
+        const status = std.mem.readInt(i32, record.payload[0..@sizeOf(i32)], .little);
+        const expected: u8 = if (status == 0) 1 else 0;
+        if (record.fd_count != expected) return error.UnexpectedFdCount;
     } else if (record.header.msg_type == .share_umem) {
         // P0-TASK15: 成功时 1 个 UMEM memfd，失败时 0 个。
         if (record.fd_count > 1) return error.UnexpectedFdCount;
@@ -395,4 +402,100 @@ pub fn recvIpcRecordNonBlocking(fd: i32) !?IpcRecord {
         if (record.fd_count != expected_fds) return error.UnexpectedFdCount;
     }
     return record;
+}
+
+test "ipc: empty and short responses close SCM_RIGHTS descriptors" {
+    for ([_]usize{ 1, 0 }) |length| {
+        var sockets: [2]i32 = undefined;
+        if (std.os.linux.errno(std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.SEQPACKET, 0, &sockets)) != .SUCCESS) return error.TestSocketPairFailed;
+        defer _ = std.os.linux.close(sockets[0]);
+        defer _ = std.os.linux.close(sockets[1]);
+        const raw_fd = std.os.linux.eventfd(0, std.os.linux.EFD.CLOEXEC);
+        if (std.os.linux.errno(raw_fd) != .SUCCESS) return error.EventfdFailed;
+        const sent_fd: i32 = @intCast(raw_fd);
+        defer _ = std.os.linux.close(sent_fd);
+        const candidate_raw = std.os.linux.fcntl(sent_fd, std.os.linux.F.DUPFD_CLOEXEC, 0);
+        if (std.os.linux.errno(candidate_raw) != .SUCCESS) return error.TestDuplicateFailed;
+        const candidate: i32 = @intCast(candidate_raw);
+        _ = std.os.linux.close(candidate);
+        var candidate_open = true;
+        defer if (candidate_open) {
+            _ = std.os.linux.close(candidate);
+        };
+
+        var payload = [_]u8{0};
+        var iov = [_]std.posix.iovec{.{ .base = &payload, .len = length }};
+        var control: [std.mem.alignForward(usize, @sizeOf(std.os.linux.cmsghdr) + @sizeOf(i32), @alignOf(std.os.linux.cmsghdr))]u8 align(@alignOf(std.os.linux.cmsghdr)) = [_]u8{0} ** std.mem.alignForward(usize, @sizeOf(std.os.linux.cmsghdr) + @sizeOf(i32), @alignOf(std.os.linux.cmsghdr));
+        const cmsg: *std.os.linux.cmsghdr = @ptrCast(@alignCast(&control));
+        cmsg.* = .{ .len = @sizeOf(std.os.linux.cmsghdr) + @sizeOf(i32), .level = std.os.linux.SOL.SOCKET, .type = std.os.linux.SCM.RIGHTS };
+        const fd_ptr: *i32 = @ptrCast(@alignCast(&control[@sizeOf(std.os.linux.cmsghdr)]));
+        fd_ptr.* = sent_fd;
+        var msg = std.os.linux.msghdr{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = &control, .controllen = control.len, .flags = 0 };
+        const sent = std.os.linux.syscall3(std.os.linux.SYS.sendmsg, @intCast(sockets[0]), @intFromPtr(&msg), std.os.linux.MSG.NOSIGNAL);
+        if (std.os.linux.errno(sent) != .SUCCESS or sent != length) return error.TestSendFailed;
+        if (length == 0) {
+            try std.testing.expectError(error.Eof, recvIpcRecordNonBlocking(sockets[1]));
+        } else {
+            try std.testing.expectError(error.InvalidHeader, recvIpcRecordNonBlocking(sockets[1]));
+        }
+        const fd_status = std.os.linux.errno(std.os.linux.fcntl(candidate, std.os.linux.F.GETFD, 0));
+        if (fd_status == .BADF) candidate_open = false;
+        try std.testing.expectEqual(std.os.linux.E.BADF, fd_status);
+
+    }
+}
+
+test "ipc: ownership response requires one fd only on success" {
+    var sockets: [2]i32 = undefined;
+    if (std.os.linux.errno(std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.SEQPACKET, 0, &sockets)) != .SUCCESS) return error.TestSocketPairFailed;
+    defer _ = std.os.linux.close(sockets[0]);
+    defer _ = std.os.linux.close(sockets[1]);
+    var response = zabi.ipc.PrepareUdpOwnershipResp{};
+    try sendIpcRecord(sockets[0], .prepare_udp_ownership, std.mem.asBytes(&response));
+    try std.testing.expectError(error.UnexpectedFdCount, recvIpcRecordNonBlocking(sockets[1]));
+    response.status = @intFromEnum(zabi.Error.INVALID);
+    try sendIpcRecord(sockets[0], .prepare_udp_ownership, std.mem.asBytes(&response));
+    var record = (try recvIpcRecordNonBlocking(sockets[1])) orelse return error.TestUnexpectedResult;
+    defer record.closeFds();
+    try std.testing.expectEqual(@as(u8, 0), record.fd_count);
+}
+
+test "ipc: unexpected credentials do not leak following SCM_RIGHTS" {
+    for ([_]usize{1}) |length| {
+        var sockets: [2]i32 = undefined;
+        if (std.os.linux.errno(std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.SEQPACKET, 0, &sockets)) != .SUCCESS) return error.TestSocketPairFailed;
+        defer _ = std.os.linux.close(sockets[0]);
+        defer _ = std.os.linux.close(sockets[1]);
+        const enabled: i32 = 1;
+        const set_rc = std.os.linux.setsockopt(sockets[1], std.os.linux.SOL.SOCKET, std.os.linux.SO.PASSCRED, @ptrCast(&enabled), @sizeOf(i32));
+        if (std.os.linux.errno(set_rc) != .SUCCESS) return error.TestSocketOptionFailed;
+        const raw_fd = std.os.linux.eventfd(0, std.os.linux.EFD.CLOEXEC);
+        if (std.os.linux.errno(raw_fd) != .SUCCESS) return error.EventfdFailed;
+        const sent_fd: i32 = @intCast(raw_fd);
+        defer _ = std.os.linux.close(sent_fd);
+        const candidate_raw = std.os.linux.fcntl(sent_fd, std.os.linux.F.DUPFD_CLOEXEC, 0);
+        if (std.os.linux.errno(candidate_raw) != .SUCCESS) return error.TestDuplicateFailed;
+        const candidate: i32 = @intCast(candidate_raw);
+        _ = std.os.linux.close(candidate);
+        var candidate_open = true;
+        defer if (candidate_open) {
+            _ = std.os.linux.close(candidate);
+        };
+
+        var payload = [_]u8{0};
+        var iov = [_]std.posix.iovec{.{ .base = &payload, .len = length }};
+        var control: [std.mem.alignForward(usize, @sizeOf(std.os.linux.cmsghdr) + @sizeOf(i32), @alignOf(std.os.linux.cmsghdr))]u8 align(@alignOf(std.os.linux.cmsghdr)) = [_]u8{0} ** std.mem.alignForward(usize, @sizeOf(std.os.linux.cmsghdr) + @sizeOf(i32), @alignOf(std.os.linux.cmsghdr));
+        const cmsg: *std.os.linux.cmsghdr = @ptrCast(@alignCast(&control));
+        cmsg.* = .{ .len = @sizeOf(std.os.linux.cmsghdr) + @sizeOf(i32), .level = std.os.linux.SOL.SOCKET, .type = std.os.linux.SCM.RIGHTS };
+        const fd_ptr: *i32 = @ptrCast(@alignCast(&control[@sizeOf(std.os.linux.cmsghdr)]));
+        fd_ptr.* = sent_fd;
+        var msg = std.os.linux.msghdr{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = &control, .controllen = control.len, .flags = 0 };
+        const sent = std.os.linux.syscall3(std.os.linux.SYS.sendmsg, @intCast(sockets[0]), @intFromPtr(&msg), std.os.linux.MSG.NOSIGNAL);
+        if (std.os.linux.errno(sent) != .SUCCESS or sent != length) return error.TestSendFailed;
+        try std.testing.expectError(error.InvalidControlMessage, recvIpcRecordNonBlocking(sockets[1]));
+        const fd_status = std.os.linux.errno(std.os.linux.fcntl(candidate, std.os.linux.F.GETFD, 0));
+        if (fd_status == .BADF) candidate_open = false;
+        try std.testing.expectEqual(std.os.linux.E.BADF, fd_status);
+
+    }
 }
