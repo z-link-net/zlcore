@@ -249,7 +249,21 @@ pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8)
     return error.Unsupported;
 }
 
+pub fn udpSendTo6(handle: UdpHandle, dst_ip6: [16]u8, dst_port: u16, buf: []const u8) !usize {
+    _ = handle;
+    _ = dst_ip6;
+    _ = dst_port;
+    _ = buf;
+    return error.Unsupported;
+}
+
 pub fn udpRecv(handle: UdpHandle, out: []u8) !UdpRecv {
+    _ = handle;
+    _ = out;
+    return error.Unsupported;
+}
+
+pub fn udpRecv6(handle: UdpHandle, out: []u8) !UdpRecv {
     _ = handle;
     _ = out;
     return error.Unsupported;

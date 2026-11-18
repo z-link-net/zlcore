@@ -40,7 +40,9 @@ pub const Config = struct {
 };
 
 pub const State = enum { active, succeeded, name_not_found, no_data, timed_out, truncated, server_failure, failed, cancelled };
+pub const QueryType = enum { a, aaaa };
 pub const Result = struct { addresses: [max_addresses][4]u8 = undefined, count: usize = 0 };
+pub const Result6 = struct { addresses: [max_addresses][16]u8 = undefined, count: usize = 0 };
 pub const Progress = enum { pending, complete };
 
 pub const Query = struct {
@@ -50,8 +52,10 @@ pub const Query = struct {
     attempts_per_server: u8 = 0,
     deadline_ms: u64 = 0,
     started: bool = false,
+    qtype: QueryType = .a,
     state: State = .active,
     result: Result = .{},
+    result6: Result6 = .{},
     id: u16 = 0,
     question: [max_name_len]u8 = undefined,
     question_len: usize = 0,
@@ -67,13 +71,25 @@ pub const Query = struct {
     request_len: usize = 0,
 
     pub fn init(name: []const u8, config: Config) !Query {
+        return initWithType(name, config, .a);
+    }
+
+    pub fn initAaaa(name: []const u8, config: Config) !Query {
+        return initWithType(name, config, .aaaa);
+    }
+
+    pub fn initWithType(name: []const u8, config: Config, qtype: QueryType) !Query {
         var random: [2]u8 = undefined;
         try getRandomBytes(&random);
-        return initWithId(name, config, std.mem.readInt(u16, &random, .big));
+        return initWithIdAndType(name, config, std.mem.readInt(u16, &random, .big), qtype);
     }
 
     /// Deterministic ID injection for local tests.
     fn initWithId(name: []const u8, config: Config, id: u16) !Query {
+        return initWithIdAndType(name, config, id, .a);
+    }
+
+    fn initWithIdAndType(name: []const u8, config: Config, id: u16, qtype: QueryType) !Query {
         if (config.servers.len == 0 or config.servers.len > max_upstreams) return error.InvalidConfiguration;
         if (config.timeout_ms < 100 or config.timeout_ms > 5000) return error.InvalidConfiguration;
         if (config.attempts_per_server == 0 or config.attempts_per_server > max_attempts_per_upstream) return error.InvalidConfiguration;
@@ -86,6 +102,7 @@ pub const Query = struct {
             .attempts_per_server = config.attempts_per_server,
             .deadline_ms = config.deadline_ms,
             .id = id,
+            .qtype = qtype,
         };
         @memcpy(query.config_servers[0..config.servers.len], config.servers);
         @memcpy(query.question[0..normalized.len], normalized);
@@ -144,42 +161,83 @@ pub const Query = struct {
         if (datagram.len > packet.len) return error.InvalidTransportResult;
         const expected = self.config_servers[self.server_index];
         if (datagram.source_ip != expected.ip or datagram.source_port != expected.port) return .pending;
-        const parsed = wire.parseAResponse(packet[0..datagram.len], self.question[0..self.question_len], self.id) catch |err| {
-            switch (err) {
-                error.Truncated => { self.state = .truncated; return .complete; },
-                error.NameNotFound => { self.state = .name_not_found; return .complete; },
-                error.NoData => { self.state = .no_data; return .complete; },
-                error.ServerFailure => {
-                    self.rotateServer();
-                    if (self.server_index >= self.server_count) {
-                        self.state = .server_failure;
+
+        var cname_steps: usize = 0;
+        var canonical_slice: []const u8 = "";
+        var addr_count: usize = 0;
+
+        if (self.qtype == .a) {
+            const parsed = wire.parseAResponse(packet[0..datagram.len], self.question[0..self.question_len], self.id) catch |err| {
+                switch (err) {
+                    error.Truncated => { self.state = .truncated; return .complete; },
+                    error.NameNotFound => { self.state = .name_not_found; return .complete; },
+                    error.NoData => { self.state = .no_data; return .complete; },
+                    error.ServerFailure => {
+                        self.rotateServer();
+                        if (self.server_index >= self.server_count) {
+                            self.state = .server_failure;
+                            return .complete;
+                        }
+                        return .pending;
+                    },
+                    error.MismatchedResponse, error.InvalidResponse => return .pending,
+                    error.DnsFailure, error.TooManyAddresses => {
+                        self.state = .failed;
                         return .complete;
-                    }
-                    return .pending;
-                },
-                error.MismatchedResponse, error.InvalidResponse => return .pending,
-                error.DnsFailure, error.TooManyAddresses => {
-                    self.state = .failed;
-                    return .complete;
-                },
+                    },
+                }
+            };
+            cname_steps = parsed.cname_steps;
+            addr_count = parsed.count;
+            if (addr_count != 0) {
+                self.result.count = addr_count;
+                @memcpy(self.result.addresses[0..addr_count], parsed.addresses[0..addr_count]);
             }
-        };
-        if (self.cname_depth > max_cname_depth or parsed.cname_steps > max_cname_depth - self.cname_depth) {
+            if (parsed.canonical_len > 0) canonical_slice = parsed.canonical[0..parsed.canonical_len];
+        } else {
+            const parsed = wire.parseAaaaResponse(packet[0..datagram.len], self.question[0..self.question_len], self.id) catch |err| {
+                switch (err) {
+                    error.Truncated => { self.state = .truncated; return .complete; },
+                    error.NameNotFound => { self.state = .name_not_found; return .complete; },
+                    error.NoData => { self.state = .no_data; return .complete; },
+                    error.ServerFailure => {
+                        self.rotateServer();
+                        if (self.server_index >= self.server_count) {
+                            self.state = .server_failure;
+                            return .complete;
+                        }
+                        return .pending;
+                    },
+                    error.MismatchedResponse, error.InvalidResponse => return .pending,
+                    error.DnsFailure, error.TooManyAddresses => {
+                        self.state = .failed;
+                        return .complete;
+                    },
+                }
+            };
+            cname_steps = parsed.cname_steps;
+            addr_count = parsed.count;
+            if (addr_count != 0) {
+                self.result6.count = addr_count;
+                @memcpy(self.result6.addresses[0..addr_count], parsed.addresses[0..addr_count]);
+            }
+            if (parsed.canonical_len > 0) canonical_slice = parsed.canonical[0..parsed.canonical_len];
+        }
+
+        if (self.cname_depth > max_cname_depth or cname_steps > max_cname_depth - self.cname_depth) {
             self.state = .failed;
             return .complete;
         }
-        self.cname_depth += parsed.cname_steps;
-        if (parsed.count != 0) {
-            self.result.count = parsed.count;
-            @memcpy(self.result.addresses[0..parsed.count], parsed.addresses[0..parsed.count]);
+        self.cname_depth += cname_steps;
+        if (addr_count != 0) {
             self.state = .succeeded;
             return .complete;
         }
-        if (parsed.canonical_len == 0 or self.visited_count >= self.visited.len) {
+        if (canonical_slice.len == 0 or self.visited_count >= self.visited.len) {
             self.state = .failed;
             return .complete;
         }
-        const canonical = parsed.canonical[0..parsed.canonical_len];
+        const canonical = canonical_slice;
         for (self.visited_lens[0..self.visited_count], 0..) |len, index| {
             if (std.ascii.eqlIgnoreCase(self.visited[index][0..len], canonical)) {
                 self.state = .failed;
@@ -201,7 +259,10 @@ pub const Query = struct {
     }
 
     fn sendCurrent(self: *Query, transport: Transport, now_ms: u64) !void {
-        self.request_len = try wire.encodeAQuery(&self.request, self.question[0..self.question_len], self.id);
+        self.request_len = switch (self.qtype) {
+            .a => try wire.encodeAQuery(&self.request, self.question[0..self.question_len], self.id),
+            .aaaa => try wire.encodeAaaaQuery(&self.request, self.question[0..self.question_len], self.id),
+        };
         try transport.send(self.config_servers[self.server_index], self.request[0..self.request_len]);
         self.started = true;
         self.sent_at_ms = now_ms;
@@ -515,4 +576,27 @@ test "dns: exhausted SERVFAIL is distinct from a timeout" {
     mock.response = response[0..n];
     try std.testing.expectEqual(Progress.complete, try query.poll(mock.transport(), 2));
     try std.testing.expectEqual(State.server_failure, query.state);
+}
+
+test "dns: AAAA query succeeds with IPv6 address" {
+    const servers = [_]Server{.{ .ip = 0x01020304 }};
+    var query = try Query.initWithIdAndType("example.com", .{ .servers = &servers, .timeout_ms = 100, .deadline_ms = 500 }, 77, .aaaa);
+    var response: [wire.max_message_len]u8 = undefined;
+    const n = try wire.encodeAaaaQuery(&response, "example.com", 77);
+    response[2] = 0x81;
+    response[3] = 0x80;
+    response[7] = 1;
+    const ip6_expected = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88 };
+    const records = [_]u8{
+        0xc0, 0x0c, 0, 28, 0, 1, 0, 0, 0, 1, 0, 16,
+        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88,
+    };
+    @memcpy(response[n..][0..records.len], &records);
+    var mock: Mock = .{ .source = servers[0] };
+    _ = try query.poll(mock.transport(), 1);
+    mock.response = response[0 .. n + records.len];
+    try std.testing.expectEqual(Progress.complete, try query.poll(mock.transport(), 2));
+    try std.testing.expectEqual(State.succeeded, query.state);
+    try std.testing.expectEqual(@as(usize, 1), query.result6.count);
+    try std.testing.expectEqualSlices(u8, &ip6_expected, &query.result6.addresses[0]);
 }

@@ -18,6 +18,8 @@ pub const UdpRecv = struct {
     conn_id: UdpHandle,
     remote_ip: u32 = 0,
     remote_port: u16 = 0,
+    remote_ip6: [16]u8 = [_]u8{0} ** 16,
+    is_ipv6: bool = false,
 };
 pub const ConnState = enum {
     init,
@@ -646,6 +648,29 @@ fn resolveDnsIpv4(host: []const u8, port: u16) ?u32 {
     return null;
 }
 
+// 域名/主机名 IPv6 DNS 解析（读取系统 /etc/hosts 与 /etc/resolv.conf，提取 AAAA 记录）
+fn resolveDnsIpv6(host: []const u8, port: u16) ?[16]u8 {
+    if (parseIpv6Opt(host)) |ip| return ip;
+    if (host.len == 0 or std.mem.indexOfScalar(u8, host, '.') == null) return null;
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const hn = std.Io.net.HostName.init(host) catch return null;
+    var res_buf: [16]std.Io.net.HostName.LookupResult = undefined;
+    var queue = std.Io.Queue(std.Io.net.HostName.LookupResult).init(&res_buf);
+    hn.lookup(io, &queue, .{ .port = port }) catch return null;
+    while (queue.getOne(io)) |res| {
+        switch (res) {
+            .address => |addr| switch (addr) {
+                .ip4 => {},
+                .ip6 => |ip6| return ip6.bytes,
+            },
+            .canonical_name => {},
+        }
+    } else |_| {}
+    return null;
+}
+
 // 解析主机地址为 PosixAddress 结构 (支持 IPv4、IPv6、UDS 及原生 DNS 解析)
 fn resolveAddress(host: []const u8, port: u16) !PosixAddress {
     var path = host;
@@ -710,7 +735,7 @@ fn resolveAddress(host: []const u8, port: u16) !PosixAddress {
             },
         };
     }
-    // DNS 域名解析回退（读取 /etc/hosts 与 /etc/resolv.conf）
+    // DNS 域名解析回退（读取 /etc/hosts 与 /etc/resolv.conf，支持 IPv4 A 与 IPv6 AAAA）
     if (resolveDnsIpv4(clean_host, port)) |addr4| {
         return PosixAddress{
             .ipv4 = .{
@@ -718,6 +743,17 @@ fn resolveAddress(host: []const u8, port: u16) !PosixAddress {
                 .port = std.mem.nativeToBig(u16, port),
                 .addr = std.mem.nativeToBig(u32, addr4),
                 .zero = [_]u8{0} ** 8,
+            },
+        };
+    }
+    if (resolveDnsIpv6(clean_host, port)) |addr6| {
+        return PosixAddress{
+            .ipv6 = .{
+                .family = std.posix.AF.INET6,
+                .port = std.mem.nativeToBig(u16, port),
+                .flowinfo = 0,
+                .addr = addr6,
+                .scope_id = 0,
             },
         };
     }
@@ -1121,6 +1157,42 @@ pub fn sendBatchMulti(reqs: []const SendRequest) !usize {
 
 // UDP 协议支持
 pub fn udpOpen(local_port: u16) !UdpHandle {
+    // 优先尝试 IPv6 双栈 socket (IPV6_V6ONLY = 0)，可同时监听并收发 IPv4 与 IPv6 UDP
+    if (sys_socket(std.posix.AF.INET6, std.posix.SOCK.DGRAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC, 0)) |fd| {
+        errdefer sys_close(fd);
+        _ = std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, &std.mem.toBytes(@as(c_int, 1))) catch {
+            swallowed.note(.sockopt);
+        };
+        _ = std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEPORT, &std.mem.toBytes(@as(c_int, 1))) catch {
+            swallowed.note(.sockopt);
+        };
+        _ = std.posix.setsockopt(fd, std.posix.IPPROTO.IPV6, std.posix.IPV6.V6ONLY, &std.mem.toBytes(@as(c_int, 0))) catch {
+            swallowed.note(.sockopt);
+        };
+        var sin6 = std.posix.sockaddr.in6{
+            .family = std.posix.AF.INET6,
+            .port = std.mem.nativeToBig(u16, local_port),
+            .flowinfo = 0,
+            .addr = [_]u8{0} ** 16,
+            .scope_id = 0,
+        };
+        if (sys_bind(fd, @ptrCast(&sin6), @sizeOf(std.posix.sockaddr.in6))) |_| {
+            if (tl_epoll_fd != -1) {
+                var ev = std.os.linux.epoll_event{
+                    .events = std.os.linux.EPOLL.IN | std.os.linux.EPOLL.PRI,
+                    .data = connEventData(fd),
+                };
+                sys_epoll_ctl(tl_epoll_fd, std.os.linux.EPOLL.CTL_ADD, fd, &ev) catch {
+                    swallowed.note(.epoll_register);
+                };
+                tl_fd_count += 1;
+            }
+            return HandleCodec.encodePosixFd(fd);
+        } else |_| {
+            sys_close(fd);
+        }
+    } else |_| {}
+
     const fd = try sys_socket(std.posix.AF.INET, std.posix.SOCK.DGRAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC, 0);
     errdefer sys_close(fd);
 
@@ -1167,7 +1239,36 @@ pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8)
         .addr = dst_ip,
         .zero = [_]u8{0} ** 8,
     };
-    const rc = std.os.linux.sendto(fd, buf.ptr, buf.len, std.os.linux.MSG.NOSIGNAL, @ptrCast(&addr), @sizeOf(std.posix.sockaddr.in));
+    var rc = std.os.linux.sendto(fd, buf.ptr, buf.len, std.os.linux.MSG.NOSIGNAL, @ptrCast(&addr), @sizeOf(std.posix.sockaddr.in));
+    var err = std.os.linux.errno(rc);
+    if (err == .INVAL or err == .AFNOSUPPORT) {
+        var addr6 = std.posix.sockaddr.in6{
+            .family = std.posix.AF.INET6,
+            .port = std.mem.nativeToBig(u16, dst_port),
+            .flowinfo = 0,
+            .addr = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, @truncate(dst_ip), @truncate(dst_ip >> 8), @truncate(dst_ip >> 16), @truncate(dst_ip >> 24) },
+            .scope_id = 0,
+        };
+        rc = std.os.linux.sendto(fd, buf.ptr, buf.len, std.os.linux.MSG.NOSIGNAL, @ptrCast(&addr6), @sizeOf(std.posix.sockaddr.in6));
+        err = std.os.linux.errno(rc);
+    }
+    if (err != .SUCCESS) return switch (err) {
+        .AGAIN => error.WouldBlock,
+        else => error.SystemResources,
+    };
+    return rc;
+}
+
+pub fn udpSendTo6(handle: UdpHandle, dst_ip6: [16]u8, dst_port: u16, buf: []const u8) !usize {
+    const fd = HandleCodec.decodePosixFd(handle) orelse return error.BadFd;
+    var addr6 = std.posix.sockaddr.in6{
+        .family = std.posix.AF.INET6,
+        .port = std.mem.nativeToBig(u16, dst_port),
+        .flowinfo = 0,
+        .addr = dst_ip6,
+        .scope_id = 0,
+    };
+    const rc = std.os.linux.sendto(fd, buf.ptr, buf.len, std.os.linux.MSG.NOSIGNAL, @ptrCast(&addr6), @sizeOf(std.posix.sockaddr.in6));
     const err = std.os.linux.errno(rc);
     if (err != .SUCCESS) return switch (err) {
         .AGAIN => error.WouldBlock,
@@ -1178,20 +1279,54 @@ pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8)
 
 pub fn udpRecv(handle: UdpHandle, out: []u8) !UdpRecv {
     const fd = HandleCodec.decodePosixFd(handle) orelse return error.BadFd;
-    var from_addr: std.posix.sockaddr.in = undefined;
-    var addr_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
-    const rc = std.os.linux.recvfrom(fd, out.ptr, out.len, 0, @ptrCast(&from_addr), &addr_len);
+    var from_storage: std.posix.sockaddr.storage = undefined;
+    var addr_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
+    const rc = std.os.linux.recvfrom(fd, out.ptr, out.len, 0, @ptrCast(&from_storage), &addr_len);
     const err = std.os.linux.errno(rc);
     if (err != .SUCCESS) return switch (err) {
         .AGAIN => error.WouldBlock,
         else => error.SystemResources,
     };
-    return UdpRecv{
-        .n = rc,
-        .conn_id = handle,
-        .remote_ip = from_addr.addr,
-        .remote_port = std.mem.bigToNative(u16, from_addr.port),
-    };
+    if (from_storage.family == std.posix.AF.INET6) {
+        const from_in6: *const std.posix.sockaddr.in6 = @ptrCast(@alignCast(&from_storage));
+        const is_v4_mapped = std.mem.eql(u8, from_in6.addr[0..12], &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff });
+        if (is_v4_mapped) {
+            const v4_ip = std.mem.readInt(u32, from_in6.addr[12..16], .native);
+            return UdpRecv{
+                .n = rc,
+                .conn_id = handle,
+                .remote_ip = v4_ip,
+                .remote_port = std.mem.bigToNative(u16, from_in6.port),
+                .remote_ip6 = from_in6.addr,
+                .is_ipv6 = false,
+            };
+        } else {
+            return UdpRecv{
+                .n = rc,
+                .conn_id = handle,
+                .remote_ip = 0,
+                .remote_port = std.mem.bigToNative(u16, from_in6.port),
+                .remote_ip6 = from_in6.addr,
+                .is_ipv6 = true,
+            };
+        }
+    } else {
+        const from_in: *const std.posix.sockaddr.in = @ptrCast(@alignCast(&from_storage));
+        var ip6: [16]u8 = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0 };
+        @memcpy(ip6[12..16], std.mem.asBytes(&from_in.addr));
+        return UdpRecv{
+            .n = rc,
+            .conn_id = handle,
+            .remote_ip = from_in.addr,
+            .remote_port = std.mem.bigToNative(u16, from_in.port),
+            .remote_ip6 = ip6,
+            .is_ipv6 = false,
+        };
+    }
+}
+
+pub fn udpRecv6(handle: UdpHandle, out: []u8) !UdpRecv {
+    return udpRecv(handle, out);
 }
 
 // P2-10: 零拷贝接收缓冲的生命周期契约（threadlocal，单线程复用）。

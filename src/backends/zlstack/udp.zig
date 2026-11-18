@@ -20,6 +20,8 @@ pub const UdpRecv = struct {
     conn_id: UdpHandle,
     remote_ip: u32 = 0,
     remote_port: u16 = 0,
+    remote_ip6: [16]u8 = [_]u8{0} ** 16,
+    is_ipv6: bool = false,
 };
 
 // ============================================================================
@@ -512,6 +514,20 @@ pub fn udpRecv(handle: UdpHandle, out: []u8) !UdpRecv {
         };
     }
 
+    return error.WouldBlock;
+}
+
+pub fn udpSendTo6(handle: UdpHandle, dst_ip6: [16]u8, dst_port: u16, buf: []const u8) !usize {
+    _ = handle;
+    _ = dst_ip6;
+    _ = dst_port;
+    _ = buf;
+    return error.WouldBlock;
+}
+
+pub fn udpRecv6(handle: UdpHandle, out: []u8) !UdpRecv {
+    _ = handle;
+    _ = out;
     return error.WouldBlock;
 }
 

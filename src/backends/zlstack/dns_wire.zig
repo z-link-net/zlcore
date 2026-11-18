@@ -6,6 +6,15 @@ pub const max_message_len = 512;
 /// Writes a recursive IN/A query for an ASCII absolute domain name.
 /// The optional trailing dot denotes the root and is not part of a label.
 pub fn encodeAQuery(out: []u8, name: []const u8, id: u16) !usize {
+    return encodeQuery(out, name, id, 1);
+}
+
+/// Writes a recursive IN/AAAA query for an ASCII absolute domain name.
+pub fn encodeAaaaQuery(out: []u8, name: []const u8, id: u16) !usize {
+    return encodeQuery(out, name, id, 28);
+}
+
+fn encodeQuery(out: []u8, name: []const u8, id: u16, qtype: u16) !usize {
     var domain = name;
     if (domain.len > 0 and domain[domain.len - 1] == '.') domain = domain[0 .. domain.len - 1];
     if (domain.len == 0 or domain.len > 253) return error.InvalidName;
@@ -36,7 +45,7 @@ pub fn encodeAQuery(out: []u8, name: []const u8, id: u16) !usize {
         offset += label.len;
     }
     offset += 1; // root label
-    std.mem.writeInt(u16, out[offset..][0..2], 1, .big);
+    std.mem.writeInt(u16, out[offset..][0..2], qtype, .big);
     std.mem.writeInt(u16, out[offset + 2 ..][0..2], 1, .big);
     return len;
 }
@@ -225,6 +234,100 @@ pub fn parseAResponse(packet: []const u8, query: []const u8, id: u16) !AResponse
     }
 }
 
+/// Parses a response for one AAAA query.
+pub const AaaaResponse = struct {
+    addresses: [8][16]u8 = undefined,
+    count: usize = 0,
+    cname_steps: usize = 0,
+    canonical: [253]u8 = undefined,
+    canonical_len: usize = 0,
+};
+
+pub fn parseAaaaResponse(packet: []const u8, query: []const u8, id: u16) !AaaaResponse {
+    if (packet.len < 12 or packet.len > max_message_len) return error.InvalidResponse;
+    if (try readU16(packet, 0) != id) return error.MismatchedResponse;
+    const flags = try readU16(packet, 2);
+    if (flags & 0x8000 == 0 or flags & 0x7800 != 0 or flags & 0x0040 != 0) return error.InvalidResponse;
+    const questions = try readU16(packet, 4);
+    const answers = try readU16(packet, 6);
+    const authorities = try readU16(packet, 8);
+    const additionals = try readU16(packet, 10);
+    const record_count = @as(u32, answers) + authorities + additionals;
+    if (questions != 1 or record_count > 64) return error.InvalidResponse;
+    var pos: usize = 12;
+    var current = try readName(packet, &pos);
+    const normalized = if (query.len > 0 and query[query.len - 1] == '.') query[0 .. query.len - 1] else query;
+    if (!std.ascii.eqlIgnoreCase(current.slice(), normalized)) return error.MismatchedResponse;
+    if (try readU16(packet, pos) != 28 or try readU16(packet, pos + 2) != 1) return error.MismatchedResponse;
+    pos += 4;
+    if (flags & 0x0200 != 0) return error.Truncated;
+    const answer_start = pos;
+    // Validate all sections before interpreting an rcode or returning data.
+    var extended_rcode: u8 = 0;
+    var has_opt = false;
+    for (0..record_count) |index| {
+        const rr = try readRecord(packet, &pos);
+        if (rr.kind == 41) {
+            if (index < @as(usize, answers) + authorities or rr.owner.len != 0 or has_opt) return error.InvalidResponse;
+            has_opt = true;
+            // The high byte of OPT's TTL field contains extended RCODE bits.
+            extended_rcode = packet[rr.data - 6];
+        }
+    }
+    if (extended_rcode != 0) return error.DnsFailure;
+    switch (flags & 0x000f) {
+        0 => {},
+        3 => return error.NameNotFound,
+        2 => return error.ServerFailure,
+        else => return error.DnsFailure,
+    }
+    var result: AaaaResponse = .{};
+    var depth: usize = 0;
+    while (true) {
+        var next: ?Name = null;
+        pos = answer_start;
+        result.count = 0;
+        for (0..answers) |_| {
+            const rr = try readRecord(packet, &pos);
+            if (rr.class != 1 or !std.mem.eql(u8, rr.owner.slice(), current.slice())) continue;
+            if (rr.kind == 28) {
+                if (rr.len != 16) return error.InvalidResponse;
+                const addr: [16]u8 = packet[rr.data..][0..16].*;
+                var duplicate = false;
+                for (result.addresses[0..result.count]) |existing| {
+                    if (std.mem.eql(u8, &existing, &addr)) duplicate = true;
+                }
+                if (!duplicate) {
+                    if (result.count == result.addresses.len) return error.TooManyAddresses;
+                    result.addresses[result.count] = addr;
+                    result.count += 1;
+                }
+            } else if (rr.kind == 5) {
+                var data_pos = rr.data;
+                const target = try readName(packet, &data_pos);
+                if (data_pos != rr.data + rr.len or target.len == 0 or next != null) return error.InvalidResponse;
+                next = target;
+            }
+        }
+        if (result.count != 0) {
+            if (next != null) return error.InvalidResponse;
+            result.cname_steps = depth;
+            return result;
+        }
+        if (next) |target| {
+            if (depth == 8 or std.mem.eql(u8, current.slice(), target.slice())) return error.InvalidResponse;
+            depth += 1;
+            current = target;
+            continue;
+        }
+        if (depth == 0) return error.NoData;
+        result.cname_steps = depth;
+        @memcpy(result.canonical[0..current.len], current.slice());
+        result.canonical_len = current.len;
+        return result;
+    }
+}
+
 test "dns: parse matching A response and reject unrelated records" {
     var packet: [512]u8 = undefined;
     const n = try encodeAQuery(&packet, "example.com", 42);
@@ -328,4 +431,29 @@ test "dns: every truncated A response is rejected" {
             return error.TestUnexpectedResult;
         } else |_| {}
     }
+}
+
+test "dns: AAAA query encodes header and absolute name" {
+    var buf: [max_message_len]u8 = undefined;
+    const len = try encodeAaaaQuery(&buf, "example.com.", 0x1234);
+    // QTYPE for AAAA is 28 (0x001c)
+    try std.testing.expectEqualSlices(u8, &.{ 0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0, 28, 0, 1 }, buf[0..len]);
+}
+
+test "dns: parse matching AAAA response and reject unrelated records" {
+    var packet: [512]u8 = undefined;
+    const n = try encodeAaaaQuery(&packet, "example.com", 99);
+    packet[2] = 0x81;
+    packet[3] = 0x80;
+    packet[7] = 1;
+    const ip6_expected = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88 };
+    const rr = [_]u8{
+        0xc0, 0x0c, 0, 28, 0, 1, 0, 0, 0, 60, 0, 16,
+        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88,
+    };
+    @memcpy(packet[n..][0..rr.len], &rr);
+    const response = try parseAaaaResponse(packet[0 .. n + rr.len], "Example.COM.", 99);
+    try std.testing.expectEqual(@as(usize, 1), response.count);
+    try std.testing.expectEqualSlices(u8, &ip6_expected, &response.addresses[0]);
+    try std.testing.expectError(error.MismatchedResponse, parseAaaaResponse(packet[0 .. n + rr.len], "example.com", 100));
 }

@@ -322,10 +322,22 @@ const ContractProbe = struct {
         _ = buf;
         return 0;
     }
+    pub fn udpSendTo6(handle: UdpHandle, dst_ip6: [16]u8, dst_port: u16, buf: []const u8) !usize {
+        _ = handle;
+        _ = dst_ip6;
+        _ = dst_port;
+        _ = buf;
+        return 0;
+    }
     pub fn udpRecv(handle: UdpHandle, out: []u8) !usize {
         _ = handle;
         _ = out;
         return 0;
+    }
+    pub fn udpRecv6(handle: UdpHandle, out: []u8) !usize {
+        _ = handle;
+        _ = out;
+        return error.WouldBlock;
     }
     pub fn recvZc(handle: UdpHandle) !ZcBuffer {
         _ = handle;

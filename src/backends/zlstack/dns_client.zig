@@ -33,6 +33,27 @@ pub const Resolver = struct {
         return .{ .query = query, .socket = socket.handle, .local_port = socket.port };
     }
 
+    /// Starts an AAAA query after obtaining daemon configuration and an exclusive
+    /// ephemeral UDP socket. This control-plane setup may perform UDS I/O.
+    pub fn startAaaa(name: []const u8, timeout_ms: u32) !Resolver {
+        if (timeout_ms == 0 or timeout_ms > 60000) return error.InvalidArgument;
+        const config = try ipc_client.getDnsConfig();
+        if (config.server_count == 0) return error.DnsNotConfigured;
+        var servers: [dns.max_upstreams]dns.Server = undefined;
+        for (config.servers[0..config.server_count], 0..) |server, index| {
+            servers[index] = .{ .ip = std.mem.readInt(u32, &server.ipv4, .big), .port = server.port };
+        }
+        const now = try monotonicMillis();
+        const query = try dns.Query.initAaaa(name, .{
+            .servers = servers[0..config.server_count],
+            .timeout_ms = config.timeout_ms,
+            .attempts_per_server = @intCast(config.attempts),
+            .deadline_ms = now +| timeout_ms,
+        });
+        const socket = try udp.udpOpenAuto();
+        return .{ .query = query, .socket = socket.handle, .local_port = socket.port };
+    }
+
     /// Advances at most one send or receive; never waits for network data.
     pub fn poll(self: *Resolver) !dns.Progress {
         if (self.closed) return error.BadFd;
@@ -75,4 +96,6 @@ fn monotonicMillis() !u64 {
 test "dns_client: zero and excessive deadlines fail before runtime initialization" {
     try std.testing.expectError(error.InvalidArgument, Resolver.start("example.com", 0));
     try std.testing.expectError(error.InvalidArgument, Resolver.start("example.com", 60001));
+    try std.testing.expectError(error.InvalidArgument, Resolver.startAaaa("example.com", 0));
+    try std.testing.expectError(error.InvalidArgument, Resolver.startAaaa("example.com", 60001));
 }
