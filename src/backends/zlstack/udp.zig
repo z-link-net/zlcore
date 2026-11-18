@@ -407,6 +407,7 @@ pub fn udpSendBatch(handle: UdpHandle, msgs: anytype) usize {
 
     const buffers = shm.g_buffers orelse return 0;
     const buf_size = shm.g_buffer_size;
+    if (buf_size == 0 or shm.g_buffer_count < 2) return 0;
     const buf_start = @intFromPtr(buffers);
     const total_len = shm.g_buffer_count * buf_size;
     const buf_end = buf_start + total_len;
@@ -429,6 +430,8 @@ pub fn udpSendBatch(handle: UdpHandle, msgs: anytype) usize {
         var write_len = dlen;
         if (is_shm) {
             buf_ptr_idx = @intCast((data_ptr - buf_start) / buf_size);
+            // Slot zero is reserved and can never be transferred to daemon.
+            if (buf_ptr_idx == 0) break;
             for (descs[0..valid_count]) |prior| {
                 if (prior.buf_index == buf_ptr_idx) return finishUdpBatch(sock, descs[0..valid_count], is_internal_alloc[0..valid_count]);
             }
@@ -723,6 +726,13 @@ test "udp: batch transfers only the pushed prefix and preserves caller buffers o
     const Destination = struct { family: enum { ipv4, ipv6 }, ip: u32, port: u16 };
     const Datagram = struct { data: []const u8, dst: Destination };
     const dst = Destination{ .family = .ipv4, .ip = 1, .port = 80 };
+    const reserved = [_]Datagram{.{ .data = backing[0..3], .dst = dst }};
+    try testing.expectEqual(@as(usize, 0), udpSendBatch(handle, &reserved));
+    try testing.expectEqual(@as(u64, 0), header.tx_write_index.load(.acquire));
+    shm.g_buffer_size = 0;
+    const empty = [_]Datagram{.{ .data = backing[0..0], .dst = dst }};
+    try testing.expectEqual(@as(usize, 0), udpSendBatch(handle, &empty));
+    shm.g_buffer_size = 8;
     const msgs = [_]Datagram{
         .{ .data = borrowed[0..3], .dst = dst },
         .{ .data = "second", .dst = dst },
