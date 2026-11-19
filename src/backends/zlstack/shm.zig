@@ -88,6 +88,7 @@ pub const ShmContext = struct {
     accept_ring: ?[*]ShmAcceptSlot = null,
     close_ring: ?[*]ShmCloseSlot = null,
     udp_rx_ring: ?[*]zabi.shm_pool.ShmUdpDesc = null,
+    udp_ownership_table: ?zabi.udp_ownership.Table = null,
 
     pub fn hasUmemMapped(self: *const ShmContext) bool {
         for (self.umem_maps) |m| {
@@ -153,6 +154,7 @@ pub const ShmContext = struct {
         g_accept_ring = self.accept_ring;
         g_close_ring = self.close_ring;
         g_udp_rx_ring = self.udp_rx_ring;
+        g_udp_ownership_table = self.udp_ownership_table;
     }
 
     pub fn syncFromGlobals(self: *ShmContext) void {
@@ -174,6 +176,7 @@ pub const ShmContext = struct {
         self.accept_ring = g_accept_ring;
         self.close_ring = g_close_ring;
         self.udp_rx_ring = g_udp_rx_ring;
+        self.udp_ownership_table = g_udp_ownership_table;
     }
 };
 
@@ -202,6 +205,12 @@ pub var g_control_shm: ?*zabi.AppControlShm = null;
 pub var g_accept_ring: ?[*]ShmAcceptSlot = null;
 pub var g_close_ring: ?[*]ShmCloseSlot = null;
 pub var g_udp_rx_ring: ?[*]zabi.shm_pool.ShmUdpDesc = null;
+pub var g_udp_ownership_mapping: ?zabi.udp_ownership.Mapping = null;
+pub var g_udp_ownership_table: ?zabi.udp_ownership.Table = null;
+
+pub fn setUdpOwnershipTable(table: ?zabi.udp_ownership.Table) void {
+    g_udp_ownership_table = table;
+}
 
 pub fn hasUmemMapped() bool {
     for (g_umem_maps) |m| {
@@ -405,6 +414,29 @@ pub fn shmReleaseBufferChecked(buf_idx: u32) !void {
     }
 }
 
+/// UDP receive leases can outlive a client process. Return their final
+/// reference to the shared stack rather than a thread-private magazine.
+/// A crash while holding the shared lock still needs recovery.
+pub fn shmReleaseBufferDirectChecked(buf_idx: u32) !void {
+    const header = g_pool_header orelse return error.MissingSharedBufferPool;
+    const free_stack = g_free_stack orelse return error.MissingSharedBufferPool;
+    const ref_counts = g_ref_counts orelse return error.MissingSharedBufferPool;
+    if (buf_idx == 0 or buf_idx >= header.buffer_count) return error.InvalidBufferSlot;
+
+    lockAllocLock(header);
+    defer header.alloc_lock.store(false, .release);
+    while (true) {
+        const current = ref_counts[buf_idx].load(.acquire);
+        if (current == 0) return error.BufferRefcountZero;
+        if (current == 1 and header.free_stack_top >= header.buffer_count - 1) return error.FreeStackFull;
+        if (ref_counts[buf_idx].cmpxchgWeak(current, current - 1, .acq_rel, .acquire) != null) continue;
+        if (current != 1) return;
+        free_stack[header.free_stack_top] = buf_idx;
+        header.free_stack_top += 1;
+        return;
+    }
+}
+
 pub fn shmReleaseBuffer(buf_idx: u32) void {
     shmReleaseBufferChecked(buf_idx) catch |err| switch (err) {
         error.MissingSharedBufferPool, error.InvalidBufferSlot, error.BufferRefcountZero => {},
@@ -486,7 +518,7 @@ pub fn localMagazineCount() usize {
 
 pub fn lendAcquireChunkForQueue(queue_id: u32) ?u64 {
     const header = g_pool_header orelse return null;
-    if (header.lend_queue_count > 0 and queue_id < header.lend_queue_count) {
+    if (header.lend_queue_count > 0 and queue_id < header.lend_queue_count and queue_id < MAX_AF_XDP_QUEUES) {
         const geom = &header.lend_queues[queue_id];
         const base = geom.chunk_base;
         const count = geom.chunk_count;
@@ -509,28 +541,11 @@ pub fn lendAcquireChunkForQueue(queue_id: u32) ?u64 {
             return unpacked.chunk;
         }
     }
-    return lendAcquireChunk();
+    return null;
 }
 
 pub fn lendAcquireChunk() ?u64 {
-    const header = g_pool_header orelse return null;
-    const base = header.lend_chunk_base;
-    const count = header.lend_chunk_count;
-    if (count == 0) return null; // 借出池未启用/已禁用
-    while (true) {
-        const head = header.lend_free_head.load(.acquire);
-        const unpacked = zabi.shm_pool.unpackHead(head);
-        if (unpacked.chunk == zabi.shm_pool.INVALID_CHUNK_U32) return null;
-        if (unpacked.chunk < base or unpacked.chunk >= base + count) return null;
-        const slot = @as(usize, @intCast(unpacked.chunk - base));
-        if (slot >= g_lend_stack.len) return null;
-        const next_chunk = @as(u32, @truncate(g_lend_stack[slot]));
-        const new_head = zabi.shm_pool.packHead(unpacked.tag +% 1, next_chunk);
-        if (header.lend_free_head.cmpxchgWeak(head, new_head, .acq_rel, .monotonic)) |_| {
-            continue;
-        }
-        return unpacked.chunk;
-    }
+    return lendAcquireChunkForQueue(0);
 }
 
 /// 返回借出 chunk 在共享 UMEM 映射内的可写切片（含 headroom 起始）。
@@ -542,7 +557,7 @@ pub fn lendGetSlice(queue_id: u32, chunk_idx: u64, payload_len: usize) ?[]u8 {
     else
         (g_umem_map orelse return null);
 
-    if (header.lend_queue_count > 0 and queue_id < header.lend_queue_count) {
+    if (header.lend_queue_count > 0 and queue_id < header.lend_queue_count and queue_id < MAX_AF_XDP_QUEUES) {
         const geom = &header.lend_queues[queue_id];
         const base = geom.chunk_base;
         const count = geom.chunk_count;
@@ -597,16 +612,19 @@ pub fn lendReturnChunkForQueue(queue_id: u32, chunk_idx: u64) void {
         const stack_offset = @as(usize, queue_id) * MAX_LEND_STACK_PER_QUEUE;
         while (true) {
             const head = geom.free_head.load(.acquire);
+            const unpacked = zabi.shm_pool.unpackHead(head);
+            if (geom.free_count.load(.acquire) >= count or unpacked.chunk == chunk_idx) return;
             const slot = stack_offset + @as(usize, @intCast(chunk_idx - base));
-            if (slot < g_lend_stack.len) g_lend_stack[slot] = head;
-            if (geom.free_head.cmpxchgWeak(head, chunk_idx, .acq_rel, .monotonic) == null) {
+            if (slot >= g_lend_stack.len) return;
+            g_lend_stack[slot] = unpacked.chunk;
+            const new_head = zabi.shm_pool.packHead(unpacked.tag +% 1, @intCast(chunk_idx));
+            if (geom.free_head.cmpxchgWeak(head, new_head, .acq_rel, .monotonic) == null) {
                 // Phase 8 / Task 12.3: 空闲计数回收
                 _ = geom.free_count.fetchAdd(1, .monotonic);
                 return;
             }
         }
     }
-    lendReturnChunk(chunk_idx);
 }
 
 /// Phase 8 / Task 12.3: 读取 daemon Lend Arbiter 发布的 TX 模式快照。
@@ -628,19 +646,39 @@ pub var g_lend_spill_count: std.atomic.Value(u64) = std.atomic.Value(u64).init(0
 
 /// app 主动放弃借出（归还到空闲栈；正常路径由 daemon completion 后归还）。
 pub fn lendReturnChunk(chunk_idx: u64) void {
-    const header = g_pool_header orelse return;
-    const base = header.lend_chunk_base;
-    const count = header.lend_chunk_count;
-    if (chunk_idx < base or chunk_idx >= base + count) return;
-    while (true) {
-        const head = header.lend_free_head.load(.acquire);
-        const slot = @as(usize, @intCast(chunk_idx - base));
-        if (slot < g_lend_stack.len) g_lend_stack[slot] = head;
-        // cmpxchgWeak 成功返回 null → 完成；失败返回实际值 → 重试。
-        if (header.lend_free_head.cmpxchgWeak(head, chunk_idx, .acq_rel, .monotonic) == null) {
-            return;
-        }
+    lendReturnChunkForQueue(0, chunk_idx);
+}
+
+test "shm: lend aliases share queue ownership and return advances tag" {
+    const header = try std.testing.allocator.create(ShmPoolHeader);
+    defer std.testing.allocator.destroy(header);
+    header.lend_queue_count = 1;
+    const geom = &header.lend_queues[0];
+    geom.chunk_base = 100;
+    geom.chunk_count = 2;
+    geom.free_count = .init(2);
+    geom.free_head = .init(zabi.shm_pool.packHead(7, 100));
+    var stack = [_]u64{ 101, zabi.shm_pool.INVALID_CHUNK_U32 };
+    const old_header = g_pool_header;
+    const old_stack = g_lend_stack;
+    defer {
+        g_pool_header = old_header;
+        g_lend_stack = old_stack;
     }
+    g_pool_header = header;
+    g_lend_stack = &stack;
+
+    try std.testing.expectEqual(@as(?u64, 100), lendAcquireChunkForQueue(0));
+    try std.testing.expectEqual(@as(u32, 1), geom.free_count.load(.acquire));
+    lendReturnChunk(100);
+    const returned = zabi.shm_pool.unpackHead(geom.free_head.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 9), returned.tag);
+    try std.testing.expectEqual(@as(u32, 2), geom.free_count.load(.acquire));
+    try std.testing.expectEqual(@as(?u64, 100), lendAcquireChunk());
+    try std.testing.expectEqual(@as(?u64, 101), lendAcquireChunkForQueue(0));
+    try std.testing.expectEqual(@as(?u64, null), lendAcquireChunkForQueue(0));
+    try std.testing.expectEqual(@as(?u64, null), lendAcquireChunkForQueue(1));
+    try std.testing.expectEqual(@as(u32, 0), geom.free_count.load(.acquire));
 }
 
 pub const TxPushBatchResult = struct {
@@ -1014,10 +1052,14 @@ fn poolUdpRxForPortImpl(port: u16, out: ?*zabi.shm_pool.ShmUdpDesc, lease: *?*an
             const desc = ring[index];
             try validateUdpDescriptor(desc, g_buffer_count);
             if (out) |dest| {
+                const maybe_gen: ?u62 = if (g_udp_ownership_table != null)
+                    zabi.udp_ownership.descriptorGeneration(&desc) catch return error.InvalidUdpDescriptor
+                else
+                    null;
                 switch (mode) {
                     .none => {},
-                    .leased => lease.* = try @import("udp_lease.zig").claim(desc.slot_id),
-                    .reserved => try @import("udp_lease.zig").reserve(desc.slot_id),
+                    .leased => lease.* = try @import("udp_lease.zig").claimWithGeneration(desc.slot_id, maybe_gen),
+                    .reserved => try @import("udp_lease.zig").reserveWithGeneration(desc.slot_id, maybe_gen),
                 }
                 dest.* = desc;
                 var move = offset;
@@ -1081,7 +1123,11 @@ pub fn poolUdpRxClearPort(port: u16) !usize {
                         release_error = err;
                     };
                     const udp_lease = @import("udp_lease.zig");
-                    if (release_error == null) udp_lease.reserve(desc.slot_id) catch |err| {
+                    const maybe_gen: ?u62 = if (g_udp_ownership_table != null)
+                        zabi.udp_ownership.descriptorGeneration(&desc) catch null
+                    else
+                        null;
+                    if (release_error == null) udp_lease.reserveWithGeneration(desc.slot_id, maybe_gen) catch |err| {
                         release_error = err;
                     };
                     if (release_error == null) udp_lease.releaseReservedRetained(desc.slot_id) catch |err| {

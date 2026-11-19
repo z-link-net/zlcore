@@ -190,6 +190,11 @@ fn closeIpcConnectionWithCause(cause: CloseCause) void {
     // The command owner discards its pending response in its own defer.
     // Reaching into that thread's stack here would race with its completion.
     _ = shm.shmDrainLocalMagazine();
+    if (shm.g_udp_ownership_mapping) |*mapping| {
+        mapping.deinit();
+        shm.g_udp_ownership_mapping = null;
+        shm.g_udp_ownership_table = null;
+    }
 }
 
 fn rollbackPreReadyInit() void {
@@ -233,6 +238,11 @@ const RegisteredPoolMapping = struct {
     memory: []align(std.heap.page_size_min) u8,
     regions: zabi.shm_pool.ShmPool.PoolRegionOffsets,
 };
+
+fn requireUdpOwnershipCapabilities(capabilities: u64) !void {
+    const required = zabi.ipc.NEG_CAP_UDP_OWNERSHIP_PREPARE | zabi.ipc.NEG_CAP_UDP_OWNERSHIP_ACTIVATE;
+    if ((capabilities & required) != required) return error.UnsupportedUdpOwnershipProtocol;
+}
 
 // 映射与校验完成前不发布全局指针；失败由本函数撤销映射和 fd，
 // 上层 initRuntime 的回滚负责关闭 UDS，使 daemon 能撤销本次注册。
@@ -360,6 +370,10 @@ pub fn initRuntime() !void {
         return error.RegisterAppFailed;
     }
 
+    // All components use the ownership protocol. Refuse an incomplete
+    // negotiation before mapping or publishing any shared pool pointers.
+    try requireUdpOwnershipCapabilities(resp.negotiated_capabilities);
+
     worker_epoll.registerAppRxEventfdInWorkerEpolls();
 
     const mapped = try mapRegisteredPool(resp);
@@ -387,7 +401,27 @@ pub fn initRuntime() !void {
 
     dns_config_supported.store(resp.negotiated_capabilities & zabi.ipc.NEG_CAP_DNS_CONFIG != 0, .release);
     udp_auto_supported.store(resp.negotiated_capabilities & zabi.ipc.NEG_CAP_UDP_AUTO != 0, .release);
-    udp_ownership_prepare_supported.store(resp.negotiated_capabilities & zabi.ipc.NEG_CAP_UDP_OWNERSHIP_PREPARE != 0, .release);
+    const ownership_caps = zabi.ipc.NEG_CAP_UDP_OWNERSHIP_PREPARE | zabi.ipc.NEG_CAP_UDP_OWNERSHIP_ACTIVATE;
+    const ownership_supported = (resp.negotiated_capabilities & ownership_caps) == ownership_caps;
+    udp_ownership_prepare_supported.store(ownership_supported, .release);
+
+    if (ownership_supported) {
+        const mapping = prepareUdpOwnershipInternal() catch |err| {
+            std.log.warn("prepareUdpOwnership failed during init: {any}", .{err});
+            rollbackPreReadyInit();
+            return err;
+        };
+        shm.g_udp_ownership_mapping = mapping;
+        shm.g_udp_ownership_table = mapping.table;
+        activateUdpOwnershipInternal(mapping.table.header.pool_incarnation) catch |err| {
+            std.log.warn("activateUdpOwnership failed during init: {any}", .{err});
+            if (shm.g_udp_ownership_mapping) |*m| m.deinit();
+            shm.g_udp_ownership_mapping = null;
+            shm.g_udp_ownership_table = null;
+            rollbackPreReadyInit();
+            return err;
+        };
+    }
     runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
     // Task 5.1: 记录协商后的控制环 ABI 信息，便于运维诊断容量是否匹配预期
     if (shm.g_control_shm != null) {
@@ -1581,8 +1615,7 @@ test "ipc_client: DNS settings reject malformed daemon responses" {
 /// Only call after initRuntime; absent capability means an older daemon.
 /// Prepare an inert sidecar only after the daemon advertises this command.
 /// The caller owns the returned mapping; this does not activate UDP ownership.
-pub fn prepareUdpOwnership() !zabi.udp_ownership.Mapping {
-    try initRuntime();
+fn prepareUdpOwnershipInternal() !zabi.udp_ownership.Mapping {
     if (!udp_ownership_prepare_supported.load(.acquire)) return error.Unsupported;
     runtime.lockControlMutex("prepareUdpOwnership");
     defer runtime.control_mutex.unlock();
@@ -1605,6 +1638,46 @@ pub fn prepareUdpOwnership() !zabi.udp_ownership.Mapping {
     var record = pending.takeResponse() orelse return error.MissingResponse;
     defer record.closeFds();
     return decodePreparedUdpOwnership(&record, shm.g_buffer_count);
+}
+
+pub fn prepareUdpOwnership() !zabi.udp_ownership.Mapping {
+    try initRuntime();
+    return prepareUdpOwnershipInternal();
+}
+
+fn activateUdpOwnershipInternal(incarnation: [16]u8) !void {
+    if (!udp_ownership_prepare_supported.load(.acquire)) return error.Unsupported;
+    runtime.lockControlMutex("activateUdpOwnership");
+    defer runtime.control_mutex.unlock();
+    if (!ipc.ipc_connected or !isUdsFd(ipc.uds_fd)) return error.NotConnected;
+    var pending = PendingCommand{ .expected_type = .activate_udp_ownership };
+    if (!claimInFlight(&pending)) return error.IpcBusy;
+    defer {
+        pending.discardResponse();
+        releaseInFlight();
+    }
+    const req = zabi.ipc.ActivateUdpOwnershipReq{ .incarnation = incarnation };
+    ipc.sendIpcRecord(ipc.uds_fd, .activate_udp_ownership, std.mem.asBytes(&req)) catch |err| {
+        if (err == error.SendFailed) closeIpcConnection();
+        return err;
+    };
+    waitForIpcResponse(&pending) catch |err| {
+        if (err == error.Eof) closeIpcConnection();
+        return err;
+    };
+    var record = pending.takeResponse() orelse return error.MissingResponse;
+    defer record.closeFds();
+    if (record.payload_len != @sizeOf(zabi.ipc.ActivateUdpOwnershipResp)) return error.InvalidResponse;
+    const resp: *align(1) const zabi.ipc.ActivateUdpOwnershipResp = @ptrCast(record.payload[0..@sizeOf(zabi.ipc.ActivateUdpOwnershipResp)].ptr);
+    if (resp.status != 0) return mapIpcError(resp.status);
+    if (resp.version != 1 or resp.reserved != 0 or !std.mem.eql(u8, &resp.incarnation, &incarnation)) {
+        return error.InvalidResponse;
+    }
+}
+
+pub fn activateUdpOwnership(incarnation: [16]u8) !void {
+    try initRuntime();
+    return activateUdpOwnershipInternal(incarnation);
 }
 
 fn decodePreparedUdpOwnership(record: *ipc.IpcRecord, expected_count: u32) !zabi.udp_ownership.Mapping {
@@ -1971,4 +2044,26 @@ test "ipc client: ownership response checks metadata and transfers exactly one f
     try (try source.table.cell(1)).publish(generation);
     try (try received.table.cell(1)).claim(generation);
     try (try received.table.cell(1)).release(generation);
+}
+
+test "ipc client: ownership activate refuses an unadvertised command" {
+    const old_state = runtime.init_state.load(.acquire);
+    const old_supported = udp_ownership_prepare_supported.load(.acquire);
+    defer {
+        runtime.init_state.store(old_state, .release);
+        udp_ownership_prepare_supported.store(old_supported, .release);
+    }
+    runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
+    udp_ownership_prepare_supported.store(false, .release);
+    try std.testing.expectError(error.Unsupported, activateUdpOwnership([_]u8{0} ** 16));
+}
+
+test "ipc client: ownership requires both prepare and activate capabilities" {
+    const ownership_caps = zabi.ipc.NEG_CAP_UDP_OWNERSHIP_PREPARE | zabi.ipc.NEG_CAP_UDP_OWNERSHIP_ACTIVATE;
+    const prepare_only = zabi.ipc.NEG_CAP_UDP_OWNERSHIP_PREPARE;
+    const activate_only = zabi.ipc.NEG_CAP_UDP_OWNERSHIP_ACTIVATE;
+    try std.testing.expectError(error.UnsupportedUdpOwnershipProtocol, requireUdpOwnershipCapabilities(0));
+    try std.testing.expectError(error.UnsupportedUdpOwnershipProtocol, requireUdpOwnershipCapabilities(prepare_only));
+    try std.testing.expectError(error.UnsupportedUdpOwnershipProtocol, requireUdpOwnershipCapabilities(activate_only));
+    try requireUdpOwnershipCapabilities(ownership_caps);
 }

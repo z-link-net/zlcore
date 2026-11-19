@@ -232,6 +232,7 @@ fn decodeIpcMsgType(raw: u8) ?zabi.ipc.IpcMsgType {
         @intFromEnum(zabi.ipc.IpcMsgType.get_dns_config) => .get_dns_config,
         @intFromEnum(zabi.ipc.IpcMsgType.bind_udp_auto) => .bind_udp_auto,
         @intFromEnum(zabi.ipc.IpcMsgType.prepare_udp_ownership) => .prepare_udp_ownership,
+        @intFromEnum(zabi.ipc.IpcMsgType.activate_udp_ownership) => .activate_udp_ownership,
         @intFromEnum(zabi.ipc.IpcMsgType.register_worker) => .register_worker,
         @intFromEnum(zabi.ipc.IpcMsgType.handoff_takeover) => .handoff_takeover,
         @intFromEnum(zabi.ipc.IpcMsgType.share_umem) => .share_umem,
@@ -263,10 +264,36 @@ pub fn sendIpcRecord(fd: i32, msg_type: zabi.ipc.IpcMsgType, payload: []const u8
         .controllen = 0,
         .flags = 0,
     };
-    const rc = std.os.linux.syscall3(std.os.linux.SYS.sendmsg, @intCast(fd), @intFromPtr(&msg), std.os.linux.MSG.DONTWAIT);
+    const rc = std.os.linux.syscall3(std.os.linux.SYS.sendmsg, @intCast(fd), @intFromPtr(&msg), std.os.linux.MSG.DONTWAIT | std.os.linux.MSG.NOSIGNAL);
     const errno = std.os.linux.errno(rc);
     if (errno != .SUCCESS) return if (errno == .AGAIN) error.WouldBlock else error.SendFailed;
     if (rc != ipc_header_len + payload.len) return error.PartialRecord;
+}
+
+test "ipc: disconnected control peer cannot terminate the client with SIGPIPE" {
+    const linux = std.os.linux;
+    var sockets: [2]i32 = undefined;
+    if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.SEQPACKET, 0, &sockets)) != .SUCCESS) return error.TestSocketPairFailed;
+    defer _ = linux.close(sockets[0]);
+    _ = linux.close(sockets[1]);
+    const child = linux.fork();
+    if (linux.errno(child) != .SUCCESS) return error.TestForkFailed;
+    if (child == 0) {
+        const action = linux.Sigaction{ .handler = .{ .handler = linux.SIG.DFL }, .mask = linux.sigemptyset(), .flags = 0 };
+        if (linux.errno(linux.sigaction(.PIPE, &action, null)) != .SUCCESS) linux.exit_group(10);
+        var signals = linux.sigemptyset();
+        linux.sigaddset(&signals, .PIPE);
+        if (linux.errno(linux.sigprocmask(linux.SIG.UNBLOCK, &signals, null)) != .SUCCESS) linux.exit_group(13);
+        sendIpcRecord(sockets[0], .close_conn, &.{}) catch |err| {
+            if (err == error.SendFailed) linux.exit_group(0);
+            linux.exit_group(11);
+        };
+        linux.exit_group(12);
+    }
+    var status: u32 = 0;
+    if (linux.errno(linux.waitpid(@intCast(child), &status, 0)) != .SUCCESS) return error.TestWaitFailed;
+    try std.testing.expect(linux.W.IFEXITED(status));
+    try std.testing.expectEqual(@as(u8, 0), linux.W.EXITSTATUS(status));
 }
 
 pub fn recvIpcRecordNonBlocking(fd: i32) !?IpcRecord {

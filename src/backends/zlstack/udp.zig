@@ -1113,7 +1113,7 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     var output: [8]u8 = undefined;
     const copied = try udpRecv(first_handle, &output);
     try testing.expectEqualStrings("a", output[0..copied.n]);
-    try testing.expectEqual(@as(usize, 1), shm.localMagazineCount());
+    try testing.expectEqual(@as(u32, 1), header.free_stack_top);
     const copied_second = try udpRecv(first_handle, &output);
     try testing.expectEqualStrings("c", output[0..copied_second.n]);
     try testing.expect(!udpHasPending(first_handle));
@@ -1124,7 +1124,7 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     try testing.expect(!udpHasPending(second_handle));
     // The two copy receives returned their buffers; ZC leases remain owned by
     // the caller until their encoded slot handles are explicitly released.
-    try testing.expectEqual(@as(usize, 2), shm.localMagazineCount());
+    try testing.expectEqual(@as(u32, 2), header.free_stack_top);
     transfer.releaseZcBuffer(lease.lease_handle.?);
     transfer.releaseZcBuffer(last.lease_handle.?);
     _ = shm.shmDrainLocalMagazine();
@@ -1197,13 +1197,17 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     ring[lease_read & 3] = lease_desc;
     header.udp_rx_sub_rings[0].write_index.store(lease_read + 1, .release);
     const duplicate = try recvUdpZc(first_handle);
+    _ = shm.shmDrainLocalMagazine();
     transfer.releaseZcBuffer(duplicate.lease_handle.?);
-    const after_first_release = shm.localMagazineCount();
+    const after_first_release = header.free_stack_top;
     transfer.releaseZcBuffer(duplicate.lease_handle.?);
-    try testing.expectEqual(after_first_release, shm.localMagazineCount());
+    try testing.expectEqual(after_first_release, header.free_stack_top);
 
     // A copied old handle must not release the same slot after it is reused.
+    const saved_refill = shm.g_magazine_batch_refill;
+    shm.g_magazine_batch_refill = 1;
     const reused_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
+    shm.g_magazine_batch_refill = saved_refill;
     try testing.expectEqual(leased_slot, reused_slot);
     const reused_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
     ring[reused_read & 3] = lease_desc;
@@ -1275,6 +1279,8 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     // Reproduce the remaining ABI gap: a descriptor first observed after the
     // slot has been returned and reallocated is indistinguishable from a new
     // packet, and releasing it can expose the live owner's slot again.
+    shm.g_magazine_batch_refill = 1;
+    defer shm.g_magazine_batch_refill = saved_refill;
     const old_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
     lease_desc.slot_id = old_slot;
     const old_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
@@ -1293,6 +1299,144 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     try testing.expectEqual(live_slot, alias_slot);
     // Both simulated owners alias one slot: return it exactly once.
     shm.shmReleaseBuffer(alias_slot);
+    _ = shm.shmDrainLocalMagazine();
+    try testing.expectEqual(@as(u32, 4), header.free_stack_top);
+}
+
+test "udp ownership: generation protection prevents stale descriptor from aliasing reused slot" {
+    if (comptime @bitSizeOf(usize) < 64) return;
+    const testing = std.testing;
+
+    const mapping_bytes = try zabi.udp_ownership.Table.requiredBytes(8);
+    const mmap_mem = try std.posix.mmap(null, std.heap.page_size_min, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(mmap_mem);
+    const region = mmap_mem[0..mapping_bytes];
+    const incarnation = [_]u8{0x55} ** 16;
+    const ownership_table = try zabi.udp_ownership.Table.initialize(region, 8, incarnation);
+
+    const old_table = shm.g_udp_ownership_table;
+    defer shm.setUdpOwnershipTable(old_table);
+    shm.setUdpOwnershipTable(ownership_table);
+
+    const first_handle: UdpHandle = 99881;
+    const first = try UdpSocket.create(first_handle, 41005);
+    udp_mutex.lock();
+    try udp_sockets.put(first_handle, first);
+    udp_mutex.unlock();
+    defer {
+        udp_mutex.lock();
+        _ = udp_sockets.remove(first_handle);
+        g_udp_cache[udpCacheIdx(first_handle)].handle.store(0, .release);
+        g_udp_cache[udpCacheIdx(first_handle)].sock.store(0, .monotonic);
+        releaseSock(first);
+        udp_mutex.unlock();
+    }
+
+    const header = try testing.allocator.create(shm.ShmPoolHeader);
+    defer testing.allocator.destroy(header);
+    var saved = shm.ShmContext{};
+    saved.syncFromGlobals();
+    const old_worker = shm.tl_worker_id;
+    defer {
+        _ = shm.shmDrainLocalMagazine();
+        saved.syncToGlobals();
+        shm.tl_worker_id = old_worker;
+    }
+
+    header.* = std.mem.zeroes(shm.ShmPoolHeader);
+    header.buffer_count = 8;
+    header.buffer_size = 8;
+    header.udp_sub_ring_capacity = 4;
+    header.udp_sub_ring_mask = 3;
+    var refs: [8]std.atomic.Value(u32) = undefined;
+    for (&refs) |*ref| ref.* = .init(1);
+    var free_stack: [8]u32 = undefined;
+    var backing: [64]u8 = @splat(0);
+    var ring: [4 * zabi.shm_pool.MAX_SHM_SHARDS]zabi.shm_pool.ShmUdpDesc = undefined;
+    for (0..4) |i| {
+        ring[i] = std.mem.zeroes(zabi.shm_pool.ShmUdpDesc);
+    }
+
+    var fixture = shm.ShmContext{
+        .pool_header = header,
+        .udp_rx_ring = &ring,
+        .buffers = &backing,
+        .ref_counts = &refs,
+        .free_stack = &free_stack,
+        .buffer_size = 8,
+        .buffer_count = 8,
+        .udp_ownership_table = ownership_table,
+    };
+    fixture.syncToGlobals();
+    shm.tl_worker_id = 0;
+    for (1..5) |i| shm.shmReleaseBuffer(@intCast(i));
+    _ = shm.shmDrainLocalMagazine();
+    try testing.expectEqual(@as(u32, 4), header.free_stack_top);
+
+    // 1. Allocate a slot and simulate daemon publishing it with generation 1
+    const old_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
+    const cell1 = try ownership_table.cell(old_slot);
+    const gen1 = try cell1.begin();
+    try cell1.publish(gen1);
+
+    var lease_desc = std.mem.zeroes(zabi.shm_pool.ShmUdpDesc);
+    lease_desc.slot_id = old_slot;
+    lease_desc.dst_port = 41005;
+    lease_desc.data_len = 1;
+    try zabi.udp_ownership.setDescriptorGeneration(&lease_desc, gen1);
+
+    const old_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
+    ring[old_read & 3] = lease_desc;
+    header.udp_rx_sub_rings[0].write_index.store(old_read + 1, .release);
+
+    // A process-local conflict happens after the sidecar claim while the
+    // descriptor is still protected by the ring's drain lock. Both receive
+    // and port cleanup must leave that descriptor queued on failure.
+    const udp_lease = @import("udp_lease.zig");
+    shm.setUdpOwnershipTable(null);
+    _ = try udp_lease.claim(old_slot);
+    shm.setUdpOwnershipTable(ownership_table);
+    try testing.expectError(error.UdpLeaseBusy, recvUdpZc(first_handle));
+    try testing.expectEqual(old_read, header.udp_rx_sub_rings[0].read_index.load(.acquire));
+    try testing.expect(!header.udp_rx_sub_rings[0].drain_lock.load(.acquire));
+    try cell1.claim(gen1);
+    try cell1.unclaim(gen1);
+    udp_lease.testOnlyReset(old_slot);
+    shm.setUdpOwnershipTable(null);
+    _ = try udp_lease.claim(old_slot);
+    shm.setUdpOwnershipTable(ownership_table);
+    try testing.expectError(error.UdpLeaseBusy, shm.poolUdpRxClearPort(41005));
+    try testing.expectEqual(old_read, header.udp_rx_sub_rings[0].read_index.load(.acquire));
+    try testing.expect(!header.udp_rx_sub_rings[0].drain_lock.load(.acquire));
+    try cell1.claim(gen1);
+    try cell1.unclaim(gen1);
+    udp_lease.testOnlyReset(old_slot);
+
+    // 2. Client receives and claims generation 1, then releases it
+    const old_view = try recvUdpZc(first_handle);
+    transfer.releaseZcBuffer(old_view.lease_handle.?);
+    _ = shm.shmDrainLocalMagazine();
+
+    // 3. Slot is reallocated by a live owner; daemon begins generation 2
+    const live_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(old_slot, live_slot);
+    const gen2 = try cell1.begin();
+    try cell1.publish(gen2);
+
+    // 4. Stale descriptor arrives with generation 1 (old generation)
+    const late_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
+    ring[late_read & 3] = lease_desc; // still has gen1!
+    header.udp_rx_sub_rings[0].write_index.store(late_read + 1, .release);
+
+    // 5. Attempting to receive the stale descriptor FAILS because gen1 cannot claim cell in gen2
+    try testing.expectError(error.UdpLeaseBusy, recvUdpZc(first_handle));
+    try testing.expectEqual(late_read, header.udp_rx_sub_rings[0].read_index.load(.acquire));
+
+    // The live slot remains exclusively held by live owner — NO double-free, NO aliasing!
+    // Now simulate live owner publishing and consuming gen2
+    try zabi.udp_ownership.setDescriptorGeneration(&ring[late_read & 3], gen2);
+    const live_view = try recvUdpZc(first_handle);
+    transfer.releaseZcBuffer(live_view.lease_handle.?);
     _ = shm.shmDrainLocalMagazine();
     try testing.expectEqual(@as(u32, 4), header.free_stack_top);
 }
