@@ -516,32 +516,20 @@ pub fn localMagazineCount() usize {
 // lendPushTx:       以 FLAG_LENT 描述符把已直写 chunk 投递给 daemon 提交。
 // ==========================================================================
 
+pub const LendToken = zabi.shm_pool.LendToken;
+
+pub fn lendAcquireTokenForQueue(queue_id: u32) ?LendToken {
+    const header = g_pool_header orelse return null;
+    return zabi.shm_pool.lendAcquireTokenFromQueue(header, g_lend_stack, queue_id);
+}
+
+pub fn lendAcquireToken() ?LendToken {
+    return lendAcquireTokenForQueue(0);
+}
+
 pub fn lendAcquireChunkForQueue(queue_id: u32) ?u64 {
     const header = g_pool_header orelse return null;
-    if (header.lend_queue_count > 0 and queue_id < header.lend_queue_count and queue_id < MAX_AF_XDP_QUEUES) {
-        const geom = &header.lend_queues[queue_id];
-        const base = geom.chunk_base;
-        const count = geom.chunk_count;
-        if (count == 0) return null;
-        const stack_offset = @as(usize, queue_id) * MAX_LEND_STACK_PER_QUEUE;
-        while (true) {
-            const head = geom.free_head.load(.acquire);
-            const unpacked = zabi.shm_pool.unpackHead(head);
-            if (unpacked.chunk == zabi.shm_pool.INVALID_CHUNK_U32) return null;
-            if (unpacked.chunk < base or unpacked.chunk >= base + count) return null;
-            const slot = stack_offset + @as(usize, @intCast(unpacked.chunk - base));
-            if (slot >= g_lend_stack.len) return null;
-            const next_chunk = @as(u32, @truncate(g_lend_stack[slot]));
-            const new_head = zabi.shm_pool.packHead(unpacked.tag +% 1, next_chunk);
-            if (geom.free_head.cmpxchgWeak(head, new_head, .acq_rel, .monotonic)) |_| {
-                continue;
-            }
-            // Phase 8 / Task 12.3: 空闲计数（daemon Lend Arbiter 水位采样源）
-            _ = geom.free_count.fetchSub(1, .monotonic);
-            return unpacked.chunk;
-        }
-    }
-    return null;
+    return zabi.shm_pool.lendAcquireFromQueue(header, g_lend_stack, queue_id);
 }
 
 pub fn lendAcquireChunk() ?u64 {
@@ -552,29 +540,22 @@ pub fn lendAcquireChunk() ?u64 {
 /// 需要 daemon 通过 share_umem 把 UMEM memfd 传给 app 并 mmap。
 pub fn lendGetSlice(queue_id: u32, chunk_idx: u64, payload_len: usize) ?[]u8 {
     const header = g_pool_header orelse return null;
-    const umem = if (queue_id < MAX_AF_XDP_QUEUES and g_umem_maps[queue_id] != null)
-        g_umem_maps[queue_id].?
-    else
-        (g_umem_map orelse return null);
-
-    if (header.lend_queue_count > 0 and queue_id < header.lend_queue_count and queue_id < MAX_AF_XDP_QUEUES) {
-        const geom = &header.lend_queues[queue_id];
-        const base = geom.chunk_base;
-        const count = geom.chunk_count;
-        if (count == 0 or chunk_idx < base or chunk_idx >= base + count) return null;
-    } else {
-        if (header.lend_chunk_count == 0) return null;
-        const base = header.lend_chunk_base;
-        const count = header.lend_chunk_count;
-        if (chunk_idx < base or chunk_idx >= base + count) return null;
-    }
+    if (queue_id >= header.lend_queue_count or queue_id >= MAX_AF_XDP_QUEUES) return null;
+    const umem = g_umem_maps[queue_id] orelse return null;
+    const geom = &header.lend_queues[queue_id];
+    if (!zabi.shm_pool.validLendGeometry(geom.chunk_base, geom.chunk_count)) return null;
+    if (chunk_idx < geom.chunk_base or chunk_idx - geom.chunk_base >= geom.chunk_count) return null;
 
     const chunk_size: usize = @intCast(header.umem_chunk_size);
     const headroom: usize = @as(usize, @intCast(zabi.ipc.UMEM_HEADROOM));
     const capacity = lendPayloadCapacity(chunk_size, headroom) orelse return null;
     if (payload_len > capacity) return null;
-    const start: usize = @as(usize, @intCast(chunk_idx)) * chunk_size + headroom;
-    return umem[start .. start + payload_len];
+    const chunk: usize = std.math.cast(usize, chunk_idx) orelse return null;
+    const chunk_start = std.math.mul(usize, chunk, chunk_size) catch return null;
+    const start = std.math.add(usize, chunk_start, headroom) catch return null;
+    const end = std.math.add(usize, start, payload_len) catch return null;
+    if (end > header.umem_size) return null;
+    return umem[start..end];
 }
 
 /// 借出 chunk 扣除 headroom 后的有效载荷容量。
@@ -591,40 +572,59 @@ test "shm: lendPayloadCapacity rejects headroom underflow" {
     try std.testing.expectEqual(@as(?usize, 3840), lendPayloadCapacity(4096, 256));
 }
 
-/// 以 FLAG_LENT 描述符把已直写 chunk 投递给 daemon（buf_index = chunk 序号）。
-pub fn lendPushTx(conn_id: u64, chunk_idx: u64, offset: u32, len: u32) bool {
+test "shm: lend slice rejects invalid queue and out of range mappings" {
+    const header = try std.testing.allocator.create(ShmPoolHeader);
+    defer std.testing.allocator.destroy(header);
+    header.lend_queue_count = 1;
+    header.lend_queues[0].chunk_base = 1;
+    header.lend_queues[0].chunk_count = 1;
+    header.umem_chunk_size = 4096;
+    header.umem_size = 8192;
+    var backing: [8192]u8 = @splat(0);
+    const old_header = g_pool_header;
+    const old_maps = g_umem_maps;
+    defer {
+        g_pool_header = old_header;
+        g_umem_maps = old_maps;
+    }
+    g_pool_header = header;
+    g_umem_maps = [_]?[*]u8{null} ** MAX_AF_XDP_QUEUES;
+    g_umem_maps[0] = &backing;
+    try std.testing.expect(lendGetSlice(0, 1, 16) != null);
+    try std.testing.expect(lendGetSlice(1, 1, 16) == null);
+    try std.testing.expect(lendGetSlice(0, 2, 16) == null);
+    header.umem_size = 4096;
+    try std.testing.expect(lendGetSlice(0, 1, 16) == null);
+    header.lend_queues[0].chunk_base = std.math.maxInt(u64);
+    try std.testing.expect(lendGetSlice(0, std.math.maxInt(u64), 16) == null);
+}
+
+/// 以 FLAG_LENT 描述符把已直写 chunk 投递给 daemon（buf_index = chunk 序号），携带借出代次凭据。
+pub fn lendPushTxWithGen(conn_id: u64, chunk_idx: u64, offset: u32, len: u32, generation: u32) bool {
+    if (chunk_idx > std.math.maxInt(u32) or generation == 0 or generation > zabi.shm_pool.NODE_GEN_MASK) return false;
     return txPush(.{
         .conn_id = conn_id,
         .buf_index = @intCast(chunk_idx),
         .offset = offset,
         .len = len,
-        .flags = zabi.ipc.ShmDescriptor.FLAG_LENT,
+        .flags = zabi.ipc.ShmDescriptor.packLendFlags(generation),
     });
+}
+
+/// 以 FLAG_LENT 描述符把已直写 chunk 投递给 daemon（buf_index = chunk 序号）。
+pub fn lendPushTx(conn_id: u64, chunk_idx: u64, offset: u32, len: u32) bool {
+    const token = zabi.shm_pool.LendToken.unpack(chunk_idx);
+    return lendPushTxWithGen(conn_id, token.chunk_idx, offset, len, token.generation);
+}
+
+pub fn lendReturnChunkForQueueWithGen(queue_id: u32, chunk_idx: u64, generation: u32) bool {
+    const header = g_pool_header orelse return false;
+    return zabi.shm_pool.lendReturnToQueueWithGen(header, g_lend_stack, queue_id, chunk_idx, generation);
 }
 
 pub fn lendReturnChunkForQueue(queue_id: u32, chunk_idx: u64) void {
     const header = g_pool_header orelse return;
-    if (header.lend_queue_count > 0 and queue_id < header.lend_queue_count) {
-        const geom = &header.lend_queues[queue_id];
-        const base = geom.chunk_base;
-        const count = geom.chunk_count;
-        if (chunk_idx < base or chunk_idx >= base + count) return;
-        const stack_offset = @as(usize, queue_id) * MAX_LEND_STACK_PER_QUEUE;
-        while (true) {
-            const head = geom.free_head.load(.acquire);
-            const unpacked = zabi.shm_pool.unpackHead(head);
-            if (geom.free_count.load(.acquire) >= count or unpacked.chunk == chunk_idx) return;
-            const slot = stack_offset + @as(usize, @intCast(chunk_idx - base));
-            if (slot >= g_lend_stack.len) return;
-            g_lend_stack[slot] = unpacked.chunk;
-            const new_head = zabi.shm_pool.packHead(unpacked.tag +% 1, @intCast(chunk_idx));
-            if (geom.free_head.cmpxchgWeak(head, new_head, .acq_rel, .monotonic) == null) {
-                // Phase 8 / Task 12.3: 空闲计数回收
-                _ = geom.free_count.fetchAdd(1, .monotonic);
-                return;
-            }
-        }
-    }
+    zabi.shm_pool.lendReturnToQueue(header, g_lend_stack, queue_id, chunk_idx);
 }
 
 /// Phase 8 / Task 12.3: 读取 daemon Lend Arbiter 发布的 TX 模式快照。
@@ -668,14 +668,18 @@ test "shm: lend aliases share queue ownership and return advances tag" {
     g_pool_header = header;
     g_lend_stack = &stack;
 
-    try std.testing.expectEqual(@as(?u64, 100), lendAcquireChunkForQueue(0));
+    const first = lendAcquireChunkForQueue(0) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 100), zabi.shm_pool.LendToken.unpack(first).chunk_idx);
     try std.testing.expectEqual(@as(u32, 1), geom.free_count.load(.acquire));
-    lendReturnChunk(100);
+    lendReturnChunk(first);
     const returned = zabi.shm_pool.unpackHead(geom.free_head.load(.acquire));
     try std.testing.expectEqual(@as(u32, 9), returned.tag);
     try std.testing.expectEqual(@as(u32, 2), geom.free_count.load(.acquire));
-    try std.testing.expectEqual(@as(?u64, 100), lendAcquireChunk());
-    try std.testing.expectEqual(@as(?u64, 101), lendAcquireChunkForQueue(0));
+    const second = lendAcquireChunk() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 100), zabi.shm_pool.LendToken.unpack(second).chunk_idx);
+    try std.testing.expect(zabi.shm_pool.LendToken.unpack(second).generation != zabi.shm_pool.LendToken.unpack(first).generation);
+    const third = lendAcquireChunkForQueue(0) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 101), zabi.shm_pool.LendToken.unpack(third).chunk_idx);
     try std.testing.expectEqual(@as(?u64, null), lendAcquireChunkForQueue(0));
     try std.testing.expectEqual(@as(?u64, null), lendAcquireChunkForQueue(1));
     try std.testing.expectEqual(@as(u32, 0), geom.free_count.load(.acquire));

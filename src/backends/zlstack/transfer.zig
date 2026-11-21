@@ -333,14 +333,16 @@ pub fn sendLent(conn_id: u64, buf: []const u8) !usize {
     // 借出池不可用（未启用/耗尽）→ 回退拷贝路径
     if (shm.g_pool_header == null) return send(conn_id, buf);
     const queue_id = c.queue_id;
-    const chunk = shm.lendAcquireChunkForQueue(queue_id) orelse return send(conn_id, buf);
+    const token = shm.lendAcquireTokenForQueue(queue_id) orelse return send(conn_id, buf);
+    const chunk = token.chunk_idx;
+    const gen = token.generation;
     const slice = shm.lendGetSlice(queue_id, chunk, buf.len) orelse {
-        shm.lendReturnChunkForQueue(queue_id, chunk);
+        _ = shm.lendReturnChunkForQueueWithGen(queue_id, chunk, gen);
         return send(conn_id, buf);
     };
     @memcpy(slice[0..buf.len], buf[0..buf.len]);
-    if (!shm.lendPushTx(conn_id, chunk, 0, @intCast(buf.len))) {
-        shm.lendReturnChunkForQueue(queue_id, chunk);
+    if (!shm.lendPushTxWithGen(conn_id, chunk, 0, @intCast(buf.len), gen)) {
+        _ = shm.lendReturnChunkForQueueWithGen(queue_id, chunk, gen);
         return error.WouldBlock;
     }
     // P0-TASK14/15 修复: FLAG_LENT 描述符已入 TX 环，必须通知 daemon 消费，
@@ -578,6 +580,45 @@ pub fn isZeroCopyTxEnabled() bool {
     return g_zero_copy_tx;
 }
 
+fn reclaimUnsubmitted(desc: ShmDescriptor, lend_queue: u32) void {
+    if (desc.flags & zabi.ipc.ShmDescriptor.FLAG_LENT != 0) {
+        const gen = zabi.ipc.ShmDescriptor.unpackLendGeneration(desc.flags);
+        _ = shm.lendReturnChunkForQueueWithGen(lend_queue, desc.buf_index, gen);
+    } else if (desc.buf_index != 0) {
+        shm.shmReleaseBuffer(desc.buf_index);
+    }
+}
+
+test "transfer: unsubmitted lent chunk returns to its original queue after connection removal" {
+    const header = try std.testing.allocator.create(shm.ShmPoolHeader);
+    defer std.testing.allocator.destroy(header);
+    header.lend_queue_count = 2;
+    for (0..2) |i| {
+        const queue = &header.lend_queues[i];
+        queue.chunk_base = 100;
+        queue.chunk_count = 1;
+        queue.free_count = .init(0);
+        queue.free_head = .init(zabi.shm_pool.INVALID_LENT_CHUNK);
+    }
+    const stack = try std.testing.allocator.alloc(u64, shm.MAX_LEND_STACK_PER_QUEUE + 1);
+    defer std.testing.allocator.free(stack);
+    @memset(stack, 0);
+    stack[0] = zabi.shm_pool.NODE_BORROWED | (@as(u64, 1) << zabi.shm_pool.NODE_GEN_SHIFT);
+    stack[shm.MAX_LEND_STACK_PER_QUEUE] = zabi.shm_pool.NODE_BORROWED | (@as(u64, 1) << zabi.shm_pool.NODE_GEN_SHIFT);
+    const old_header = shm.g_pool_header;
+    const old_stack = shm.g_lend_stack;
+    defer {
+        shm.g_pool_header = old_header;
+        shm.g_lend_stack = old_stack;
+    }
+    shm.g_pool_header = header;
+    shm.g_lend_stack = stack;
+    const desc = ShmDescriptor{ .conn_id = std.math.maxInt(u64), .buf_index = 100, .offset = 0, .len = 1, .flags = zabi.ipc.ShmDescriptor.packLendFlags(1) };
+    reclaimUnsubmitted(desc, 1);
+    try std.testing.expectEqual(@as(u32, 0), header.lend_queues[0].free_count.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), header.lend_queues[1].free_count.load(.acquire));
+}
+
 pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
     if (reqs.len == 0) return 0;
     const buffers = shm.g_buffers orelse return error.WouldBlock;
@@ -587,6 +628,7 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
     // 当前实现按前缀契约在首个失败处 break，同 conn 连续请求天然复用缓存行。
     // 进一步优化（合并同 conn 锁）需改变前缀契约，暂保持当前行为。
     var descs: [128]ShmDescriptor = undefined;
+    var lend_queues: [128]u32 = undefined;
     var unique_fds: [16]i32 = [_]i32{-1} ** 16;
     var fd_count: usize = 0;
     var count: usize = 0;
@@ -624,18 +666,20 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
 
         var buf_idx: u32 = 0;
         var is_lent = false;
+        var lent_gen: u32 = 0;
         var write_slice: []u8 = undefined;
 
         if (zc_tx) {
-            if (shm.lendAcquireChunkForQueue(c.queue_id)) |chunk| {
-                if (shm.lendGetSlice(c.queue_id, chunk, req.buf.len)) |slice| {
-                    buf_idx = @intCast(chunk);
+            if (shm.lendAcquireTokenForQueue(c.queue_id)) |token| {
+                if (shm.lendGetSlice(c.queue_id, token.chunk_idx, req.buf.len)) |slice| {
+                    buf_idx = token.chunk_idx;
+                    lent_gen = token.generation;
                     is_lent = true;
                     write_slice = slice;
                     // Phase 8 / Task 12.4 观测: 零拷贝命中
                     _ = shm.g_lend_hit_count.fetchAdd(1, .monotonic);
                 } else {
-                    shm.lendReturnChunkForQueue(c.queue_id, chunk);
+                    _ = shm.lendReturnChunkForQueueWithGen(c.queue_id, token.chunk_idx, token.generation);
                 }
             }
         }
@@ -658,7 +702,7 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
             // 批量接口按"成功条数"返回，无法表达部分写：超长请求 fail-closed，
             // 由调用方按 maxSendPayload() 切片（未切片时本轮前缀返回、下轮报错关连接）。
             if (is_lent) {
-                shm.lendReturnChunkForQueue(c.queue_id, @intCast(buf_idx));
+                _ = shm.lendReturnChunkForQueueWithGen(c.queue_id, buf_idx, lent_gen);
             } else {
                 shm.shmReleaseBuffer(buf_idx);
             }
@@ -677,8 +721,9 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
             .buf_index = buf_idx,
             .offset = 0,
             .len = @intCast(write_len),
-            .flags = if (is_lent) zabi.ipc.ShmDescriptor.FLAG_LENT else 0,
+            .flags = if (is_lent) zabi.ipc.ShmDescriptor.packLendFlags(lent_gen) else 0,
         };
+        lend_queues[count] = c.queue_id;
 
         const tx_efd = c.tx_eventfd;
         c.mutex.unlock();
@@ -711,15 +756,7 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
 
     // 如果队列已满导致部分未能推送，释放未推入的 SHM 缓冲或归还借出 chunk
     if (pushed < count) {
-        for (descs[pushed..count]) |desc| {
-            if (desc.flags & zabi.ipc.ShmDescriptor.FLAG_LENT != 0) {
-                const c_opt = conn.getConnCached(desc.conn_id);
-                const q_id = if (c_opt) |cc| cc.queue_id else 0;
-                shm.lendReturnChunkForQueue(q_id, desc.buf_index);
-            } else if (desc.buf_index != 0) {
-                shm.shmReleaseBuffer(desc.buf_index);
-            }
-        }
+        for (descs[pushed..count], lend_queues[pushed..count]) |desc, lend_queue| reclaimUnsubmitted(desc, lend_queue);
         if (pushed == 0) return error.WouldBlock;
     }
 
