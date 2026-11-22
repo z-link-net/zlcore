@@ -15,9 +15,12 @@ const ConnectReq = zabi.ipc.ConnectReq;
 const ConnectResp = zabi.ipc.ConnectResp;
 
 pub fn connect(host: []const u8, port: u16) !u64 {
-    try parent.initRuntime();
-
     const ip = try resolveHost(host);
+    return connectIp(ip, port);
+}
+
+pub fn connectIp(ip: u32, port: u16) !u64 {
+    try parent.initRuntime();
 
     runtime.lockControlMutex("connect");
     defer runtime.control_mutex.unlock();

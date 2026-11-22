@@ -2,14 +2,17 @@
 //! The caller owns and serializes each Resolver until close.
 const std = @import("std");
 const ipc_client = @import("ipc_client.zig");
+const socket = @import("socket.zig");
 const udp = @import("udp.zig");
 const transfer = @import("transfer.zig");
 const dns = @import("dns_query.zig");
+const swallowed = @import("../../utils/swallowed.zig");
 
 pub const Resolver = struct {
     query: dns.Query,
     socket: udp.UdpHandle,
     local_port: u16,
+    tcp_conn_id: ?u64 = null,
     closed: bool = false,
 
     /// Starts a query after obtaining daemon configuration and an exclusive
@@ -29,8 +32,8 @@ pub const Resolver = struct {
             .attempts_per_server = @intCast(config.attempts),
             .deadline_ms = now +| timeout_ms,
         });
-        const socket = try udp.udpOpenAuto();
-        return .{ .query = query, .socket = socket.handle, .local_port = socket.port };
+        const sock_res = try udp.udpOpenAuto();
+        return .{ .query = query, .socket = sock_res.handle, .local_port = sock_res.port };
     }
 
     /// Starts an AAAA query after obtaining daemon configuration and an exclusive
@@ -50,26 +53,48 @@ pub const Resolver = struct {
             .attempts_per_server = @intCast(config.attempts),
             .deadline_ms = now +| timeout_ms,
         });
-        const socket = try udp.udpOpenAuto();
-        return .{ .query = query, .socket = socket.handle, .local_port = socket.port };
+        const sock_res = try udp.udpOpenAuto();
+        return .{ .query = query, .socket = sock_res.handle, .local_port = sock_res.port };
     }
 
     /// Advances at most one send or receive; never waits for network data.
     pub fn poll(self: *Resolver) !dns.Progress {
         if (self.closed) return error.BadFd;
-        const transport = dns.Transport{ .context = self, .send_fn = send, .recv_fn = recv };
+        const transport = dns.Transport{
+            .context = self,
+            .send_fn = send,
+            .recv_fn = recv,
+            .tcp_connect_fn = tcpConnect,
+            .tcp_send_fn = tcpSend,
+            .tcp_recv_fn = tcpRecv,
+            .tcp_close_fn = tcpClose,
+        };
         return self.query.poll(transport, try monotonicMillis());
     }
 
     pub fn cancel(self: *Resolver) void {
-        if (!self.closed) self.query.cancel();
+        if (!self.closed) {
+            self.query.cancel();
+            if (self.tcp_conn_id) |cid| {
+                socket.close(cid) catch {
+                    swallowed.note(.ipc_best_effort);
+                };
+                self.tcp_conn_id = null;
+            }
+        }
     }
 
     /// Releases the UDP handle; it does not release caller-owned DNS results.
     pub fn close(self: *Resolver) !void {
         if (self.closed) return;
-        try udp.udpClose(self.socket);
         self.closed = true;
+        if (self.tcp_conn_id) |cid| {
+            socket.close(cid) catch {
+                swallowed.note(.ipc_best_effort);
+            };
+            self.tcp_conn_id = null;
+        }
+        try udp.udpClose(self.socket);
     }
 
     fn send(raw: *anyopaque, server: dns.Server, packet: []const u8) !void {
@@ -83,6 +108,37 @@ pub const Resolver = struct {
         const self: *Resolver = @ptrCast(@alignCast(raw));
         const received = try udp.udpRecv(self.socket, packet);
         return .{ .len = received.n, .source_ip = received.remote_ip, .source_port = received.remote_port };
+    }
+
+    fn tcpConnect(raw: *anyopaque, server: dns.Server) !void {
+        const self: *Resolver = @ptrCast(@alignCast(raw));
+        if (self.tcp_conn_id != null) return;
+        const cid = try socket.connectIp(server.ip, server.port);
+        self.tcp_conn_id = cid;
+    }
+
+    fn tcpSend(raw: *anyopaque, packet: []const u8) !usize {
+        const self: *Resolver = @ptrCast(@alignCast(raw));
+        const cid = self.tcp_conn_id orelse return error.BadFd;
+        const n = try socket.send(cid, packet);
+        transfer.flushPendingTxNotify();
+        return n;
+    }
+
+    fn tcpRecv(raw: *anyopaque, packet: []u8) !usize {
+        const self: *Resolver = @ptrCast(@alignCast(raw));
+        const cid = self.tcp_conn_id orelse return error.BadFd;
+        return try socket.recv(cid, packet);
+    }
+
+    fn tcpClose(raw: *anyopaque) void {
+        const self: *Resolver = @ptrCast(@alignCast(raw));
+        if (self.tcp_conn_id) |cid| {
+            socket.close(cid) catch {
+                swallowed.note(.ipc_best_effort);
+            };
+            self.tcp_conn_id = null;
+        }
     }
 };
 

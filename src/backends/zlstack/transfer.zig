@@ -603,8 +603,8 @@ test "transfer: unsubmitted lent chunk returns to its original queue after conne
     const stack = try std.testing.allocator.alloc(u64, shm.MAX_LEND_STACK_PER_QUEUE + 1);
     defer std.testing.allocator.free(stack);
     @memset(stack, 0);
-    stack[0] = zabi.shm_pool.NODE_BORROWED | (@as(u64, 1) << zabi.shm_pool.NODE_GEN_SHIFT);
-    stack[shm.MAX_LEND_STACK_PER_QUEUE] = zabi.shm_pool.NODE_BORROWED | (@as(u64, 1) << zabi.shm_pool.NODE_GEN_SHIFT);
+    stack[0] = zabi.shm_pool.packActiveNode(.app_borrowed, 1, 0, 0);
+    stack[shm.MAX_LEND_STACK_PER_QUEUE] = zabi.shm_pool.packActiveNode(.app_borrowed, 1, 0, 0);
     const old_header = shm.g_pool_header;
     const old_stack = shm.g_lend_stack;
     defer {

@@ -212,6 +212,15 @@ pub fn setUdpOwnershipTable(table: ?zabi.udp_ownership.Table) void {
     g_udp_ownership_table = table;
 }
 
+pub fn clearUmemMaps() void {
+    g_umem_maps = [_]?[*]u8{null} ** MAX_AF_XDP_QUEUES;
+    g_umem_map = null;
+    g_lend_chunk_base = 0;
+    g_lend_chunk_count = 0;
+    g_umem_chunk_size = 4096;
+    g_lend_stack = &.{};
+}
+
 pub fn hasUmemMapped() bool {
     for (g_umem_maps) |m| {
         if (m != null) return true;

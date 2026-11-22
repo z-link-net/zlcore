@@ -2,6 +2,7 @@
 const std = @import("std");
 
 pub const max_message_len = 512;
+pub const max_tcp_message_len = 4096;
 
 /// Writes a recursive IN/A query for an ASCII absolute domain name.
 /// The optional trailing dot denotes the root and is not part of a label.
@@ -150,7 +151,15 @@ pub const AResponse = struct {
 };
 
 pub fn parseAResponse(packet: []const u8, query: []const u8, id: u16) !AResponse {
-    if (packet.len < 12 or packet.len > max_message_len) return error.InvalidResponse;
+    return parseAResponseWithLimit(packet, query, id, max_message_len);
+}
+
+pub fn parseAResponseTcp(packet: []const u8, query: []const u8, id: u16) !AResponse {
+    return parseAResponseWithLimit(packet, query, id, max_tcp_message_len);
+}
+
+fn parseAResponseWithLimit(packet: []const u8, query: []const u8, id: u16, max_len: usize) !AResponse {
+    if (packet.len < 12 or packet.len > max_len) return error.InvalidResponse;
     if (try readU16(packet, 0) != id) return error.MismatchedResponse;
     const flags = try readU16(packet, 2);
     if (flags & 0x8000 == 0 or flags & 0x7800 != 0 or flags & 0x0040 != 0) return error.InvalidResponse;
@@ -244,7 +253,15 @@ pub const AaaaResponse = struct {
 };
 
 pub fn parseAaaaResponse(packet: []const u8, query: []const u8, id: u16) !AaaaResponse {
-    if (packet.len < 12 or packet.len > max_message_len) return error.InvalidResponse;
+    return parseAaaaResponseWithLimit(packet, query, id, max_message_len);
+}
+
+pub fn parseAaaaResponseTcp(packet: []const u8, query: []const u8, id: u16) !AaaaResponse {
+    return parseAaaaResponseWithLimit(packet, query, id, max_tcp_message_len);
+}
+
+fn parseAaaaResponseWithLimit(packet: []const u8, query: []const u8, id: u16, max_len: usize) !AaaaResponse {
+    if (packet.len < 12 or packet.len > max_len) return error.InvalidResponse;
     if (try readU16(packet, 0) != id) return error.MismatchedResponse;
     const flags = try readU16(packet, 2);
     if (flags & 0x8000 == 0 or flags & 0x7800 != 0 or flags & 0x0040 != 0) return error.InvalidResponse;
@@ -456,4 +473,38 @@ test "dns: parse matching AAAA response and reject unrelated records" {
     try std.testing.expectEqual(@as(usize, 1), response.count);
     try std.testing.expectEqualSlices(u8, &ip6_expected, &response.addresses[0]);
     try std.testing.expectError(error.MismatchedResponse, parseAaaaResponse(packet[0 .. n + rr.len], "example.com", 100));
+}
+
+test "dns: TCP parser accepts responses and respects TCP message limit" {
+    var packet: [1024]u8 = undefined;
+    const n = try encodeAQuery(&packet, "example.com", 123);
+    packet[2] = 0x81;
+    packet[3] = 0x80;
+    packet[7] = 1;
+    const rr = [_]u8{ 0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 10, 0, 4, 192, 0, 2, 88 };
+    @memcpy(packet[n..][0..rr.len], &rr);
+    const valid_len = n + rr.len;
+
+    const resp = try parseAResponseTcp(packet[0..valid_len], "example.com", 123);
+    try std.testing.expectEqual(@as(usize, 1), resp.count);
+    try std.testing.expectEqualSlices(u8, &.{ 192, 0, 2, 88 }, &resp.addresses[0]);
+
+    // Truncated bit in TCP should still trigger error.Truncated
+    packet[2] = 0x83; // TC bit set (flags & 0x0200)
+    try std.testing.expectError(error.Truncated, parseAResponseTcp(packet[0..valid_len], "example.com", 123));
+
+    // AAAA TCP parser
+    const n6 = try encodeAaaaQuery(&packet, "example.com", 124);
+    packet[2] = 0x81;
+    packet[3] = 0x80;
+    packet[7] = 1;
+    const ip6 = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99 };
+    const rr6 = [_]u8{
+        0xc0, 0x0c, 0, 28, 0, 1, 0, 0, 0, 60, 0, 16,
+        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99,
+    };
+    @memcpy(packet[n6..][0..rr6.len], &rr6);
+    const resp6 = try parseAaaaResponseTcp(packet[0 .. n6 + rr6.len], "example.com", 124);
+    try std.testing.expectEqual(@as(usize, 1), resp6.count);
+    try std.testing.expectEqualSlices(u8, &ip6, &resp6.addresses[0]);
 }

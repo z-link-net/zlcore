@@ -77,6 +77,7 @@ pub fn peerAddr(conn_id: u64) ?socket_traits.PeerAddr {
 pub const hasPendingAccepts = ipc_client.hasPendingAccepts;
 pub const peekPendingAcceptListenerId = ipc_client.peekPendingAcceptListenerId;
 pub const connect = ipc_client.connect;
+pub const connectIp = ipc_client.connectIp;
 
 // Proxy & Asynchronous Outbound (Plan v2.2)
 pub const connectAsync = posix.connectAsync;
