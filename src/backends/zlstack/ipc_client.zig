@@ -29,10 +29,14 @@ fn atforkChild() callconv(.c) void {
     shm.clearUmemMaps();
 }
 
-pub fn ensureAtForkRegistered() void {
+pub fn ensureAtForkRegistered() !void {
     if (builtin.link_libc) {
         if (g_atfork_registered.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return;
-        _ = std.c.pthread_atfork(atforkPrepare, atforkParent, atforkChild);
+        const rc = std.c.pthread_atfork(atforkPrepare, atforkParent, atforkChild);
+        if (rc != 0) {
+            g_atfork_registered.store(false, .release);
+            return error.AtForkRegistrationFailed;
+        }
     }
 }
 
@@ -288,9 +292,8 @@ fn mapRegisteredPool(resp: RegisterAppResp) !RegisteredPoolMapping {
     if (stat.size < mapped_size) return error.ShmTooSmall;
     const memory = try std.posix.mmap(null, mapped_size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
     errdefer std.posix.munmap(memory);
-    std.posix.madvise(memory.ptr, memory.len, std.os.linux.MADV.DONTFORK) catch |err| {
-        std.log.warn("openAppShmPoolMapping: madvise DONTFORK failed: {any}", .{err});
-    };
+    try std.posix.madvise(memory.ptr, memory.len, std.os.linux.MADV.DONTFORK);
+    try ensureAtForkRegistered();
     const regions = try zabi.shm_pool.ShmPool.validateMappedPool(memory, resp.negotiated_ring_capacity, resp.negotiated_abi_version);
     if (resp.rx_ring_offset != regions.rx_ring or resp.tx_ring_offset != regions.tx_ring or
         resp.control_shm_offset != regions.control_shm or
@@ -302,7 +305,7 @@ fn mapRegisteredPool(resp: RegisterAppResp) !RegisteredPoolMapping {
 }
 
 pub fn initRuntime() !void {
-    ensureAtForkRegistered();
+    try ensureAtForkRegistered();
     var waited_for_initializer = false;
     while (true) {
         const raw_state = runtime.init_state.load(.acquire);
@@ -846,10 +849,9 @@ pub fn enableZeroCopyTxLocked() !void {
             return err;
         };
         _ = std.os.linux.close(umem_fd);
-        std.posix.madvise(mmap_ptr.ptr, mmap_ptr.len, std.os.linux.MADV.DONTFORK) catch |err| {
-            std.log.warn("enableZeroCopyTxLocked: madvise DONTFORK failed: {any}", .{err});
-        };
-        ensureAtForkRegistered();
+        errdefer std.posix.munmap(mmap_ptr);
+        try std.posix.madvise(mmap_ptr.ptr, mmap_ptr.len, std.os.linux.MADV.DONTFORK);
+        try ensureAtForkRegistered();
 
         shm.g_umem_maps[q] = @ptrCast(mmap_ptr.ptr);
         if (q == 0) {
