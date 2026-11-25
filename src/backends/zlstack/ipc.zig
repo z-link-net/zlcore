@@ -422,11 +422,19 @@ pub fn recvIpcRecordNonBlocking(fd: i32) !?IpcRecord {
             0;
         if (record.fd_count != 0 and record.fd_count != legacy_expected) return error.UnexpectedFdCount;
     } else {
-        const expected_fds: u8 = switch (record.header.msg_type) {
-            .accept_conn, .connect_req => if (std.mem.readInt(i32, record.payload[0..@sizeOf(i32)], .little) == @intFromEnum(zabi.Error.SUCCESS)) 2 else 0,
-            else => 0,
-        };
-        if (record.fd_count != expected_fds) return error.UnexpectedFdCount;
+        const is_success = std.mem.readInt(i32, record.payload[0..@sizeOf(i32)], .little) == @intFromEnum(zabi.Error.SUCCESS);
+        switch (record.header.msg_type) {
+            .accept_conn, .connect_req => {
+                if (is_success) {
+                    if (record.fd_count != 0 and record.fd_count != 2) return error.UnexpectedFdCount;
+                } else {
+                    if (record.fd_count != 0) return error.UnexpectedFdCount;
+                }
+            },
+            else => {
+                if (record.fd_count != 0) return error.UnexpectedFdCount;
+            },
+        }
     }
     return record;
 }

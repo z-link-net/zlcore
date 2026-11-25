@@ -114,6 +114,7 @@ pub const Resolver = struct {
         const self: *Resolver = @ptrCast(@alignCast(raw));
         if (self.tcp_conn_id != null) return;
         const cid = try socket.connectIp(server.ip, server.port);
+        std.log.info("dns_client tcpConnect cid={}", .{cid});
         self.tcp_conn_id = cid;
     }
 
@@ -121,6 +122,7 @@ pub const Resolver = struct {
         const self: *Resolver = @ptrCast(@alignCast(raw));
         const cid = self.tcp_conn_id orelse return error.BadFd;
         const n = try socket.send(cid, packet);
+        std.log.info("dns_client tcpSend cid={} packet_len={} sent={}", .{ cid, packet.len, n });
         transfer.flushPendingTxNotify();
         return n;
     }
@@ -128,12 +130,15 @@ pub const Resolver = struct {
     fn tcpRecv(raw: *anyopaque, packet: []u8) !usize {
         const self: *Resolver = @ptrCast(@alignCast(raw));
         const cid = self.tcp_conn_id orelse return error.BadFd;
-        return try socket.recv(cid, packet);
+        const n = try socket.recv(cid, packet);
+        std.log.info("dns_client tcpRecv cid={} n={}", .{ cid, n });
+        return n;
     }
 
     fn tcpClose(raw: *anyopaque) void {
         const self: *Resolver = @ptrCast(@alignCast(raw));
         if (self.tcp_conn_id) |cid| {
+            std.log.info("dns_client tcpClose cid={}", .{cid});
             socket.close(cid) catch {
                 swallowed.note(.ipc_best_effort);
             };

@@ -35,6 +35,13 @@ pub fn connectIp(ip: u32, port: u16) !u64 {
         return mapIpcError(resp.status);
     }
 
+    if (ipc.app_tx_eventfd >= 0) {
+        if (tx_fd >= 0 and tx_fd != ipc.app_tx_eventfd) {
+            _ = std.os.linux.close(tx_fd);
+        }
+        tx_fd = ipc.app_tx_eventfd;
+    }
+
     // 本地资源失败：daemon 侧连接已建立（eventfds 已送达），必须异步回收，
     // 否则会留下永远无法关闭的孤儿连接。热路径禁止 catch unreachable。
     const rollback = struct {
@@ -44,7 +51,7 @@ pub fn connectIp(ip: u32, port: u16) !u64 {
                 worker_epoll.connEpollDelOwner(0, rfd);
                 _ = std.os.linux.close(rfd);
             }
-            if (tfd >= 0) _ = std.os.linux.close(tfd);
+            if (tfd >= 0 and tfd != ipc.app_tx_eventfd) _ = std.os.linux.close(tfd);
         }
     };
 
