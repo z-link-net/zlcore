@@ -15,6 +15,13 @@ pub const std_options: std.Options = .{
 // 避免直接依赖 zlstack-abi（保持 zlcore 作为唯一外部契约面）。
 pub const zabi = @import("zlstack_abi");
 
+/// DNS query engine and explicit transports for applications that select at runtime.
+pub const dns = struct {
+    pub const query = @import("backends/zlstack/dns_query.zig");
+    pub const wire = @import("backends/zlstack/dns_wire.zig");
+    pub const posix = @import("impl/posix/dns_client.zig");
+};
+
 pub const traits = struct {
     // 运行时生命周期管理
     pub const runtime = @import("traits/runtime.zig");

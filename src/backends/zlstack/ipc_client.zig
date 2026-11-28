@@ -144,7 +144,7 @@ var dns_config_supported = std.atomic.Value(bool).init(false);
 var udp_auto_supported = std.atomic.Value(bool).init(false);
 var udp_ownership_prepare_supported = std.atomic.Value(bool).init(false);
 
-fn registerAppOnFd(fd: i32, msg_type: IpcMsgType, pid: i32, worker_count: u32) !RegisterAppResp {
+fn registerAppOnFd(fd: i32, pid: i32, worker_count: u32, deadline_ms: ?u64) !RegisterAppResp {
     const req = RegisterAppReq{
         .pid = pid,
         .worker_count = worker_count,
@@ -157,7 +157,7 @@ fn registerAppOnFd(fd: i32, msg_type: IpcMsgType, pid: i32, worker_count: u32) !
         .min_ring_capacity = 131072,
         .requested_abi_version = 2,
     };
-    return issueIpcCommand(fd, RegisterAppResp, msg_type, req, &ipc.app_rx_eventfd, &ipc.app_tx_eventfd);
+    return issueIpcCommandWithDeadline(fd, RegisterAppResp, .register_app, req, &ipc.app_rx_eventfd, &ipc.app_tx_eventfd, deadline_ms);
 }
 
 pub fn closeIpcConnection() void {
@@ -305,9 +305,16 @@ fn mapRegisteredPool(resp: RegisterAppResp) !RegisteredPoolMapping {
 }
 
 pub fn initRuntime() !void {
+    return initRuntimeWithRegistrationDeadline(null);
+}
+
+/// Bounds the initial registration response wait using CLOCK_MONOTONIC.
+/// A timed-out registration is rolled back before another caller can retry.
+pub fn initRuntimeWithRegistrationDeadline(deadline_ms: ?u64) !void {
     try ensureAtForkRegistered();
     var waited_for_initializer = false;
     while (true) {
+        if (deadline_ms) |deadline| _ = try remainingIpcWaitMs(deadline, monotonicMillis());
         const raw_state = runtime.init_state.load(.acquire);
         switch (@as(runtime.InitState, @enumFromInt(raw_state))) {
             .ready => return,
@@ -389,7 +396,7 @@ pub fn initRuntime() !void {
     const resp = blk: {
         runtime.lockControlMutex("initRuntime.register_app");
         defer runtime.control_mutex.unlock();
-        break :blk registerAppOnFd(ipc.uds_fd, .register_app, std.os.linux.getpid(), @intCast(runtime.g_worker_count)) catch |err| {
+        break :blk registerAppOnFd(ipc.uds_fd, std.os.linux.getpid(), @intCast(runtime.g_worker_count), deadline_ms) catch |err| {
             std.log.err("initRuntime: register app failed: {any}", .{err});
             return err;
         };
@@ -545,12 +552,26 @@ fn pumpIpcOnConn(c: *ipc.IpcConnection, pending: *PendingCommand) !bool {
 }
 
 fn waitForIpcResponse(pending: *PendingCommand) !void {
+    return waitForIpcResponseWithDeadline(pending, null);
+}
+
+fn monotonicMillis() u64 {
+    return @intCast(runtime.monotonicNowMs());
+}
+
+fn remainingIpcWaitMs(deadline_ms: u64, now_ms: u64) !usize {
+    if (deadline_ms <= now_ms) return error.IpcTimeout;
+    return @intCast(@min(deadline_ms - now_ms, 30000));
+}
+
+fn waitForIpcResponseWithDeadline(pending: *PendingCommand, deadline_ms: ?u64) !void {
     var events: [4]std.os.linux.epoll_event = undefined;
     while (!pending.hasResponse()) {
         // Debug builds can spend several seconds creating listeners across all
         // AF_XDP shards. Keep the control socket alive long enough for the
         // synchronous response instead of timing out and closing the UDS.
-        const rc = std.os.linux.syscall4(std.os.linux.SYS.epoll_wait, @intCast(ipc.backend_epoll_fd), @intFromPtr(&events), events.len, 30000);
+        const wait_ms = if (deadline_ms) |deadline| try remainingIpcWaitMs(deadline, monotonicMillis()) else 30000;
+        const rc = std.os.linux.syscall4(std.os.linux.SYS.epoll_wait, @intCast(ipc.backend_epoll_fd), @intFromPtr(&events), events.len, wait_ms);
         const err = std.os.linux.errno(rc);
         if (err == .INTR) continue;
         if (err != .SUCCESS) return error.IpcWaitFailed;
@@ -701,7 +722,12 @@ fn issueAcceptConn(req: AcceptConnReq, rx_fd_out: *i32, tx_fd_out: *i32) !Accept
 }
 
 pub fn issueIpcCommand(fd: i32, comptime Resp: type, msg_type: IpcMsgType, req: anytype, rx_fd_out: ?*i32, tx_fd_out: ?*i32) !Resp {
+    return issueIpcCommandWithDeadline(fd, Resp, msg_type, req, rx_fd_out, tx_fd_out, null);
+}
+
+fn issueIpcCommandWithDeadline(fd: i32, comptime Resp: type, msg_type: IpcMsgType, req: anytype, rx_fd_out: ?*i32, tx_fd_out: ?*i32, deadline_ms: ?u64) !Resp {
     if (!ipc.ipc_connected or !isUdsFd(fd)) return error.NotConnected;
+    if (deadline_ms) |deadline| _ = try remainingIpcWaitMs(deadline, monotonicMillis());
     var pending = PendingCommand{ .expected_type = msg_type };
     // P0-fix: 槽位被占用是"控制面繁忙"，不是"未连接"；错误类型混淆会让
     // 上层把瞬态竞争当断连处理。
@@ -725,7 +751,7 @@ pub fn issueIpcCommand(fd: i32, comptime Resp: type, msg_type: IpcMsgType, req: 
         }
         return err;
     };
-    waitForIpcResponse(&pending) catch |err| {
+    waitForIpcResponseWithDeadline(&pending, deadline_ms) catch |err| {
         // P0-FIX: 不在超时或瞬态错误时关闭 UDS 连接。
         // IpcTimeout = zlstackd 5 秒内未响应（高负载下正常）
         // IpcWaitFailed = epoll_wait 失败（可恢复）
@@ -740,6 +766,12 @@ pub fn issueIpcCommand(fd: i32, comptime Resp: type, msg_type: IpcMsgType, req: 
     var record = pending.takeResponse() orelse return error.MissingResponse;
     defer record.closeFds();
     return decodeCommandResponse(Resp, msg_type, &record, rx_fd_out, tx_fd_out);
+}
+
+test "ipc_client: registration waits within the remaining deadline" {
+    try std.testing.expectError(error.IpcTimeout, remainingIpcWaitMs(100, 100));
+    try std.testing.expectEqual(@as(usize, 1), try remainingIpcWaitMs(100, 99));
+    try std.testing.expectEqual(@as(usize, 30000), try remainingIpcWaitMs(60000, 100));
 }
 
 pub fn testPrepareIpcPump(fd: i32, expected_type: IpcMsgType) void {

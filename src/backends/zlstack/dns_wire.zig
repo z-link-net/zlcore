@@ -126,6 +126,7 @@ const Record = struct {
     class: u16,
     data: usize,
     len: usize,
+    ttl: u32,
 };
 
 fn readRecord(packet: []const u8, cursor: *usize) !Record {
@@ -136,7 +137,7 @@ fn readRecord(packet: []const u8, cursor: *usize) !Record {
     const data = cursor.* + 10;
     if (data > packet.len or len > packet.len - data) return error.InvalidResponse;
     cursor.* = data + len;
-    return .{ .owner = owner, .kind = kind, .class = class, .data = data, .len = len };
+    return .{ .owner = owner, .kind = kind, .class = class, .data = data, .len = len, .ttl = std.mem.readInt(u32, packet[data - 6 ..][0..4], .big) };
 }
 
 /// Parses a response for one A query. Only addresses belonging to the queried
@@ -146,6 +147,7 @@ pub const AResponse = struct {
     addresses: [8][4]u8 = undefined,
     count: usize = 0,
     cname_steps: usize = 0,
+    min_ttl: u32 = std.math.maxInt(u32),
     canonical: [253]u8 = undefined,
     canonical_len: usize = 0,
 };
@@ -207,6 +209,7 @@ fn parseAResponseWithLimit(packet: []const u8, query: []const u8, id: u16, max_l
             if (rr.class != 1 or !std.mem.eql(u8, rr.owner.slice(), current.slice())) continue;
             if (rr.kind == 1) {
                 if (rr.len != 4) return error.InvalidResponse;
+                result.min_ttl = @min(result.min_ttl, rr.ttl);
                 const addr: [4]u8 = packet[rr.data..][0..4].*;
                 var duplicate = false;
                 for (result.addresses[0..result.count]) |existing| {
@@ -218,6 +221,7 @@ fn parseAResponseWithLimit(packet: []const u8, query: []const u8, id: u16, max_l
                     result.count += 1;
                 }
             } else if (rr.kind == 5) {
+                result.min_ttl = @min(result.min_ttl, rr.ttl);
                 var data_pos = rr.data;
                 const target = try readName(packet, &data_pos);
                 if (data_pos != rr.data + rr.len or target.len == 0 or next != null) return error.InvalidResponse;
@@ -248,6 +252,7 @@ pub const AaaaResponse = struct {
     addresses: [8][16]u8 = undefined,
     count: usize = 0,
     cname_steps: usize = 0,
+    min_ttl: u32 = std.math.maxInt(u32),
     canonical: [253]u8 = undefined,
     canonical_len: usize = 0,
 };
@@ -309,6 +314,7 @@ fn parseAaaaResponseWithLimit(packet: []const u8, query: []const u8, id: u16, ma
             if (rr.class != 1 or !std.mem.eql(u8, rr.owner.slice(), current.slice())) continue;
             if (rr.kind == 28) {
                 if (rr.len != 16) return error.InvalidResponse;
+                result.min_ttl = @min(result.min_ttl, rr.ttl);
                 const addr: [16]u8 = packet[rr.data..][0..16].*;
                 var duplicate = false;
                 for (result.addresses[0..result.count]) |existing| {
@@ -320,6 +326,7 @@ fn parseAaaaResponseWithLimit(packet: []const u8, query: []const u8, id: u16, ma
                     result.count += 1;
                 }
             } else if (rr.kind == 5) {
+                result.min_ttl = @min(result.min_ttl, rr.ttl);
                 var data_pos = rr.data;
                 const target = try readName(packet, &data_pos);
                 if (data_pos != rr.data + rr.len or target.len == 0 or next != null) return error.InvalidResponse;

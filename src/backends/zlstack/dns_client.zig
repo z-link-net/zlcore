@@ -18,43 +18,44 @@ pub const Resolver = struct {
     /// Starts a query after obtaining daemon configuration and an exclusive
     /// ephemeral UDP socket. This control-plane setup may perform UDS I/O.
     pub fn start(name: []const u8, timeout_ms: u32) !Resolver {
-        if (timeout_ms == 0 or timeout_ms > 60000) return error.InvalidArgument;
-        const config = try ipc_client.getDnsConfig();
-        if (config.server_count == 0) return error.DnsNotConfigured;
-        var servers: [dns.max_upstreams]dns.Server = undefined;
-        for (config.servers[0..config.server_count], 0..) |server, index| {
-            servers[index] = .{ .ip = std.mem.readInt(u32, &server.ipv4, .big), .port = server.port };
-        }
-        const now = try monotonicMillis();
-        const query = try dns.Query.init(name, .{
-            .servers = servers[0..config.server_count],
-            .timeout_ms = config.timeout_ms,
-            .attempts_per_server = @intCast(config.attempts),
-            .deadline_ms = now +| timeout_ms,
-        });
-        const sock_res = try udp.udpOpenAuto();
-        return .{ .query = query, .socket = sock_res.handle, .local_port = sock_res.port };
+        return startWithType(name, timeout_ms, .a);
     }
 
     /// Starts an AAAA query after obtaining daemon configuration and an exclusive
     /// ephemeral UDP socket. This control-plane setup may perform UDS I/O.
     pub fn startAaaa(name: []const u8, timeout_ms: u32) !Resolver {
+        return startWithType(name, timeout_ms, .aaaa);
+    }
+
+    fn startWithType(name: []const u8, timeout_ms: u32, qtype: dns.QueryType) !Resolver {
         if (timeout_ms == 0 or timeout_ms > 60000) return error.InvalidArgument;
+        return startUntil(name, qtype, (try monotonicMillis()) +| timeout_ms);
+    }
+
+    /// Uses a caller-supplied CLOCK_MONOTONIC deadline for related queries.
+    pub fn startUntil(name: []const u8, qtype: dns.QueryType, deadline_ms: u64) !Resolver {
+        try ipc_client.initRuntimeWithRegistrationDeadline(deadline_ms);
         const config = try ipc_client.getDnsConfig();
+        try checkDeadline(deadline_ms);
         if (config.server_count == 0) return error.DnsNotConfigured;
         var servers: [dns.max_upstreams]dns.Server = undefined;
         for (config.servers[0..config.server_count], 0..) |server, index| {
             servers[index] = .{ .ip = std.mem.readInt(u32, &server.ipv4, .big), .port = server.port };
         }
-        const now = try monotonicMillis();
-        const query = try dns.Query.initAaaa(name, .{
+        const query = try dns.Query.initWithType(name, .{
             .servers = servers[0..config.server_count],
             .timeout_ms = config.timeout_ms,
             .attempts_per_server = @intCast(config.attempts),
-            .deadline_ms = now +| timeout_ms,
-        });
+            .deadline_ms = deadline_ms,
+        }, qtype);
+        try checkDeadline(deadline_ms);
         const sock_res = try udp.udpOpenAuto();
-        return .{ .query = query, .socket = sock_res.handle, .local_port = sock_res.port };
+        var resolver: Resolver = .{ .query = query, .socket = sock_res.handle, .local_port = sock_res.port };
+        errdefer resolver.close() catch |err| {
+            std.log.warn("DNS setup cleanup failed: {s}", .{@errorName(err)});
+        };
+        try checkDeadline(deadline_ms);
+        return resolver;
     }
 
     /// Advances at most one send or receive; never waits for network data.
@@ -146,6 +147,10 @@ pub const Resolver = struct {
         }
     }
 };
+
+fn checkDeadline(deadline_ms: u64) !void {
+    if (try monotonicMillis() >= deadline_ms) return error.Timeout;
+}
 
 fn monotonicMillis() !u64 {
     var ts: std.os.linux.timespec = undefined;

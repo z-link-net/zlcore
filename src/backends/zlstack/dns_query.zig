@@ -10,12 +10,36 @@ pub const max_addresses = 8;
 pub const max_total_transmissions = (max_cname_depth + 1) * max_upstreams * max_attempts_per_upstream;
 pub const max_name_len = 253;
 
-pub const Server = struct { ip: u32, port: u16 = 53 };
+pub const Server = struct {
+    ip: u32 = 0,
+    port: u16 = 53,
+    ip6: ?[16]u8 = null,
+};
 pub const Datagram = struct {
     len: usize,
-    source_ip: u32,
+    source_ip: u32 = 0,
     source_port: u16,
+    source_ip6: ?[16]u8 = null,
+
+    fn matches(self: Datagram, server: Server) bool {
+        if (self.source_port != server.port) return false;
+        if (server.ip6) |expected| {
+            const source = self.source_ip6 orelse return false;
+            return std.mem.eql(u8, &source, &expected);
+        }
+        return self.source_ip6 == null and self.source_ip == server.ip;
+    }
 };
+
+test "dns: a reply must match the configured family, address and port" {
+    const ip6 = [16]u8{ 0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    var received: Datagram = .{ .len = 12, .source_ip6 = ip6, .source_port = 53 };
+    try std.testing.expect(received.matches(.{ .ip6 = ip6 }));
+    try std.testing.expect(!received.matches(.{}));
+    try std.testing.expect(!received.matches(.{ .ip6 = ip6, .port = 5353 }));
+    received.source_ip6.?[15] = 2;
+    try std.testing.expect(!received.matches(.{ .ip6 = ip6 }));
+}
 
 /// Callbacks must not block. recv returns WouldBlock when no datagram is ready.
 pub const Transport = struct {
@@ -87,6 +111,7 @@ pub const Query = struct {
     visited_lens: [max_cname_depth + 1]usize = undefined,
     visited_count: usize = 0,
     cname_depth: usize = 0,
+    min_ttl: u32 = std.math.maxInt(u32),
     server_index: usize = 0,
     attempt_index: u8 = 0,
     total_transmissions: usize = 0,
@@ -126,17 +151,18 @@ pub const Query = struct {
         if (config.timeout_ms < 100 or config.timeout_ms > 5000) return error.InvalidConfiguration;
         if (config.attempts_per_server == 0 or config.attempts_per_server > max_attempts_per_upstream) return error.InvalidConfiguration;
         if (config.deadline_ms == 0) return error.InvalidConfiguration;
-        const normalized = normalizeName(name) catch return error.InvalidName;
-
-        var query: Query = .{
-            .server_count = config.servers.len,
-            .timeout_ms = config.timeout_ms,
-            .attempts_per_server = config.attempts_per_server,
-            .deadline_ms = config.deadline_ms,
-            .id = id,
-            .qtype = qtype,
-        };
+        var query = try initStream(name, qtype, config.deadline_ms, id);
+        query.server_count = config.servers.len;
+        query.timeout_ms = config.timeout_ms;
+        query.attempts_per_server = config.attempts_per_server;
         @memcpy(query.config_servers[0..config.servers.len], config.servers);
+        return query;
+    }
+
+    /// Initializes the shared DNS response state for a single-stream transport.
+    pub fn initStream(name: []const u8, qtype: QueryType, deadline_ms: u64, id: u16) !Query {
+        const normalized = normalizeName(name) catch return error.InvalidName;
+        var query: Query = .{ .deadline_ms = deadline_ms, .id = id, .qtype = qtype };
         @memcpy(query.question[0..normalized.len], normalized);
         query.question_len = normalized.len;
         @memcpy(query.visited[0][0..normalized.len], normalized);
@@ -199,9 +225,10 @@ pub const Query = struct {
         };
         if (datagram.len > packet.len) return error.InvalidTransportResult;
         const expected = self.config_servers[self.server_index];
-        if (datagram.source_ip != expected.ip or datagram.source_port != expected.port) return .pending;
+        if (!datagram.matches(expected)) return .pending;
 
         var cname_steps: usize = 0;
+        var ttl: u32 = 0;
         var canonical_slice: []const u8 = "";
         var addr_count: usize = 0;
 
@@ -234,6 +261,7 @@ pub const Query = struct {
                 }
             };
             cname_steps = parsed.cname_steps;
+            ttl = parsed.min_ttl;
             addr_count = parsed.count;
             if (addr_count != 0) {
                 self.result.count = addr_count;
@@ -269,6 +297,7 @@ pub const Query = struct {
                 }
             };
             cname_steps = parsed.cname_steps;
+            ttl = parsed.min_ttl;
             addr_count = parsed.count;
             if (addr_count != 0) {
                 self.result6.count = addr_count;
@@ -282,6 +311,7 @@ pub const Query = struct {
             return .complete;
         }
         self.cname_depth += cname_steps;
+        self.min_ttl = @min(self.min_ttl, ttl);
         if (addr_count != 0) {
             self.state = .succeeded;
             return .complete;
@@ -390,7 +420,7 @@ pub const Query = struct {
                     },
                 };
                 self.phase = .tcp_sending;
-                return self.pollTcpSend(transport);
+                return .pending;
             },
             .tcp_sending => {
                 return self.pollTcpSend(transport);
@@ -402,7 +432,7 @@ pub const Query = struct {
     }
 
     fn pollTcpSend(self: *Query, transport: Transport) !Progress {
-        while (self.tcp_send_offset < self.tcp_send_total) {
+        if (self.tcp_send_offset < self.tcp_send_total) {
             const n = transport.tcpSend(self.tcp_buf[self.tcp_send_offset..self.tcp_send_total]) catch |err| switch (err) {
                 error.WouldBlock => return .pending,
                 else => {
@@ -417,8 +447,9 @@ pub const Query = struct {
                     return .pending;
                 },
             };
-            if (n == 0) return .pending;
+            if (n > self.tcp_send_total - self.tcp_send_offset) return error.InvalidTransportResult;
             self.tcp_send_offset += n;
+            if (self.tcp_send_offset < self.tcp_send_total) return .pending;
         }
         self.phase = .tcp_receiving;
         self.tcp_prefix_bytes = 0;
@@ -428,7 +459,7 @@ pub const Query = struct {
     }
 
     fn pollTcpRecv(self: *Query, transport: Transport) !Progress {
-        while (self.tcp_prefix_bytes < 2) {
+        if (self.tcp_prefix_bytes < 2) {
             const n = transport.tcpRecv(self.tcp_buf[self.tcp_prefix_bytes..2]) catch |err| switch (err) {
                 error.WouldBlock => return .pending,
                 else => {
@@ -454,7 +485,9 @@ pub const Query = struct {
                 self.started = false;
                 return .pending;
             }
+            if (n > 2 - self.tcp_prefix_bytes) return error.InvalidTransportResult;
             self.tcp_prefix_bytes += n;
+            return .pending;
         }
 
         if (self.tcp_expected_len == 0) {
@@ -472,7 +505,7 @@ pub const Query = struct {
             }
         }
 
-        while (self.tcp_recv_offset < self.tcp_expected_len) {
+        if (self.tcp_recv_offset < self.tcp_expected_len) {
             const n = transport.tcpRecv(self.tcp_buf[self.tcp_recv_offset..self.tcp_expected_len]) catch |err| switch (err) {
                 error.WouldBlock => return .pending,
                 else => {
@@ -498,20 +531,23 @@ pub const Query = struct {
                 self.started = false;
                 return .pending;
             }
+            if (n > self.tcp_expected_len - self.tcp_recv_offset) return error.InvalidTransportResult;
             self.tcp_recv_offset += n;
+            if (self.tcp_recv_offset < self.tcp_expected_len) return .pending;
         }
 
-        return self.handleTcpResponse(transport, self.tcp_buf[0..self.tcp_expected_len]);
+        defer transport.tcpClose();
+        return self.acceptStreamResponse(self.tcp_buf[0..self.tcp_expected_len]);
     }
 
-    fn handleTcpResponse(self: *Query, transport: Transport, packet: []const u8) !Progress {
+    pub fn acceptStreamResponse(self: *Query, packet: []const u8) !Progress {
         var cname_steps: usize = 0;
+        var ttl: u32 = 0;
         var canonical_slice: []const u8 = "";
         var addr_count: usize = 0;
 
         if (self.qtype == .a) {
             const parsed = wire.parseAResponseTcp(packet, self.question[0..self.question_len], self.id) catch |err| {
-                transport.tcpClose();
                 switch (err) {
                     error.Truncated => {
                         self.state = .failed;
@@ -552,6 +588,7 @@ pub const Query = struct {
                 }
             };
             cname_steps = parsed.cname_steps;
+            ttl = parsed.min_ttl;
             addr_count = parsed.count;
             if (addr_count != 0) {
                 self.result.count = addr_count;
@@ -560,7 +597,6 @@ pub const Query = struct {
             if (parsed.canonical_len > 0) canonical_slice = parsed.canonical[0..parsed.canonical_len];
         } else {
             const parsed = wire.parseAaaaResponseTcp(packet, self.question[0..self.question_len], self.id) catch |err| {
-                transport.tcpClose();
                 switch (err) {
                     error.Truncated => {
                         self.state = .failed;
@@ -601,6 +637,7 @@ pub const Query = struct {
                 }
             };
             cname_steps = parsed.cname_steps;
+            ttl = parsed.min_ttl;
             addr_count = parsed.count;
             if (addr_count != 0) {
                 self.result6.count = addr_count;
@@ -610,30 +647,26 @@ pub const Query = struct {
         }
 
         if (self.cname_depth > max_cname_depth or cname_steps > max_cname_depth - self.cname_depth) {
-            transport.tcpClose();
             self.state = .failed;
             return .complete;
         }
         self.cname_depth += cname_steps;
+        self.min_ttl = @min(self.min_ttl, ttl);
         if (addr_count != 0) {
-            transport.tcpClose();
             self.state = .succeeded;
             return .complete;
         }
         if (canonical_slice.len == 0 or self.visited_count >= self.visited.len) {
-            transport.tcpClose();
             self.state = .failed;
             return .complete;
         }
         const canonical = canonical_slice;
         for (self.visited_lens[0..self.visited_count], 0..) |len, index| {
             if (std.ascii.eqlIgnoreCase(self.visited[index][0..len], canonical)) {
-                transport.tcpClose();
                 self.state = .failed;
                 return .complete;
             }
         }
-        transport.tcpClose();
         @memcpy(self.question[0..canonical.len], canonical);
         self.question_len = canonical.len;
         @memcpy(self.visited[self.visited_count][0..canonical.len], canonical);
@@ -682,8 +715,10 @@ const Mock = struct {
     tcp_enabled: bool = false,
     tcp_connect_calls: usize = 0,
     tcp_connected: bool = false,
+    tcp_send_limit: usize = std.math.maxInt(usize),
     tcp_sent_bytes: usize = 0,
     tcp_response: ?[]const u8 = null,
+    tcp_recv_limit: usize = std.math.maxInt(usize),
     tcp_response_offset: usize = 0,
     tcp_closed: bool = false,
     tcp_connect_fail: bool = false,
@@ -715,8 +750,9 @@ const Mock = struct {
 
     fn tcpSend(raw: *anyopaque, bytes: []const u8) anyerror!usize {
         const self: *Mock = @ptrCast(@alignCast(raw));
-        self.tcp_sent_bytes += bytes.len;
-        return bytes.len;
+        const accepted = @min(bytes.len, self.tcp_send_limit);
+        self.tcp_sent_bytes += accepted;
+        return accepted;
     }
 
     fn tcpRecv(raw: *anyopaque, out: []u8) anyerror!usize {
@@ -724,7 +760,7 @@ const Mock = struct {
         const resp = self.tcp_response orelse return error.WouldBlock;
         if (self.tcp_response_offset >= resp.len) return error.WouldBlock;
         const available = resp.len - self.tcp_response_offset;
-        const to_copy = @min(out.len, available);
+        const to_copy = @min(out.len, available, self.tcp_recv_limit);
         @memcpy(out[0..to_copy], resp[self.tcp_response_offset .. self.tcp_response_offset + to_copy]);
         self.tcp_response_offset += to_copy;
         return to_copy;
@@ -1038,22 +1074,29 @@ test "dns: UDP truncated response triggers TCP fallback and resolves A" {
     // Poll 2: UDP recv (truncated) -> switches to TCP fallback
     try std.testing.expectEqual(Progress.pending, try query.poll(mock.transport(), 2));
     try std.testing.expectEqual(Phase.tcp_connecting, query.phase);
-    // Poll 3: TCP connect & send
+    // Connect, send, read the prefix, then read the answer.
     try std.testing.expectEqual(Progress.pending, try query.poll(mock.transport(), 3));
     try std.testing.expect(mock.tcp_connected);
+    try std.testing.expectEqual(@as(usize, 0), mock.tcp_sent_bytes);
+    try std.testing.expectEqual(Progress.pending, try query.poll(mock.transport(), 4));
     try std.testing.expect(mock.tcp_sent_bytes > 0);
-    // Poll 4: TCP recv & complete
-    try std.testing.expectEqual(Progress.complete, try query.poll(mock.transport(), 4));
+    try std.testing.expectEqual(Progress.pending, try query.poll(mock.transport(), 5));
+    try std.testing.expectEqual(Progress.complete, try query.poll(mock.transport(), 6));
     try std.testing.expectEqual(State.succeeded, query.state);
     try std.testing.expect(mock.tcp_closed);
     try std.testing.expectEqual(@as(usize, 1), query.result.count);
     try std.testing.expectEqualSlices(u8, &.{ 192, 0, 2, 55 }, &query.result.addresses[0]);
 }
 
-test "dns: UDP truncated response triggers TCP fallback and resolves AAAA" {
+test "dns: TCP fallback reassembles partial writes and AAAA response reads" {
     const servers = [_]Server{.{ .ip = 0x01020304 }};
     var query = try Query.initWithIdAndType("example.com", .{ .servers = &servers, .timeout_ms = 100, .deadline_ms = 500 }, 56, .aaaa);
-    var mock: Mock = .{ .source = servers[0], .tcp_enabled = true };
+    var mock: Mock = .{
+        .source = servers[0],
+        .tcp_enabled = true,
+        .tcp_send_limit = 7,
+        .tcp_recv_limit = 1,
+    };
 
     var udp_resp: [wire.max_message_len]u8 = undefined;
     const n = try wire.encodeAaaaQuery(&udp_resp, "example.com", 56);
@@ -1082,7 +1125,11 @@ test "dns: UDP truncated response triggers TCP fallback and resolves AAAA" {
     _ = try query.poll(mock.transport(), 1);
     _ = try query.poll(mock.transport(), 2);
     _ = try query.poll(mock.transport(), 3);
-    try std.testing.expectEqual(Progress.complete, try query.poll(mock.transport(), 4));
+    try std.testing.expectEqual(Progress.pending, try query.poll(mock.transport(), 4));
+    try std.testing.expectEqual(@as(usize, 7), mock.tcp_sent_bytes);
+    for (5..100) |now| {
+        if (try query.poll(mock.transport(), now) == .complete) break;
+    }
     try std.testing.expectEqual(State.succeeded, query.state);
     try std.testing.expect(mock.tcp_closed);
     try std.testing.expectEqual(@as(usize, 1), query.result6.count);
@@ -1127,5 +1174,22 @@ test "dns: TCP fallback cancellation cleans up connection" {
     query.cancel();
     try std.testing.expectEqual(State.cancelled, query.state);
     try std.testing.expectEqual(Progress.complete, try query.poll(mock.transport(), 4));
+    try std.testing.expect(mock.tcp_closed);
+}
+
+test "dns: TCP connect and send use separate deadline checks" {
+    const servers = [_]Server{.{ .ip = 1 }};
+    var query = try Query.initWithId("example.com", .{ .servers = &servers, .deadline_ms = 4 }, 59);
+    var mock: Mock = .{ .source = servers[0], .tcp_enabled = true };
+    var response: [wire.max_message_len]u8 = undefined;
+    const n = try wire.encodeAQuery(&response, "example.com", 59);
+    response[2] = 0x83;
+    response[3] = 0x80;
+    mock.response = response[0..n];
+    for (1..4) |now| try std.testing.expectEqual(Progress.pending, try query.poll(mock.transport(), now));
+    try std.testing.expect(mock.tcp_connected);
+    try std.testing.expectEqual(Progress.complete, try query.poll(mock.transport(), 4));
+    try std.testing.expectEqual(State.timed_out, query.state);
+    try std.testing.expectEqual(@as(usize, 0), mock.tcp_sent_bytes);
     try std.testing.expect(mock.tcp_closed);
 }
