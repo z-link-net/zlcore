@@ -184,13 +184,17 @@ const RxConsumer = struct {
     wake_mask: u128 = 0,
     recent_conns: [64]u64 = [_]u64{0} ** 64,
     recent_count: usize = 0,
+    control_retry: bool = false,
 
     fn consume(self: *@This(), desc: ShmDescriptor) bool {
         if (desc.len == 0 and (desc.flags & (ShmDescriptor.FLAG_CONNECTED | ShmDescriptor.FLAG_SEND_READY) != 0)) {
             const event_type: EventType = if (desc.flags & ShmDescriptor.FLAG_CONNECTED != 0) .connected else .send_ready;
             const target_worker = conn.eventQueueProjection(desc.conn_id);
-            enqueueLocalEventNoWake(target_worker, .{ .typ = event_type, .conn_id = desc.conn_id }) catch {
-                swallowed.note(.event_enqueue);
+            enqueueLocalEventNoWakeWithAllocator(target_worker, .{ .typ = event_type, .conn_id = desc.conn_id }, self.event_allocator) catch {
+                // Leave the descriptor at the head of this shard until the
+                // event owns it. Later events cannot overtake it.
+                self.control_retry = true;
+                return false;
             };
             self.noteWake(target_worker);
             return true;
@@ -271,7 +275,17 @@ const RxConsumer = struct {
 };
 
 fn drainRxRingForWorkerWithAllocators(caller_worker_id: ?u16, rx_allocator: std.mem.Allocator, event_allocator: std.mem.Allocator) usize {
-    if (@as(runtime.InitState, @enumFromInt(runtime.init_state.load(.acquire))) != .ready) return 0;
+    return drainRxRingDetailed(caller_worker_id, rx_allocator, event_allocator).consumed;
+}
+
+pub const RxDrain = struct { consumed: usize = 0, control_retry: bool = false };
+
+pub fn drainRxForWait(worker_id: u16) RxDrain {
+    return drainRxRingDetailed(worker_id, std.heap.c_allocator, std.heap.c_allocator);
+}
+
+fn drainRxRingDetailed(caller_worker_id: ?u16, rx_allocator: std.mem.Allocator, event_allocator: std.mem.Allocator) RxDrain {
+    if (@as(runtime.InitState, @enumFromInt(runtime.init_state.load(.acquire))) != .ready) return .{};
     var consumer = RxConsumer{ .caller_worker_id = caller_worker_id, .rx_allocator = rx_allocator, .event_allocator = event_allocator };
     var count: usize = 0;
     while (true) {
@@ -286,7 +300,7 @@ fn drainRxRingForWorkerWithAllocators(caller_worker_id: ?u16, rx_allocator: std.
         consumer.wake_mask = 0;
         consumer.recent_count = 0;
     }
-    return count;
+    return .{ .consumed = count, .control_retry = consumer.control_retry };
 }
 
 test "event_queue: RX queue OOM preserves prefix and rejects later descriptors" {
@@ -457,4 +471,49 @@ test "event_queue: local event queue round-trips FIFO and resets cursor after fu
     try testing.expectEqual(@as(u64, 97003), e3.conn_id.?);
     _ = conn.takePendingRxError(actual);
     while (dequeueLocalEvent(w) != null) {}
+}
+
+test "event_queue: SHM control edges retain the ring suffix and retry in order" {
+    const testing = std.testing;
+    var path_buffer: [96]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, "/dev/shm/zlcore_control_edge_retry_{d}", .{std.os.linux.getpid()});
+    var pool = try zabi.shm_pool.ShmPool.createOrOpen(path, 8, 64, 16, true);
+    defer {
+        pool.unlink();
+        pool.close();
+    }
+    const saved_header = shm.g_pool_header;
+    const saved_ring = shm.g_rx_ring;
+    const saved_state = runtime.init_state.load(.acquire);
+    defer {
+        shm.g_pool_header = saved_header;
+        shm.g_rx_ring = saved_ring;
+        runtime.init_state.store(saved_state, .release);
+    }
+    shm.g_pool_header = pool.header;
+    shm.g_rx_ring = pool.rx_ring.ptr;
+    runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
+    worker_epoll.initTestWorkers();
+
+    const id: u64 = 0xAABB;
+    const worker = conn.eventQueueProjection(id);
+    const actual = runtime.getActualWorkerId(worker);
+    const ws = &worker_epoll.g_worker_states[actual % worker_epoll.g_worker_states.len];
+    defer ws.event_queue.deinit(std.heap.c_allocator);
+    for ([_]u32{ ShmDescriptor.FLAG_CONNECTED, ShmDescriptor.FLAG_SEND_READY }) |flag| {
+        try testing.expect(pool.rxPushShard(0, .{ .conn_id = id, .buf_index = 0, .offset = 0, .len = 0, .flags = flag }));
+    }
+    var failing = testing.FailingAllocator.init(std.heap.c_allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+    const blocked = drainRxRingDetailed(worker, std.heap.c_allocator, failing.allocator());
+    try testing.expectEqual(@as(usize, 0), blocked.consumed);
+    try testing.expect(blocked.control_retry);
+    try testing.expect(shm.rxRingHasPending());
+    try testing.expect(dequeueLocalEvent(worker) == null);
+    const retried = drainRxForWait(worker);
+    try testing.expectEqual(@as(usize, 2), retried.consumed);
+    try testing.expect(!retried.control_retry);
+    try testing.expectEqual(EventType.connected, (dequeueLocalEvent(worker) orelse return error.ExpectedConnected).typ);
+    try testing.expectEqual(EventType.send_ready, (dequeueLocalEvent(worker) orelse return error.ExpectedSendReady).typ);
+    try testing.expect(dequeueLocalEvent(worker) == null);
+    try testing.expect(!shm.rxRingHasPending());
 }

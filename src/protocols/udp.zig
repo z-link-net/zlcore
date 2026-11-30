@@ -164,15 +164,61 @@ test "udp: posix transmit batch sends the successful prefix" {
     const received = try recv(receiver, &buffer);
     try testing.expectEqualStrings("one", buffer[0..received.n]);
 
-    // POSIX's current UDP API creates AF_INET sockets and carries only an IPv4
-    // address in udpSendTo. IPv6 therefore stops the prefix without attempting
-    // the following IPv4 datagram or treating the handle as another socket type.
+    // This legacy destination type has no IPv6 address. Stop at that
+    // descriptor without submitting the valid suffix.
     const ipv6_then_ipv4 = [_]Datagram{
         .{ .data = "v6", .len = 2, .dst_addr = .{ .family = .ipv6, .ip = 0, .port = dst.port } },
         .{ .data = "after-v6", .len = 8, .dst_addr = dst },
     };
     try testing.expectEqual(@as(usize, 0), sendTransmitBatch(sender, &ipv6_then_ipv4));
     try testing.expectError(error.WouldBlock, recv(receiver, &buffer));
+
+    const oversized = try testing.allocator.alloc(u8, 65536);
+    defer testing.allocator.free(oversized);
+    @memset(oversized, 0);
+    const kernel_prefix = [_]Datagram{
+        .{ .data = "first", .len = 5, .dst_addr = dst },
+        .{ .data = oversized, .len = oversized.len, .dst_addr = dst },
+        .{ .data = "last", .len = 4, .dst_addr = dst },
+    };
+    try testing.expectEqual(@as(usize, 1), sendTransmitBatch(sender, &kernel_prefix));
+    const first = try recv(receiver, &buffer);
+    try testing.expectEqualStrings("first", buffer[0..first.n]);
+    try testing.expectError(error.WouldBlock, recv(receiver, &buffer));
+    try testing.expectEqual(@as(usize, 1), sendTransmitBatch(sender, kernel_prefix[2..]));
+    const last = try recv(receiver, &buffer);
+    try testing.expectEqualStrings("last", buffer[0..last.n]);
+}
+
+test "udp: posix batch submits IPv6 and IPv4 together on a dual stack socket" {
+    if (comptime build_options.enable_zlstack) return error.SkipZigTest;
+    const testing = std.testing;
+    const linux = std.os.linux;
+    const receiver = try open(0);
+    defer close(receiver) catch unreachable; // unreachable-proof: receiver is a live test socket
+    const sender = try open(0);
+    defer close(sender) catch unreachable; // unreachable-proof: sender is a live test socket
+    const fd = socket_traits.HandleCodec.decodePosixFd(receiver).?;
+    var addr: std.posix.sockaddr.in6 = undefined;
+    var addr_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in6);
+    const rc = linux.getsockname(fd, @ptrCast(&addr), &addr_len);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    if (addr.family != std.posix.AF.INET6) return error.SkipZigTest;
+    const Destination = struct { family: enum { ipv4, ipv6 }, ip: u32 = 0, ip6: [16]u8 = @splat(0), port: u16 };
+    const Datagram = struct { data: []const u8, len: usize, dst_addr: Destination };
+    const port = std.mem.bigToNative(u16, addr.port);
+    var loopback: [16]u8 = @splat(0);
+    loopback[15] = 1;
+    const batch = [_]Datagram{
+        .{ .data = "v6", .len = 2, .dst_addr = .{ .family = .ipv6, .ip6 = loopback, .port = port } },
+        .{ .data = "v4", .len = 2, .dst_addr = .{ .family = .ipv4, .ip = 0x7f000001, .port = port } },
+    };
+    try testing.expectEqual(@as(usize, 2), sendTransmitBatch(sender, &batch));
+    for (batch) |dgram| {
+        var buffer: [8]u8 = undefined;
+        const received = try recv(receiver, &buffer);
+        try testing.expectEqualStrings(dgram.data, buffer[0..received.n]);
+    }
 }
 
 pub inline fn allocTxBuffer() ?[]u8 {

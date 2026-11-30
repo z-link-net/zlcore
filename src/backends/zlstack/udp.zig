@@ -121,6 +121,24 @@ fn releaseSock(sock: *UdpSocket) void {
     }
 }
 
+/// IPC is detached and no callers are using the socket table.
+pub fn closeQuiescedSockets() void {
+    for (&g_udp_cache) |*entry| {
+        entry.handle.store(0, .monotonic);
+        entry.sock.store(0, .monotonic);
+    }
+    var entries = udp_sockets.valueIterator();
+    while (entries.next()) |entry| {
+        const socket = entry.*;
+        const rx = socket.rx_eventfd;
+        const tx = socket.tx_eventfd.load(.monotonic);
+        if (rx >= 0 and rx != ipc.app_rx_eventfd and rx != ipc.app_tx_eventfd) _ = std.os.linux.close(rx);
+        if (tx >= 0 and tx != rx and tx != ipc.app_rx_eventfd and tx != ipc.app_tx_eventfd) _ = std.os.linux.close(tx);
+        releaseSock(socket);
+    }
+    udp_sockets.clearAndFree();
+}
+
 /// 回滚 daemon 侧 listener：本地承载失败时不能留下孤儿端口。
 /// 调用方需持有 control_mutex（udpOpen 已持有）。
 fn rollbackDaemonListener(listener_id: u64) void {
@@ -996,9 +1014,24 @@ test "udp: retained socket operations reject after close" {
             var buf: [16]u8 = undefined;
             var batch: [1]@import("../../traits/socket.zig").UdpDatagramView = undefined;
             switch (self.mode) {
-                0 => { _ = udpRecv(self.handle, &buf) catch |err| { self.rejected = err == error.ConnectionClosed; return; }; },
-                1 => { _ = recvZc(self.handle) catch |err| { self.rejected = err == error.ConnectionClosed; return; }; },
-                2 => { _ = recvUdpZc(self.handle) catch |err| { self.rejected = err == error.ConnectionClosed; return; }; },
+                0 => {
+                    _ = udpRecv(self.handle, &buf) catch |err| {
+                        self.rejected = err == error.ConnectionClosed;
+                        return;
+                    };
+                },
+                1 => {
+                    _ = recvZc(self.handle) catch |err| {
+                        self.rejected = err == error.ConnectionClosed;
+                        return;
+                    };
+                },
+                2 => {
+                    _ = recvUdpZc(self.handle) catch |err| {
+                        self.rejected = err == error.ConnectionClosed;
+                        return;
+                    };
+                },
                 3 => self.rejected = recvUdpBatchZc(self.handle, &batch) == 0,
                 else => {
                     const Destination = struct { family: enum { ipv4, ipv6 }, ip: u32, port: u16 };

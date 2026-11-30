@@ -5,6 +5,7 @@ const shm = @import("shm.zig");
 const stats = @import("stats.zig");
 const runtime = @import("runtime.zig");
 const conn = @import("conn.zig");
+const udp = @import("udp.zig");
 const worker_epoll = @import("worker_epoll.zig");
 const event_queue = @import("event_queue.zig");
 const pending_rx = @import("pending_rx.zig");
@@ -13,6 +14,10 @@ const socket_traits = @import("../../traits/socket.zig");
 const Mutex = @import("../../utils/mutex.zig").Mutex;
 const swallowed = @import("../../utils/swallowed.zig");
 const builtin = @import("builtin");
+
+const LocalMapping = []align(std.heap.page_size_min) u8;
+var registered_pool_memory: ?LocalMapping = null;
+var umem_memory: [shm.MAX_AF_XDP_QUEUES]?LocalMapping = @splat(null);
 
 var g_atfork_registered: std.atomic.Value(bool) = .init(false);
 
@@ -27,6 +32,8 @@ fn atforkParent() callconv(.c) void {
 fn atforkChild() callconv(.c) void {
     runtime.control_mutex.unlock();
     shm.clearUmemMaps();
+    registered_pool_memory = null;
+    umem_memory = @splat(null);
 }
 
 pub fn ensureAtForkRegistered() !void {
@@ -170,6 +177,10 @@ pub fn closeIpcConnectionGracefully() void {
 
 const CloseCause = enum { lost, graceful };
 var ipc_close_mutex = Mutex{};
+// The primary descriptors can still be in a concurrent wait set on
+// disconnect. The quiesced SDK teardown is their final owner.
+var retired_primary_epoll: i32 = -1;
+var retired_primary_queue: i32 = -1;
 
 fn markIpcClosed(cause: CloseCause) bool {
     // Publish the terminal state before closing fds, so a poller awakened by
@@ -209,6 +220,8 @@ fn closeIpcConnectionWithCause(cause: CloseCause) void {
             _ = std.os.linux.close(c.queue_eventfd);
         }
     }
+    if (ipc.backend_epoll_fd >= 0) retired_primary_epoll = ipc.backend_epoll_fd;
+    if (ipc.queue_eventfd >= 0) retired_primary_queue = ipc.queue_eventfd;
     ipc.uds_fd = -1;
     ipc.backend_epoll_fd = -1;
     ipc.queue_eventfd = -1;
@@ -224,10 +237,7 @@ fn closeIpcConnectionWithCause(cause: CloseCause) void {
     }
 }
 
-fn rollbackPreReadyInit() void {
-    // initRuntime publishes .ready only after every fallible initialization
-    // step. No worker may use these globals while the state is .initing, so
-    // this rollback can release the partially constructed worker state.
+fn releaseWorkerEpolls() void {
     for (&worker_epoll.g_worker_states) |*ws| {
         if (ws.epoll_fd >= 0) _ = std.os.linux.close(ws.epoll_fd);
         if (ws.queue_eventfd >= 0) _ = std.os.linux.close(ws.queue_eventfd);
@@ -237,6 +247,49 @@ fn rollbackPreReadyInit() void {
         ws.event_queue = .empty;
         ws.event_head = 0;
     }
+}
+
+/// Only the SDK calls this after every poll and other IPC caller is quiesced.
+/// Live caller-owned loans keep the local mappings until process exit.
+pub fn destroyQuiescedRuntime(release_mappings: bool) void {
+    if (runtime.isReady()) _ = shm.shmDrainLocalMagazine();
+    closeIpcConnectionGracefully();
+    ipc_close_mutex.lock();
+    defer ipc_close_mutex.unlock();
+
+    conn.closeQuiescedSockets();
+    udp.closeQuiescedSockets();
+    releaseWorkerEpolls();
+    const app_rx = ipc.app_rx_eventfd;
+    const app_tx = ipc.app_tx_eventfd;
+    if (app_rx >= 0) _ = std.os.linux.close(app_rx);
+    if (app_tx >= 0 and app_tx != app_rx) _ = std.os.linux.close(app_tx);
+    if (retired_primary_epoll >= 0) _ = std.os.linux.close(retired_primary_epoll);
+    if (retired_primary_queue >= 0) _ = std.os.linux.close(retired_primary_queue);
+    ipc.app_rx_eventfd = -1;
+    ipc.app_tx_eventfd = -1;
+    retired_primary_epoll = -1;
+    retired_primary_queue = -1;
+
+    if (!release_mappings) return;
+    clearPoolPointers();
+    for (&umem_memory) |*mapping| {
+        if (mapping.*) |memory| std.posix.munmap(memory);
+        mapping.* = null;
+    }
+    if (registered_pool_memory) |memory| std.posix.munmap(memory);
+    registered_pool_memory = null;
+}
+
+fn clearPoolPointers() void {
+    const empty: shm.ShmContext = .{};
+    empty.syncToGlobals();
+    shm.default_context = .{};
+}
+
+fn rollbackPreReadyInit() void {
+    // No worker may use these globals before runtime publishes .ready.
+    releaseWorkerEpolls();
 
     for (ipc.ipc_connections[0..ipc.ipc_connection_count]) |*c| {
         if (c.uds_fd >= 0 and c.uds_fd != ipc.uds_fd) _ = std.os.linux.close(c.uds_fd);
@@ -414,6 +467,10 @@ pub fn initRuntimeWithRegistrationDeadline(deadline_ms: ?u64) !void {
     worker_epoll.registerAppRxEventfdInWorkerEpolls();
 
     const mapped = try mapRegisteredPool(resp);
+    errdefer {
+        clearPoolPointers();
+        std.posix.munmap(mapped.memory);
+    }
     const reg = mapped.regions;
     const header: *shm.ShmPoolHeader = @ptrCast(@alignCast(mapped.memory.ptr));
     const base_addr = @intFromPtr(mapped.memory.ptr);
@@ -459,6 +516,7 @@ pub fn initRuntimeWithRegistrationDeadline(deadline_ms: ?u64) !void {
             return err;
         };
     }
+    registered_pool_memory = mapped.memory;
     runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
     // Task 5.1: 记录协商后的控制环 ABI 信息，便于运维诊断容量是否匹配预期
     if (shm.g_control_shm != null) {
@@ -885,6 +943,7 @@ pub fn enableZeroCopyTxLocked() !void {
         try std.posix.madvise(mmap_ptr.ptr, mmap_ptr.len, std.os.linux.MADV.DONTFORK);
         try ensureAtForkRegistered();
 
+        umem_memory[q] = mmap_ptr;
         shm.g_umem_maps[q] = @ptrCast(mmap_ptr.ptr);
         if (q == 0) {
             shm.g_umem_map = @ptrCast(mmap_ptr.ptr);
@@ -1255,6 +1314,16 @@ inline fn installShmAcceptedConn(conn_id: u64, queue_id: u16) bool {
 }
 
 pub fn acceptBatch(listener_id: u64, max_count: usize, out_conns: []u64) !usize {
+    return acceptBatchImpl(listener_id, max_count, out_conns, true);
+}
+
+/// The Poller deadline covers readiness waiting, so its SHM path cannot
+/// enter a synchronous UDS accept when a wake hint has no queued connection.
+pub fn acceptBatchLocal(listener_id: u64, max_count: usize, out_conns: []u64) !usize {
+    return acceptBatchImpl(listener_id, max_count, out_conns, false);
+}
+
+fn acceptBatchImpl(listener_id: u64, max_count: usize, out_conns: []u64, allow_ipc: bool) !usize {
     accept_batch_mutex.lock();
     defer accept_batch_mutex.unlock();
 
@@ -1307,6 +1376,7 @@ pub fn acceptBatch(listener_id: u64, max_count: usize, out_conns: []u64) !usize 
         }
     }
 
+    if (!allow_ipc) return 0;
     const req = AcceptBatchReq{ .listener_id = listener_id, .max_count = want };
     var record = try issueAcceptBatch(req);
     defer record.closeFds();
@@ -1762,7 +1832,6 @@ fn decodePreparedUdpOwnership(record: *ipc.IpcRecord, expected_count: u32) !zabi
 pub fn supportsUdpAuto() bool {
     return udp_auto_supported.load(.acquire);
 }
-
 
 test "ipc_client: automatic UDP bind does not probe an older daemon" {
     const old_state = runtime.init_state.load(.acquire);

@@ -3,6 +3,7 @@ const zabi = @import("zlstack_abi");
 const Mutex = @import("../../utils/mutex.zig").Mutex;
 const runtime = @import("runtime.zig");
 const worker_epoll = @import("worker_epoll.zig");
+const ipc = @import("ipc.zig");
 const shm = @import("shm.zig");
 const stats = @import("stats.zig");
 
@@ -157,6 +158,32 @@ fn connPoolPut(c: *Connection) void {
     @atomicStore(u64, &c.conn_id, 0, .release);
     c.free_next = g_conn_pool_head;
     g_conn_pool_head = c;
+}
+
+/// The peer is responsible for reclaiming the SHM pool after IPC detaches.
+/// Retain the connection objects because other threads may hold cache pointers.
+pub fn closeQuiescedSockets() void {
+    for (&conn_shards) |*shard| {
+        var entries = shard.map.valueIterator();
+        while (entries.next()) |entry| {
+            const c = entry.*;
+            const rx = c.rx_eventfd;
+            const tx = c.tx_eventfd;
+            if (rx >= 0 and rx != ipc.app_rx_eventfd and rx != ipc.app_tx_eventfd) _ = std.os.linux.close(rx);
+            if (tx >= 0 and tx != rx and tx != ipc.app_rx_eventfd and tx != ipc.app_tx_eventfd) _ = std.os.linux.close(tx);
+            c.rx_eventfd = -1;
+            c.tx_eventfd = -1;
+            c.setState(.closed);
+            c.partial_desc = null;
+            c.rx_descs.deinit(std.heap.c_allocator);
+            c.rx_descs = .empty;
+            c.rx_head = 0;
+            connPoolPut(c);
+        }
+        shard.map.clearAndFree();
+        shard.pending_rx_errors.store(0, .monotonic);
+    }
+    pending_rx_errors.store(0, .monotonic);
 }
 
 /// 分配连接对象：优先从池取（保留 rx_descs 容量零 malloc），池空则堆分配。
@@ -503,7 +530,6 @@ test "P1-3: eventQueueProjection app-token hashing stays in worker range" {
     // 普通 handle 走 decodeShard 分支：结果同样落在 worker 区间。
     try testing.expect(eventQueueProjection(7) < 4);
 }
-
 
 test "conn: pooled connection resets ownership and worker state" {
     const original = try allocConn();

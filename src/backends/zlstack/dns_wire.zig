@@ -415,9 +415,9 @@ test "dns: CNAME chain and response status" {
     packet[3] = 0x80;
     packet[7] = 2;
     const rr = [_]u8{
-        0xc0, 0x0c, 0, 5, 0, 1, 0, 0, 0, 1, 0, 8,
-        5, 'a', 'l', 'i', 'a', 's', 0xc0, 0x0c,
-        0xc0, @as(u8, @intCast(n + 12)), 0, 1, 0, 1, 0, 0, 0, 1, 0, 4, 203, 0, 113, 5,
+        0xc0, 0x0c, 0,   5,   0,   1,   0,    0,    0,    1,                         0,   8,
+        5,    'a',  'l', 'i', 'a', 's', 0xc0, 0x0c, 0xc0, @as(u8, @intCast(n + 12)), 0,   1,
+        0,    1,    0,   0,   0,   1,   0,    4,    203,  0,                         113, 5,
     };
     @memcpy(packet[n..][0..rr.len], &rr);
     const result = try parseAResponse(packet[0 .. n + rr.len], "example.com", 7);
@@ -431,7 +431,6 @@ test "dns: CNAME chain and response status" {
     packet[2] = 0x83;
     try std.testing.expectError(error.Truncated, parseAResponse(packet[0..n], "example.com", 7));
 }
-
 
 test "dns: truncated response must match the question" {
     var packet: [max_message_len]u8 = undefined;
@@ -472,8 +471,9 @@ test "dns: parse matching AAAA response and reject unrelated records" {
     packet[7] = 1;
     const ip6_expected = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88 };
     const rr = [_]u8{
-        0xc0, 0x0c, 0, 28, 0, 1, 0, 0, 0, 60, 0, 16,
-        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88,
+        0xc0, 0x0c, 0,    28,   0, 1, 0, 0, 0, 60, 0, 16,
+        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0,  0, 0,
+        0,    0,    0,    0x88,
     };
     @memcpy(packet[n..][0..rr.len], &rr);
     const response = try parseAaaaResponse(packet[0 .. n + rr.len], "Example.COM.", 99);
@@ -507,8 +507,9 @@ test "dns: TCP parser accepts responses and respects TCP message limit" {
     packet[7] = 1;
     const ip6 = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99 };
     const rr6 = [_]u8{
-        0xc0, 0x0c, 0, 28, 0, 1, 0, 0, 0, 60, 0, 16,
-        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99,
+        0xc0, 0x0c, 0,    28,   0, 1, 0, 0, 0, 60, 0, 16,
+        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0,  0, 0,
+        0,    0,    0,    0x99,
     };
     @memcpy(packet[n6..][0..rr6.len], &rr6);
     const resp6 = try parseAaaaResponseTcp(packet[0 .. n6 + rr6.len], "example.com", 124);

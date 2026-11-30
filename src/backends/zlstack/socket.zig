@@ -155,6 +155,7 @@ pub const getStateById = conn.getStateById;
 
 // Polling (poll)
 pub const waitOn = poll.waitOn;
+pub const waitOnReady = poll.waitOnReady;
 pub const driveOnce = poll.driveOnce;
 pub const driveAndPublish = poll.driveAndPublish;
 pub const driveAndPublishOn = poll.driveAndPublishOn;

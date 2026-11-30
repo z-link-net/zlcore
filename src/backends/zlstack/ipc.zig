@@ -476,7 +476,6 @@ test "ipc: empty and short responses close SCM_RIGHTS descriptors" {
         const fd_status = std.os.linux.errno(std.os.linux.fcntl(candidate, std.os.linux.F.GETFD, 0));
         if (fd_status == .BADF) candidate_open = false;
         try std.testing.expectEqual(std.os.linux.E.BADF, fd_status);
-
     }
 }
 
@@ -531,6 +530,5 @@ test "ipc: unexpected credentials do not leak following SCM_RIGHTS" {
         const fd_status = std.os.linux.errno(std.os.linux.fcntl(candidate, std.os.linux.F.GETFD, 0));
         if (fd_status == .BADF) candidate_open = false;
         try std.testing.expectEqual(std.os.linux.E.BADF, fd_status);
-
     }
 }

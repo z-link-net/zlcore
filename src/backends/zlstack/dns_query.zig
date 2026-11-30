@@ -243,8 +243,14 @@ pub const Query = struct {
                         self.state = .truncated;
                         return .complete;
                     },
-                    error.NameNotFound => { self.state = .name_not_found; return .complete; },
-                    error.NoData => { self.state = .no_data; return .complete; },
+                    error.NameNotFound => {
+                        self.state = .name_not_found;
+                        return .complete;
+                    },
+                    error.NoData => {
+                        self.state = .no_data;
+                        return .complete;
+                    },
                     error.ServerFailure => {
                         self.rotateServer();
                         if (self.server_index >= self.server_count) {
@@ -279,8 +285,14 @@ pub const Query = struct {
                         self.state = .truncated;
                         return .complete;
                     },
-                    error.NameNotFound => { self.state = .name_not_found; return .complete; },
-                    error.NoData => { self.state = .no_data; return .complete; },
+                    error.NameNotFound => {
+                        self.state = .name_not_found;
+                        return .complete;
+                    },
+                    error.NoData => {
+                        self.state = .no_data;
+                        return .complete;
+                    },
                     error.ServerFailure => {
                         self.rotateServer();
                         if (self.server_index >= self.server_count) {
@@ -876,7 +888,6 @@ test "dns: oversized UDP response is ignored before a valid reply" {
     try std.testing.expectEqual(State.succeeded, query.state);
 }
 
-
 test "dns: send failure advances to the next upstream" {
     const servers = [_]Server{ .{ .ip = 1 }, .{ .ip = 2 } };
     var query = try Query.initWithId("example.com", .{ .servers = &servers, .timeout_ms = 100, .deadline_ms = 500 }, 12);
@@ -907,7 +918,6 @@ test "dns: response from wrong source is ignored" {
     try std.testing.expectEqual(Progress.complete, try query.poll(mock.transport(), 3));
     try std.testing.expectEqual(State.succeeded, query.state);
 }
-
 
 test "dns: CNAME follow-up works with one attempt per name" {
     const servers = [_]Server{.{ .ip = 0x01020304 }};
@@ -992,9 +1002,9 @@ test "dns: a multi-record CNAME chain cannot exceed the remaining depth" {
     response[3] = 0x80;
     response[7] = 3;
     const records = [_]u8{
-        0xc0, 0x0c, 0, 5, 0, 1, 0, 0, 0, 1, 0, 4, 1, 'x', 0xc0, 0x0c,
-        0xc0, @intCast(n + 12), 0, 5, 0, 1, 0, 0, 0, 1, 0, 4, 1, 'y', 0xc0, 0x0c,
-        0xc0, @intCast(n + 28), 0, 1, 0, 1, 0, 0, 0, 1, 0, 4, 192, 0, 2, 4,
+        0xc0, 0x0c,             0, 5, 0, 1, 0, 0, 0, 1, 0, 4, 1,   'x', 0xc0, 0x0c,
+        0xc0, @intCast(n + 12), 0, 5, 0, 1, 0, 0, 0, 1, 0, 4, 1,   'y', 0xc0, 0x0c,
+        0xc0, @intCast(n + 28), 0, 1, 0, 1, 0, 0, 0, 1, 0, 4, 192, 0,   2,    4,
     };
     @memcpy(response[n..][0..records.len], &records);
     const parsed = try wire.parseAResponse(response[0 .. n + records.len], "example.com", 46);
@@ -1029,8 +1039,9 @@ test "dns: AAAA query succeeds with IPv6 address" {
     response[7] = 1;
     const ip6_expected = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88 };
     const records = [_]u8{
-        0xc0, 0x0c, 0, 28, 0, 1, 0, 0, 0, 1, 0, 16,
-        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88,
+        0xc0, 0x0c, 0,    28,   0, 1, 0, 0, 0, 1, 0, 16,
+        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0,
+        0,    0,    0,    0x88,
     };
     @memcpy(response[n..][0..records.len], &records);
     var mock: Mock = .{ .source = servers[0] };
@@ -1112,8 +1123,9 @@ test "dns: TCP fallback reassembles partial writes and AAAA response reads" {
     tcp_dns_msg[7] = 1;
     const ip6 = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x56 };
     const rr = [_]u8{
-        0xc0, 0x0c, 0, 28, 0, 1, 0, 0, 0, 60, 0, 16,
-        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x56,
+        0xc0, 0x0c, 0,    28,   0, 1, 0, 0, 0, 60, 0, 16,
+        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0,  0, 0,
+        0,    0,    0,    0x56,
     };
     @memcpy(tcp_dns_msg[m..][0..rr.len], &rr);
     const tcp_msg_len = m + rr.len;

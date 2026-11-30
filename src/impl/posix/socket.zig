@@ -1259,6 +1259,73 @@ pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8)
     return rc;
 }
 
+/// Return the committed datagram prefix. The caller owns the unaccepted suffix.
+pub fn sendTransmitBatch(handle: UdpHandle, dgrams: anytype) usize {
+    if (dgrams.len == 1 and dgrams[0].dst_addr.family == .ipv4) {
+        const dgram = dgrams[0];
+        if (dgram.len > dgram.data.len) return 0;
+        const dst = dgram.dst_addr;
+        const n = udpSendTo(handle, std.mem.nativeToBig(u32, dst.ip), dst.port, dgram.data[0..dgram.len]) catch return 0;
+        return @intFromBool(n == dgram.len);
+    }
+    const linux = std.os.linux;
+    const fd = HandleCodec.decodePosixFd(handle) orelse return 0;
+    const capacity = 64;
+    const Address = extern union { v4: std.posix.sockaddr.in, v6: std.posix.sockaddr.in6 };
+    var addresses: [capacity]Address = undefined;
+    var iovs: [capacity]std.posix.iovec = undefined;
+    var messages: [capacity]linux.mmsghdr = undefined;
+    var sent: usize = 0;
+    while (sent < dgrams.len) {
+        const batch = dgrams[sent..][0..@min(capacity, dgrams.len - sent)];
+        var prepared: usize = 0;
+        for (batch, 0..) |dgram, i| {
+            if (dgram.len > dgram.data.len) break;
+            const dst = dgram.dst_addr;
+            const namelen: std.posix.socklen_t = if (dst.family == .ipv4) blk: {
+                addresses[i] = .{ .v4 = .{
+                    .family = std.posix.AF.INET,
+                    .port = std.mem.nativeToBig(u16, dst.port),
+                    .addr = std.mem.nativeToBig(u32, dst.ip),
+                    .zero = @splat(0),
+                } };
+                break :blk @sizeOf(std.posix.sockaddr.in);
+            } else blk: {
+                if (!@hasField(@TypeOf(dst), "ip6")) break;
+                if (dst.family != .ipv6) break;
+                addresses[i] = .{ .v6 = .{
+                    .family = std.posix.AF.INET6,
+                    .port = std.mem.nativeToBig(u16, dst.port),
+                    .flowinfo = 0,
+                    .addr = dst.ip6,
+                    .scope_id = 0,
+                } };
+                break :blk @sizeOf(std.posix.sockaddr.in6);
+            };
+            iovs[i] = .{ .base = @constCast(dgram.data.ptr), .len = dgram.len };
+            messages[i] = .{
+                .hdr = .{
+                    .name = @ptrCast(&addresses[i]),
+                    .namelen = namelen,
+                    .iov = @ptrCast(&iovs[i]),
+                    .iovlen = 1,
+                    .control = null,
+                    .controllen = 0,
+                    .flags = 0,
+                },
+                .len = 0,
+            };
+            prepared += 1;
+        }
+        if (prepared == 0) break;
+        const result = linux.sendmmsg(fd, &messages, @intCast(prepared), linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL);
+        if (linux.errno(result) != .SUCCESS) break;
+        sent += result;
+        if (result < batch.len) break;
+    }
+    return sent;
+}
+
 pub fn udpSendTo6(handle: UdpHandle, dst_ip6: [16]u8, dst_port: u16, buf: []const u8) !usize {
     const fd = HandleCodec.decodePosixFd(handle) orelse return error.BadFd;
     var addr6 = std.posix.sockaddr.in6{

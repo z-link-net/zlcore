@@ -30,6 +30,15 @@ inline fn hasControlPlaneWork() bool {
 }
 
 pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
+    return waitOnImpl(worker_id, timeout_ms, false);
+}
+
+/// A multiplexing caller has already observed kernel readiness for this worker.
+pub fn waitOnReady(worker_id: u16) !usize {
+    return waitOnImpl(worker_id, 0, true);
+}
+
+fn waitOnImpl(worker_id: u16, timeout_ms: i32, kernel_ready: bool) !usize {
     try ipc_client.initRuntime();
     // P0-PERF: 准备等待或出队前，排空所有延迟聚合的 TX eventfd 通知
     transfer.flushPendingTxNotify();
@@ -46,8 +55,11 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     // P0-PERF: 快速路径 1：优先从共享内存 RX 环批量拉取就绪事件（最大化批处理吞吐量，0 系统调用）
     // 传入当前 worker_id，对自己属下的连接 0 次唤醒系统调用，外部 worker 批量去重唤醒
     var fast_drained: usize = 0;
+    var control_retry = false;
     if (shm.rxRingHasPending()) {
-        fast_drained = event_queue.drainRxRingForWorker(worker_id);
+        const drained = event_queue.drainRxForWait(worker_id);
+        fast_drained = drained.consumed;
+        control_retry = drained.control_retry;
     }
     if (shm.udpWorkerSubRingHasPending(worker_id)) {
         fast_drained += 1;
@@ -83,7 +95,7 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     }
 
     const should_syscall = blk: {
-        if (timeout_ms != 0) break :blk true;
+        if (timeout_ms != 0 or kernel_ready) break :blk true;
         if (!is_steady_state) {
             ws.busy_empty_streak = 0;
             ws.busy_skip_quota = 0;
@@ -121,14 +133,15 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
         const my_udp_has_pending = shm.udpWorkerSubRingHasPending(worker_id);
         const rx_pending = shm.rxRingHasPending();
         if (cur_local > 0 or rx_pending or my_udp_has_pending) {
-            const drained = if (rx_pending) event_queue.drainRxRingForWorker(worker_id) else 0;
+            const drained: event_queue.RxDrain = if (rx_pending) event_queue.drainRxForWait(worker_id) else .{};
+            control_retry = control_retry or drained.control_retry;
             close_queue.flushPendingCloses();
             const after_local = if (ws.event_queue.items.len > ws.event_head) ws.event_queue.items.len - ws.event_head else 0;
-            if (drained > 0 or after_local > 0 or my_udp_has_pending) {
+            if (drained.consumed > 0 or after_local > 0 or my_udp_has_pending) {
                 // 真正拿到了属于当前 Worker 的数据或事件，取消睡眠标记并返回就绪数量
                 sleeping_marked = false;
                 shm.clearAppSleeping();
-                return if (drained > 0) drained else if (after_local > 0) after_local else 1;
+                return if (drained.consumed > 0) drained.consumed else if (after_local > 0) after_local else 1;
             }
             // 环上可能为其它 Worker 属下的未分配帧或空闲差值，当前 Worker 未取到任何事件，继续进入 epoll_wait 睡眠
         }
@@ -151,12 +164,14 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
             _ = std.os.linux.clock_gettime(.MONOTONIC, &ts_start);
             poll_start = @as(u64, @intCast(ts_start.sec)) * 1_000_000_000 + @as(u64, @intCast(ts_start.nsec));
         }
+        // The retained descriptor may have no further producer notification.
+        const wait_ms = if (control_retry and (timeout_ms < 0 or timeout_ms > 1)) @as(i32, 1) else timeout_ms;
         const rc = std.os.linux.syscall4(
             std.os.linux.SYS.epoll_wait,
             @intCast(epoll_fd),
             @intFromPtr(&ws.events),
             ws.events.len,
-            @as(usize, @bitCast(@as(isize, timeout_ms))),
+            @as(usize, @bitCast(@as(isize, wait_ms))),
         );
         if (sleeping_marked) {
             shm.clearAppSleeping();
