@@ -19,6 +19,8 @@ const quarantined: u64 = @as(u64, 1) << 63;
 pub const UdpLeaseContext = struct {
     slots: [count]std.atomic.Value(u64) = [_]std.atomic.Value(u64){std.atomic.Value(u64).init(0)} ** count,
     ownership_generations: [count]std.atomic.Value(u64) = [_]std.atomic.Value(u64){std.atomic.Value(u64).init(0)} ** count,
+    /// SHM dependency handle; isolated lease tables can point at their own pool.
+    shm_ctx: *shm.ShmContext = &shm.default_context,
 };
 
 pub var default_lease_context: UdpLeaseContext = .{};
@@ -28,15 +30,15 @@ fn noteQuarantine(slot: u32) void {
     if (previous & 1023 == 0) std.log.warn("UDP RX slot {} quarantined after conflicting ownership (sampled 1/1024)", .{slot});
 }
 
-pub fn claim(slot: u32) !*anyopaque {
-    return claimWithGeneration(slot, null);
+pub fn claimIn(ctx: *UdpLeaseContext, slot: u32) !*anyopaque {
+    return claimWithGenerationIn(ctx, slot, null);
 }
 
-pub fn claimWithGeneration(slot: u32, maybe_generation: ?u62) !*anyopaque {
+pub fn claimWithGenerationIn(ctx: *UdpLeaseContext, slot: u32, maybe_generation: ?u62) !*anyopaque {
     if (comptime @bitSizeOf(usize) < 64) return error.UnsupportedUdpLease;
     if (slot >= count) return error.UnsupportedUdpLease;
 
-    if (shm.default_context.udp_ownership_table) |table| {
+    if (ctx.shm_ctx.udp_ownership_table) |table| {
         if (maybe_generation) |gen| {
             const cell = table.cell(slot) catch return error.InvalidUdpDescriptor;
             cell.claim(gen) catch return error.UdpLeaseBusy;
@@ -46,7 +48,7 @@ pub fn claimWithGeneration(slot: u32, maybe_generation: ?u62) !*anyopaque {
     }
 
     errdefer {
-        if (shm.default_context.udp_ownership_table) |table| {
+        if (ctx.shm_ctx.udp_ownership_table) |table| {
             if (maybe_generation) |gen| {
                 if (table.cell(slot)) |cell| {
                     cell.unclaim(gen) catch |err| {
@@ -57,7 +59,7 @@ pub fn claimWithGeneration(slot: u32, maybe_generation: ?u62) !*anyopaque {
         }
     }
 
-    const entry = &default_lease_context.slots[slot];
+    const entry = &ctx.slots[slot];
     var previous = entry.load(.acquire);
     while (true) {
         if (previous & quarantined != 0) return error.UdpLeaseBusy;
@@ -79,7 +81,7 @@ pub fn claimWithGeneration(slot: u32, maybe_generation: ?u62) !*anyopaque {
             previous = actual;
         } else {
             if (maybe_generation) |gen| {
-                default_lease_context.ownership_generations[slot].store(gen, .release);
+                ctx.ownership_generations[slot].store(gen, .release);
             }
             return @ptrFromInt(@as(usize, @intCast(tagged | ((generation + 1) << 32) | slot)));
         }
@@ -88,14 +90,14 @@ pub fn claimWithGeneration(slot: u32, maybe_generation: ?u62) !*anyopaque {
 
 // Internal copy/cleanup operations reserve the slot until it is returned.
 // Unlike public leases, these reservations never escape the current call.
-pub fn reserve(slot: u32) !void {
-    return reserveWithGeneration(slot, null);
+pub fn reserveIn(ctx: *UdpLeaseContext, slot: u32) !void {
+    return reserveWithGenerationIn(ctx, slot, null);
 }
 
-pub fn reserveWithGeneration(slot: u32, maybe_generation: ?u62) !void {
+pub fn reserveWithGenerationIn(ctx: *UdpLeaseContext, slot: u32, maybe_generation: ?u62) !void {
     if (slot >= count) return error.UnsupportedUdpLease;
 
-    if (shm.default_context.udp_ownership_table) |table| {
+    if (ctx.shm_ctx.udp_ownership_table) |table| {
         if (maybe_generation) |gen| {
             const cell = table.cell(slot) catch return error.InvalidUdpDescriptor;
             cell.claim(gen) catch return error.UdpLeaseBusy;
@@ -105,7 +107,7 @@ pub fn reserveWithGeneration(slot: u32, maybe_generation: ?u62) !void {
     }
 
     errdefer {
-        if (shm.default_context.udp_ownership_table) |table| {
+        if (ctx.shm_ctx.udp_ownership_table) |table| {
             if (maybe_generation) |gen| {
                 if (table.cell(slot)) |cell| {
                     cell.unclaim(gen) catch |err| {
@@ -116,7 +118,7 @@ pub fn reserveWithGeneration(slot: u32, maybe_generation: ?u62) !void {
         }
     }
 
-    const entry = &default_lease_context.slots[slot];
+    const entry = &ctx.slots[slot];
     var previous = entry.load(.acquire);
     while (true) {
         if (previous & quarantined != 0) return error.UdpLeaseBusy;
@@ -135,40 +137,40 @@ pub fn reserveWithGeneration(slot: u32, maybe_generation: ?u62) !void {
             previous = actual;
         } else {
             if (maybe_generation) |gen| {
-                default_lease_context.ownership_generations[slot].store(gen, .release);
+                ctx.ownership_generations[slot].store(gen, .release);
             }
             return;
         }
     }
 }
 
-pub fn releaseReserved(slot: u32) !void {
-    return releaseReservedImpl(slot, false);
+pub fn releaseReservedIn(ctx: *UdpLeaseContext, slot: u32) !void {
+    return releaseReservedImpl(ctx, slot, false);
 }
 
 // Port cleanup retains the descriptor under the ring lock on release failure.
-pub fn releaseReservedRetained(slot: u32) !void {
-    return releaseReservedImpl(slot, true);
+pub fn releaseReservedRetainedIn(ctx: *UdpLeaseContext, slot: u32) !void {
+    return releaseReservedImpl(ctx, slot, true);
 }
 
 /// A slot must stop being claimable under its previous sidecar generation
 /// before it can be returned to the shared pool.
 /// Failure leaves physical ownership with this process; after a crash between
 /// these steps the slot requires separate quiescent recovery.
-fn releaseOwnershipBeforeBuffer(slot: u32) !void {
-    const generation = default_lease_context.ownership_generations[slot].load(.acquire);
-    if (shm.default_context.udp_ownership_table) |table| {
+fn releaseOwnershipBeforeBuffer(ctx: *UdpLeaseContext, slot: u32) !void {
+    const generation = ctx.ownership_generations[slot].load(.acquire);
+    if (ctx.shm_ctx.udp_ownership_table) |table| {
         if (generation == 0) return error.InvalidUdpDescriptor;
         const cell = table.cell(slot) catch return error.InvalidUdpDescriptor;
         cell.release(@intCast(generation)) catch return error.UdpLeaseBusy;
-        default_lease_context.ownership_generations[slot].store(0, .release);
+        ctx.ownership_generations[slot].store(0, .release);
     } else if (generation != 0) {
         return error.MissingUdpOwnership;
     }
 }
 
-fn releaseReservedImpl(slot: u32, descriptor_retained: bool) !void {
-    const entry = &default_lease_context.slots[slot];
+fn releaseReservedImpl(ctx: *UdpLeaseContext, slot: u32, descriptor_retained: bool) !void {
+    const entry = &ctx.slots[slot];
     var state = entry.load(.acquire);
     while (true) {
         std.debug.assert(state & 3 == reserved);
@@ -177,11 +179,11 @@ fn releaseReservedImpl(slot: u32, descriptor_retained: bool) !void {
             state = actual;
         } else {
             if (state & quarantined != 0) return error.UdpLeaseBusy;
-            try releaseOwnershipBeforeBuffer(slot);
+            try releaseOwnershipBeforeBuffer(ctx, slot);
             // If a tracked release fails after the sidecar became idle, the
             // slot stays unavailable; reusing its old descriptor is unsafe.
-            shm.shmReleaseBufferDirectChecked(slot) catch |err| {
-                if (descriptor_retained and shm.default_context.udp_ownership_table == null) entry.store(state & ~@as(u64, 3), .release);
+            ctx.shm_ctx.releaseBufferDirectChecked(slot) catch |err| {
+                if (descriptor_retained and ctx.shm_ctx.udp_ownership_table == null) entry.store(state & ~@as(u64, 3), .release);
                 return err;
             };
             entry.store(state & ~@as(u64, 3), .release);
@@ -191,24 +193,24 @@ fn releaseReservedImpl(slot: u32, descriptor_retained: bool) !void {
 }
 
 // Tests explicitly discard their injected corrupt descriptor before recovery.
-pub fn testOnlyUnquarantine(slot: u32) void {
+pub fn testOnlyUnquarantineIn(ctx: *UdpLeaseContext, slot: u32) void {
     if (!@import("builtin").is_test) @compileError("test-only recovery");
-    const state = default_lease_context.slots[slot].load(.acquire);
+    const state = ctx.slots[slot].load(.acquire);
     std.debug.assert(state & quarantined != 0 and state & 3 == releasing);
-    default_lease_context.slots[slot].store(state & ~(quarantined | @as(u64, 3)), .release);
+    ctx.slots[slot].store(state & ~(quarantined | @as(u64, 3)), .release);
 }
 
 pub fn isTagged(handle: *anyopaque) bool {
     return (@as(u64, @intFromPtr(handle)) & tagged) != 0;
 }
 
-pub fn release(handle: *anyopaque) void {
+pub fn releaseIn(ctx: *UdpLeaseContext, handle: *anyopaque) void {
     const value: u64 = @intFromPtr(handle);
     const slot: u32 = @truncate(value);
     if (slot >= count) return;
     const generation = (value & ~tagged) >> 32;
     if (generation == 0 or generation > max_generation) return;
-    const entry = &default_lease_context.slots[slot];
+    const entry = &ctx.slots[slot];
     var expected = (generation << 2) | active;
     while (true) {
         const next = (expected & ~@as(u64, 3)) | releasing;
@@ -217,18 +219,54 @@ pub fn release(handle: *anyopaque) void {
             expected = actual;
         } else {
             if (expected & quarantined != 0) return;
-            releaseOwnershipBeforeBuffer(slot) catch return;
-            shm.shmReleaseBufferDirectChecked(slot) catch return; // retain releasing on failure
+            releaseOwnershipBeforeBuffer(ctx, slot) catch return;
+            ctx.shm_ctx.releaseBufferDirectChecked(slot) catch return; // retain releasing on failure
             entry.store(generation << 2, .release);
             return;
         }
     }
 }
 
-pub fn testOnlyReset(slot: u32) void {
+pub fn testOnlyResetIn(ctx: *UdpLeaseContext, slot: u32) void {
     if (!@import("builtin").is_test) @compileError("test-only reset");
-    default_lease_context.slots[slot].store(0, .release);
-    default_lease_context.ownership_generations[slot].store(0, .release);
+    ctx.slots[slot].store(0, .release);
+    ctx.ownership_generations[slot].store(0, .release);
+}
+
+pub fn claim(slot: u32) !*anyopaque {
+    return claimIn(&default_lease_context, slot);
+}
+
+pub fn claimWithGeneration(slot: u32, maybe_generation: ?u62) !*anyopaque {
+    return claimWithGenerationIn(&default_lease_context, slot, maybe_generation);
+}
+
+pub fn reserve(slot: u32) !void {
+    return reserveIn(&default_lease_context, slot);
+}
+
+pub fn reserveWithGeneration(slot: u32, maybe_generation: ?u62) !void {
+    return reserveWithGenerationIn(&default_lease_context, slot, maybe_generation);
+}
+
+pub fn releaseReserved(slot: u32) !void {
+    return releaseReservedIn(&default_lease_context, slot);
+}
+
+pub fn releaseReservedRetained(slot: u32) !void {
+    return releaseReservedRetainedIn(&default_lease_context, slot);
+}
+
+pub fn release(handle: *anyopaque) void {
+    return releaseIn(&default_lease_context, handle);
+}
+
+pub fn testOnlyUnquarantine(slot: u32) void {
+    return testOnlyUnquarantineIn(&default_lease_context, slot);
+}
+
+pub fn testOnlyReset(slot: u32) void {
+    return testOnlyResetIn(&default_lease_context, slot);
 }
 
 test "udp lease: release in progress is transient, not quarantined" {

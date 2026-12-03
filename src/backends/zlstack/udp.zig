@@ -6,6 +6,7 @@ const conn = @import("conn.zig");
 const runtime = @import("runtime.zig");
 const ipc = @import("ipc.zig");
 const ipc_client = @import("ipc_client.zig");
+const udp_lease = @import("udp_lease.zig");
 const transfer = @import("transfer.zig");
 const stats = @import("stats.zig");
 const swallowed = @import("../../utils/swallowed.zig");
@@ -88,6 +89,12 @@ pub const UdpTableContext = struct {
     // exact same handle while its close can still be pending.
     recently_closed: [65536]UdpHandle = @splat(0),
     cache: [UDP_CACHE_SIZE]UdpCacheEntry = [_]UdpCacheEntry{.{}} ** UDP_CACHE_SIZE,
+    /// Dependency handles for an isolated UDP table instance.
+    shm_ctx: *shm.ShmContext = &shm.default_context,
+    ipc_ctx: *ipc.IpcContext = &ipc.default_ipc,
+    runtime_ctx: *runtime.RuntimeContext = &runtime.default_runtime,
+    lease_ctx: *udp_lease.UdpLeaseContext = &udp_lease.default_lease_context,
+    conn_ctx: *conn.ConnTableContext = &conn.default_conn_table,
 };
 
 pub var default_udp_table: UdpTableContext = .{};
@@ -101,11 +108,11 @@ pub inline fn udpCacheIdx(handle: u64) usize {
 }
 
 /// Acquire the map reference while holding the lock so close cannot free it.
-pub fn acquireSock(handle: UdpHandle) ?*UdpSocket {
+pub fn acquireSockIn(table: *UdpTableContext, handle: UdpHandle) ?*UdpSocket {
     if (handle == 0) return null;
-    default_udp_table.mutex.lock();
-    defer default_udp_table.mutex.unlock();
-    const sock = default_udp_table.sockets.get(handle) orelse return null;
+    table.mutex.lock();
+    defer table.mutex.unlock();
+    const sock = table.sockets.get(handle) orelse return null;
     if (sockState(sock) == .closed) return null;
     _ = sock.refs.fetchAdd(1, .monotonic);
     return sock;
@@ -118,28 +125,32 @@ pub fn releaseSock(sock: *UdpSocket) void {
 }
 
 /// IPC is detached and no callers are using the socket table.
-pub fn closeQuiescedSockets() void {
-    for (&default_udp_table.cache) |*entry| {
+pub fn closeQuiescedSocketsIn(table: *UdpTableContext) void {
+    for (&table.cache) |*entry| {
         entry.handle.store(0, .monotonic);
         entry.sock.store(0, .monotonic);
     }
-    var entries = default_udp_table.sockets.valueIterator();
+    var entries = table.sockets.valueIterator();
     while (entries.next()) |entry| {
         const socket = entry.*;
         const rx = socket.rx_eventfd;
         const tx = socket.tx_eventfd.load(.monotonic);
-        if (rx >= 0 and rx != ipc.default_ipc.app_rx_eventfd and rx != ipc.default_ipc.app_tx_eventfd) _ = std.os.linux.close(rx);
-        if (tx >= 0 and tx != rx and tx != ipc.default_ipc.app_rx_eventfd and tx != ipc.default_ipc.app_tx_eventfd) _ = std.os.linux.close(tx);
+        if (rx >= 0 and rx != table.ipc_ctx.app_rx_eventfd and rx != table.ipc_ctx.app_tx_eventfd) _ = std.os.linux.close(rx);
+        if (tx >= 0 and tx != rx and tx != table.ipc_ctx.app_rx_eventfd and tx != table.ipc_ctx.app_tx_eventfd) _ = std.os.linux.close(tx);
         releaseSock(socket);
     }
-    default_udp_table.sockets.clearAndFree();
+    table.sockets.clearAndFree();
+}
+
+pub fn closeQuiescedSockets() void {
+    closeQuiescedSocketsIn(&default_udp_table);
 }
 
 /// 回滚 daemon 侧 listener：本地承载失败时不能留下孤儿端口。
 /// 调用方需持有 control_mutex（udpOpen 已持有）。
-fn rollbackDaemonListener(listener_id: u64) void {
+fn rollbackDaemonListener(ipc_ctx: *ipc.IpcContext, listener_id: u64) void {
     const req = zabi.ipc.CloseConnReq{ .conn_id = listener_id };
-    _ = ipc_client.issueIpcCommand(ipc.default_ipc.uds_fd, zabi.ipc.CloseConnResp, .close_conn, req, null, null) catch {
+    _ = ipc_client.issueIpcCommand(ipc_ctx.uds_fd, zabi.ipc.CloseConnResp, .close_conn, req, null, null) catch {
         // 回滚失败会留下 daemon 侧孤儿端口，必须留痕。
         swallowed.note(.ipc_best_effort);
     };
@@ -147,24 +158,24 @@ fn rollbackDaemonListener(listener_id: u64) void {
 
 /// A repeated daemon bind may return the existing app-wide listener handle.
 /// Do not replace the socket and connection objects already owned by the map.
-pub fn alreadyOpen(handle: UdpHandle, port: u16) !bool {
-    default_udp_table.mutex.lock();
-    defer default_udp_table.mutex.unlock();
-    const existing = default_udp_table.sockets.get(handle) orelse return false;
+pub fn alreadyOpenIn(table: *UdpTableContext, handle: UdpHandle, port: u16) !bool {
+    table.mutex.lock();
+    defer table.mutex.unlock();
+    const existing = table.sockets.get(handle) orelse return false;
     if (existing.local_port != port or sockState(existing) == .closed) return error.BadFd;
     return true;
 }
 
 /// Caller holds control_mutex, which serializes this check with udpClose.
-pub fn rejectPendingRebind(port: u16, handle: UdpHandle) !void {
-    if (handle != 0 and default_udp_table.recently_closed[port] == handle) return error.WouldBlock;
+pub fn rejectPendingRebindIn(table: *UdpTableContext, port: u16, handle: UdpHandle) !void {
+    if (handle != 0 and table.recently_closed[port] == handle) return error.WouldBlock;
 }
 
-pub fn udpOpen(local_port: u16) !UdpHandle {
+pub fn udpOpenIn(table: *UdpTableContext, local_port: u16) !UdpHandle {
     try ipc_client.initRuntime();
 
-    runtime.lockControlMutex("udpOpen");
-    defer runtime.default_runtime.control_mutex.unlock();
+    runtime.lockControlMutexIn(table.runtime_ctx, "udpOpen");
+    defer table.runtime_ctx.control_mutex.unlock();
 
     // 多 worker 语义：不做进程级同端口短路复用。每个 worker 线程独立发起 bind IPC，
     // 才能在 daemon 侧形成 per-worker listener target，由 ingress router 按
@@ -173,72 +184,88 @@ pub fn udpOpen(local_port: u16) !UdpHandle {
     // 同一端口重复 open 的去重由 daemon 侧 AppRuntime.openUdp 的 udp_shard_handles 表保障。
 
     const req = BindPortReq{ .port = local_port };
-    const resp = try ipc_client.issueIpcCommand(ipc.default_ipc.uds_fd, BindPortResp, .bind_udp_port, req, null, null);
+    const resp = try ipc_client.issueIpcCommand(table.ipc_ctx.uds_fd, BindPortResp, .bind_udp_port, req, null, null);
 
     if (resp.status != 0) return ipc_client.mapIpcError(resp.status);
 
     const listener_id = resp.listener_id;
-    try rejectPendingRebind(local_port, listener_id);
-    if (try alreadyOpen(listener_id, local_port)) return listener_id;
+    try rejectPendingRebindIn(table, local_port, listener_id);
+    if (try alreadyOpenIn(table, listener_id, local_port)) return listener_id;
 
-    const handle = try installUdpSocket(listener_id, local_port);
-    default_udp_table.recently_closed[local_port] = 0;
+    const handle = try installUdpSocketIn(table, listener_id, local_port);
+    table.recently_closed[local_port] = 0;
     return handle;
 }
 
 pub const AutoUdp = struct { handle: UdpHandle, port: u16 };
 
 /// Ask a capable daemon for a fresh, exclusive ephemeral UDP port.
-pub fn udpOpenAuto() !AutoUdp {
+pub fn udpOpenAutoIn(table: *UdpTableContext) !AutoUdp {
     try ipc_client.initRuntime();
     if (!ipc_client.supportsUdpAuto()) return error.Unsupported;
-    runtime.lockControlMutex("udpOpenAuto");
-    defer runtime.default_runtime.control_mutex.unlock();
-    const resp = try ipc_client.issueIpcCommand(ipc.default_ipc.uds_fd, zabi.ipc.BindUdpAutoResp, .bind_udp_auto, zabi.ipc.BindUdpAutoReq{}, null, null);
+    runtime.lockControlMutexIn(table.runtime_ctx, "udpOpenAuto");
+    defer table.runtime_ctx.control_mutex.unlock();
+    const resp = try ipc_client.issueIpcCommand(table.ipc_ctx.uds_fd, zabi.ipc.BindUdpAutoResp, .bind_udp_auto, zabi.ipc.BindUdpAutoReq{}, null, null);
     if (resp.status != 0) return ipc_client.mapIpcError(resp.status);
     if (resp.listener_id == 0 or resp.port < 49152 or resp.reserved != 0) {
         if (resp.listener_id != 0) {
-            default_udp_table.mutex.lock();
-            const known = default_udp_table.sockets.contains(resp.listener_id);
-            default_udp_table.mutex.unlock();
-            if (!known) rollbackDaemonListener(resp.listener_id);
+            table.mutex.lock();
+            const known = table.sockets.contains(resp.listener_id);
+            table.mutex.unlock();
+            if (!known) rollbackDaemonListener(table.ipc_ctx, resp.listener_id);
         }
         return error.InvalidResponse;
     }
-    try rejectPendingRebind(resp.port, resp.listener_id);
-    if (try alreadyOpen(resp.listener_id, resp.port)) return error.InvalidResponse;
-    const handle = try installUdpSocket(resp.listener_id, resp.port);
-    default_udp_table.recently_closed[resp.port] = 0;
+    try rejectPendingRebindIn(table, resp.port, resp.listener_id);
+    if (try alreadyOpenIn(table, resp.listener_id, resp.port)) return error.InvalidResponse;
+    const handle = try installUdpSocketIn(table, resp.listener_id, resp.port);
+    table.recently_closed[resp.port] = 0;
     return .{ .handle = handle, .port = resp.port };
 }
 
 /// Called with control_mutex held; rollback closes the daemon listener if a
 /// local object cannot be installed.
-pub fn installUdpSocket(listener_id: u64, local_port: u16) !UdpHandle {
+pub fn alreadyOpen(handle: UdpHandle, port: u16) !bool {
+    return alreadyOpenIn(&default_udp_table, handle, port);
+}
+
+pub fn rejectPendingRebind(port: u16, handle: UdpHandle) !void {
+    return rejectPendingRebindIn(&default_udp_table, port, handle);
+}
+
+pub fn udpOpen(local_port: u16) !UdpHandle {
+    return udpOpenIn(&default_udp_table, local_port);
+}
+
+pub fn udpOpenAuto() !AutoUdp {
+    return udpOpenAutoIn(&default_udp_table);
+}
+
+pub fn installUdpSocketIn(table: *UdpTableContext, listener_id: u64, local_port: u16) !UdpHandle {
     // 失败路径必须成对回收 {本地 sock, map 条目, daemon listener, conn 对象}，
     // 否则会出现孤儿端口 / 泄漏 / 半初始化状态。
     const sock = UdpSocket.create(listener_id, local_port) catch |err| {
-        rollbackDaemonListener(listener_id);
+        rollbackDaemonListener(table.ipc_ctx, listener_id);
         return err;
     };
 
     {
-        default_udp_table.mutex.lock();
-        const put_result = default_udp_table.sockets.put(listener_id, sock);
-        default_udp_table.mutex.unlock();
+        table.mutex.lock();
+        const put_result = table.sockets.put(listener_id, sock);
+        table.mutex.unlock();
         if (put_result) |_| {} else |err| {
             releaseSock(sock);
-            rollbackDaemonListener(listener_id);
+            rollbackDaemonListener(table.ipc_ctx, listener_id);
             return err;
         }
     }
 
-    const c = conn.allocConn() catch |err| {
-        default_udp_table.mutex.lock();
-        _ = default_udp_table.sockets.remove(listener_id);
-        default_udp_table.mutex.unlock();
+    const c = conn.allocConnIn(table.conn_ctx) catch |err| {
+        table.mutex.lock();
+        _ = table.sockets.remove(listener_id);
+        table.mutex.unlock();
         releaseSock(sock);
-        rollbackDaemonListener(listener_id);
+        rollbackDaemonListener(table.ipc_ctx, listener_id);
         return err;
     };
     c.conn_id = listener_id;
@@ -248,39 +275,43 @@ pub fn installUdpSocket(listener_id: u64, local_port: u16) !UdpHandle {
     c.partial_desc = null;
     c.mutex = .{};
     c.ipc_owned = true;
-    conn.putConnCached(listener_id, c) catch |err| {
-        conn.releaseConn(c);
-        default_udp_table.mutex.lock();
-        _ = default_udp_table.sockets.remove(listener_id);
-        default_udp_table.mutex.unlock();
+    conn.putConnCachedIn(table.conn_ctx, listener_id, c) catch |err| {
+        conn.releaseConnIn(table.conn_ctx, c);
+        table.mutex.lock();
+        _ = table.sockets.remove(listener_id);
+        table.mutex.unlock();
         releaseSock(sock);
-        rollbackDaemonListener(listener_id);
+        rollbackDaemonListener(table.ipc_ctx, listener_id);
         return err;
     };
 
     return listener_id;
 }
 
-pub fn udpClose(handle: UdpHandle) !void {
-    runtime.lockControlMutex("udpClose");
-    defer runtime.default_runtime.control_mutex.unlock();
+pub fn installUdpSocket(listener_id: u64, local_port: u16) !UdpHandle {
+    return installUdpSocketIn(&default_udp_table, listener_id, local_port);
+}
+
+pub fn udpCloseIn(table: *UdpTableContext, handle: UdpHandle) !void {
+    runtime.lockControlMutexIn(table.runtime_ctx, "udpClose");
+    defer table.runtime_ctx.control_mutex.unlock();
     // 立即失效无锁缓存条目
     const idx = udpCacheIdx(handle);
-    const entry = &default_udp_table.cache[idx];
+    const entry = &table.cache[idx];
     if (entry.handle.load(.acquire) == handle) {
         entry.handle.store(0, .release);
         entry.sock.store(0, .monotonic);
     }
 
-    default_udp_table.mutex.lock();
-    const kv = default_udp_table.sockets.fetchRemove(handle) orelse {
-        default_udp_table.mutex.unlock();
+    table.mutex.lock();
+    const kv = table.sockets.fetchRemove(handle) orelse {
+        table.mutex.unlock();
         return;
     };
-    default_udp_table.mutex.unlock();
+    table.mutex.unlock();
 
     const sock = kv.value;
-    default_udp_table.recently_closed[sock.local_port] = handle;
+    table.recently_closed[sock.local_port] = handle;
     // 先从 map 摘除（新使用者拿不到指针），再把状态置终态阻断存量使用者的快路径。
     sock.state.store(@intFromEnum(conn.ConnState.closed), .release);
 
@@ -295,13 +326,13 @@ pub fn udpClose(handle: UdpHandle) !void {
     // A sender on another thread may have left the shared fd in its own
     // notification batch. Wake the daemon after all admitted sends finish;
     // flushing this thread's batch alone cannot publish the sender's batch.
-    if (ipc.default_ipc.app_tx_eventfd >= 0) transfer.notifyTxFd(ipc.default_ipc.app_tx_eventfd);
+    if (table.ipc_ctx.app_tx_eventfd >= 0) transfer.notifyTxFd(table.ipc_ctx.app_tx_eventfd);
     transfer.flushPendingTxNotify();
 
     if (rx_fd >= 0) {
         _ = std.os.linux.close(rx_fd);
     }
-    if (tx_fd >= 0 and tx_fd != ipc.default_ipc.app_tx_eventfd) {
+    if (tx_fd >= 0 and tx_fd != table.ipc_ctx.app_tx_eventfd) {
         _ = std.os.linux.close(tx_fd);
     }
 
@@ -314,12 +345,16 @@ pub fn udpClose(handle: UdpHandle) !void {
     releaseSock(sock);
 }
 
-pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8) !usize {
-    const sock = acquireSock(handle) orelse {
-        if (sampleHotLog(&default_udp_table.not_found_logs)) {
-            // 不读 default_udp_table.sockets.count()：该字段受 default_udp_table.mutex 保护，采样日志在锁外，
+pub fn udpClose(handle: UdpHandle) !void {
+    return udpCloseIn(&default_udp_table, handle);
+}
+
+pub fn udpSendToIn(table: *UdpTableContext, handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8) !usize {
+    const sock = acquireSockIn(table, handle) orelse {
+        if (sampleHotLog(&table.not_found_logs)) {
+            // 不读 table.sockets.count()：该字段受 table.mutex 保护，采样日志在锁外，
             // 无同步读取是 data race（仅诊断价值，不值得为它加锁）。
-            std.log.err("[UDP_SENDTO_ERR] handle=0x{x} not found in default_udp_table.sockets (sampled 1/1024)", .{handle});
+            std.log.err("[UDP_SENDTO_ERR] handle=0x{x} not found in table.sockets (sampled 1/1024)", .{handle});
         }
         return error.BadFd;
     };
@@ -329,32 +364,32 @@ pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8)
     defer sock.mutex.unlock();
     const state = sockState(sock);
     if (state != .bound) {
-        if (sampleHotLog(&default_udp_table.closed_logs)) {
+        if (sampleHotLog(&table.closed_logs)) {
             std.log.err("[UDP_SENDTO_ERR] handle=0x{x} state not bound: {any} (sampled 1/1024)", .{ handle, state });
         }
         return error.ConnectionClosed;
     }
 
     // A UDP send must either submit the complete datagram or reject it.
-    if (shm.default_context.buffers != null and buf.len > shm.default_context.buffer_size) return error.MessageTooLong;
+    if (table.shm_ctx.buffers != null and buf.len > table.shm_ctx.buffer_size) return error.MessageTooLong;
 
     const encoded_conn_id: u64 = @as(u64, dst_ip) << 32 | @as(u64, dst_port) << 16 | (@as(u64, sock.local_port) & 0xFFFF);
 
-    const buf_ptr_idx = shm.shmAllocBufferWithWatermark(false) orelse {
-        if (sampleHotLog(&default_udp_table.pool_exhausted_logs)) {
+    const buf_ptr_idx = table.shm_ctx.allocBufferWithWatermark(false) orelse {
+        if (sampleHotLog(&table.pool_exhausted_logs)) {
             std.log.err("[UDP_SENDTO_ERR] shmAllocBufferWithWatermark failed (WouldBlock, sampled 1/1024)", .{});
         }
         return error.WouldBlock;
     };
-    const buffers = shm.default_context.buffers orelse {
+    const buffers = table.shm_ctx.buffers orelse {
         // 已分配的 buffer 必须归还，否则池会单调泄漏至彻底耗尽。
-        shm.shmReleaseBuffer(buf_ptr_idx);
-        if (sampleHotLog(&default_udp_table.buffers_null_logs)) {
+        table.shm_ctx.releaseBuffer(buf_ptr_idx);
+        if (sampleHotLog(&table.buffers_null_logs)) {
             std.log.err("[UDP_SENDTO_ERR] g_buffers is null! (sampled 1/1024)", .{});
         }
         return error.WouldBlock;
     };
-    const slice = buffers[buf_ptr_idx * shm.default_context.buffer_size .. buf_ptr_idx * shm.default_context.buffer_size + shm.default_context.buffer_size];
+    const slice = buffers[buf_ptr_idx * table.shm_ctx.buffer_size .. buf_ptr_idx * table.shm_ctx.buffer_size + table.shm_ctx.buffer_size];
     const write_len = @min(slice.len, buf.len);
     @memcpy(slice[0..write_len], buf[0..write_len]);
 
@@ -366,10 +401,10 @@ pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8)
         .flags = ShmDescriptor.FLAG_UDP,
     };
 
-    const push_res = shm.txPushWithStatus(desc);
+    const push_res = table.shm_ctx.txPushWithStatus(desc);
     if (!push_res.ok) {
-        shm.shmReleaseBuffer(buf_ptr_idx);
-        if (sampleHotLog(&default_udp_table.tx_full_logs)) {
+        table.shm_ctx.releaseBuffer(buf_ptr_idx);
+        if (sampleHotLog(&table.tx_full_logs)) {
             std.log.err("[UDP_SENDTO_ERR] txPush returned false (WouldBlock, sampled 1/1024)", .{});
         }
         return error.WouldBlock;
@@ -378,42 +413,42 @@ pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8)
     // 原子读取 tx_eventfd：并发 close 已置 -1 时退回 app 级共享 eventfd，
     // 保证 daemon 仍能被唤醒消费本描述符（daemon 负责丢弃已关闭连接的数据）。
     const sock_tx_fd = sock.tx_eventfd.load(.acquire);
-    const tx_fd = if (sock_tx_fd >= 0) sock_tx_fd else ipc.default_ipc.app_tx_eventfd;
+    const tx_fd = if (sock_tx_fd >= 0) sock_tx_fd else table.ipc_ctx.app_tx_eventfd;
     if (tx_fd >= 0) {
         transfer.notifyTxFd(tx_fd);
         // A private fd may be closed by another thread; flush it before
         // releasing the socket lock. Shared app fd is explicitly woken by
         // udpClose after admitted senders finish.
-        if (tx_fd != ipc.default_ipc.app_tx_eventfd) transfer.flushPendingTxNotify();
+        if (tx_fd != table.ipc_ctx.app_tx_eventfd) transfer.flushPendingTxNotify();
     }
 
     return write_len;
 }
 
 /// UDP 批量极速下发（P0-PERF: 一次原子无锁获取 socket、单次批量写入 TX ring，单次批量 eventfd 通知）
-pub fn udpAllocTxBuffer() ?[]u8 {
-    const buffers = shm.default_context.buffers orelse return null;
-    const buf_size = shm.default_context.buffer_size;
-    const idx = shm.shmAllocBufferWithWatermark(false) orelse return null;
+pub fn udpAllocTxBufferIn(table: *UdpTableContext) ?[]u8 {
+    const buffers = table.shm_ctx.buffers orelse return null;
+    const buf_size = table.shm_ctx.buffer_size;
+    const idx = table.shm_ctx.allocBufferWithWatermark(false) orelse return null;
     return buffers[idx * buf_size .. (idx + 1) * buf_size];
 }
 
-pub fn udpReleaseTxBuffer(slice: []u8) void {
-    const buffers = shm.default_context.buffers orelse return;
-    const buf_size = shm.default_context.buffer_size;
+pub fn udpReleaseTxBufferIn(table: *UdpTableContext, slice: []u8) void {
+    const buffers = table.shm_ctx.buffers orelse return;
+    const buf_size = table.shm_ctx.buffer_size;
     if (buf_size == 0 or slice.len != buf_size) return;
     const buf_start = @intFromPtr(buffers);
-    const total_len = shm.default_context.buffer_count * buf_size;
+    const total_len = table.shm_ctx.buffer_count * buf_size;
     const ptr = @intFromPtr(slice.ptr);
     if (ptr >= buf_start and ptr < buf_start + total_len and (ptr - buf_start) % buf_size == 0) {
         const idx: u32 = @intCast((ptr - buf_start) / buf_size);
-        shm.shmReleaseBuffer(idx);
+        table.shm_ctx.releaseBuffer(idx);
     }
 }
 
-pub fn udpSendBatch(handle: UdpHandle, msgs: anytype) usize {
+pub fn udpSendBatchIn(table: *UdpTableContext, handle: UdpHandle, msgs: anytype) usize {
     if (msgs.len == 0) return 0;
-    const sock = acquireSock(handle) orelse return 0;
+    const sock = acquireSockIn(table, handle) orelse return 0;
     defer releaseSock(sock);
 
     sock.mutex.lock();
@@ -421,11 +456,11 @@ pub fn udpSendBatch(handle: UdpHandle, msgs: anytype) usize {
     const state = sockState(sock);
     if (state != .bound) return 0;
 
-    const buffers = shm.default_context.buffers orelse return 0;
-    const buf_size = shm.default_context.buffer_size;
-    if (buf_size == 0 or shm.default_context.buffer_count < 2) return 0;
+    const buffers = table.shm_ctx.buffers orelse return 0;
+    const buf_size = table.shm_ctx.buffer_size;
+    if (buf_size == 0 or table.shm_ctx.buffer_count < 2) return 0;
     const buf_start = @intFromPtr(buffers);
-    const total_len = shm.default_context.buffer_count * buf_size;
+    const total_len = table.shm_ctx.buffer_count * buf_size;
     const buf_end = buf_start + total_len;
 
     var descs: [64]ShmDescriptor = undefined;
@@ -449,12 +484,12 @@ pub fn udpSendBatch(handle: UdpHandle, msgs: anytype) usize {
             // Slot zero is reserved and can never be transferred to daemon.
             if (buf_ptr_idx == 0) break;
             for (descs[0..valid_count]) |prior| {
-                if (prior.buf_index == buf_ptr_idx) return finishUdpBatch(sock, descs[0..valid_count], is_internal_alloc[0..valid_count]);
+                if (prior.buf_index == buf_ptr_idx) return finishUdpBatchIn(table, sock, descs[0..valid_count], is_internal_alloc[0..valid_count]);
             }
             write_len = @min(buf_size, dlen);
             is_internal_alloc[valid_count] = false;
         } else {
-            buf_ptr_idx = shm.shmAllocBufferWithWatermark(false) orelse break;
+            buf_ptr_idx = table.shm_ctx.allocBufferWithWatermark(false) orelse break;
             const slice = buffers[buf_ptr_idx * buf_size .. (buf_ptr_idx + 1) * buf_size];
             write_len = @min(slice.len, dlen);
             @memcpy(slice[0..write_len], m.data[0..write_len]);
@@ -472,30 +507,30 @@ pub fn udpSendBatch(handle: UdpHandle, msgs: anytype) usize {
         valid_count += 1;
     }
 
-    return finishUdpBatch(sock, descs[0..valid_count], is_internal_alloc[0..valid_count]);
+    return finishUdpBatchIn(table, sock, descs[0..valid_count], is_internal_alloc[0..valid_count]);
 }
 
-fn finishUdpBatch(sock: *UdpSocket, descs: []const ShmDescriptor, is_internal_alloc: []const bool) usize {
+fn finishUdpBatchIn(table: *UdpTableContext, sock: *UdpSocket, descs: []const ShmDescriptor, is_internal_alloc: []const bool) usize {
     if (descs.len == 0) return 0;
 
-    const pushed = shm.txPushBatch(descs);
+    const pushed = table.shm_ctx.txPushBatch(descs);
     if (pushed < descs.len) {
         // 关键防护（P0.1 租约守恒）：仅释放本函数内部临时申请的描述符。
         // 调用方预租借（is_shm == true）的缓冲区所有权在调用方，由其统一通过 releaseTxBuffer 释放，
         // 杜绝双重释放 (double-free) 导致 SHM 空闲链表损坏。
         for (descs[pushed..], is_internal_alloc[pushed..]) |d, internal| {
             if (internal) {
-                shm.shmReleaseBuffer(d.buf_index);
+                table.shm_ctx.releaseBuffer(d.buf_index);
             }
         }
     }
 
     if (pushed > 0) {
         const sock_tx_fd = sock.tx_eventfd.load(.acquire);
-        const tx_fd = if (sock_tx_fd >= 0) sock_tx_fd else ipc.default_ipc.app_tx_eventfd;
+        const tx_fd = if (sock_tx_fd >= 0) sock_tx_fd else table.ipc_ctx.app_tx_eventfd;
         if (tx_fd >= 0) {
             transfer.notifyTxFd(tx_fd);
-            if (tx_fd != ipc.default_ipc.app_tx_eventfd) transfer.flushPendingTxNotify();
+            if (tx_fd != table.ipc_ctx.app_tx_eventfd) transfer.flushPendingTxNotify();
         }
     }
 
@@ -504,22 +539,22 @@ fn finishUdpBatch(sock: *UdpSocket, descs: []const ShmDescriptor, is_internal_al
 
 pub const udpSendTransmitBatch = udpSendBatch;
 
-pub fn udpRecv(handle: UdpHandle, out: []u8) !UdpRecv {
-    const sock = acquireSock(handle) orelse return error.BadFd;
+pub fn udpRecvIn(table: *UdpTableContext, handle: UdpHandle, out: []u8) !UdpRecv {
+    const sock = acquireSockIn(table, handle) orelse return error.BadFd;
     defer releaseSock(sock);
 
     sock.mutex.lock();
     defer sock.mutex.unlock();
     if (sockState(sock) != .bound) return error.ConnectionClosed;
 
-    const buffers = shm.default_context.buffers orelse return error.WouldBlock;
+    const buffers = table.shm_ctx.buffers orelse return error.WouldBlock;
     var udp_desc: zabi.shm_pool.ShmUdpDesc = undefined;
-    if (try shm.poolUdpRxForPortReserved(sock.local_port, &udp_desc)) {
+    if (try shm.poolUdpRxForPortReservedIn(table.shm_ctx, table.lease_ctx, sock.local_port, &udp_desc)) {
         const read_len = @min(out.len, udp_desc.data_len);
-        const base_idx = @as(usize, udp_desc.slot_id) * shm.default_context.buffer_size + udp_desc.data_offset;
+        const base_idx = @as(usize, udp_desc.slot_id) * table.shm_ctx.buffer_size + udp_desc.data_offset;
         const slice = buffers[base_idx .. base_idx + udp_desc.data_len];
         @memcpy(out[0..read_len], slice[0..read_len]);
-        try @import("udp_lease.zig").releaseReserved(udp_desc.slot_id);
+        try @import("udp_lease.zig").releaseReservedIn(&@import("udp_lease.zig").default_lease_context, udp_desc.slot_id);
         return .{
             .n = read_len,
             .conn_id = handle,
@@ -545,19 +580,19 @@ pub fn udpRecv6(handle: UdpHandle, out: []u8) !UdpRecv {
     return error.WouldBlock;
 }
 
-pub fn recvZc(handle: UdpHandle) !conn.ZcBuffer {
-    const sock = acquireSock(handle) orelse return error.BadFd;
+pub fn recvZcIn(table: *UdpTableContext, handle: UdpHandle) !conn.ZcBuffer {
+    const sock = acquireSockIn(table, handle) orelse return error.BadFd;
     defer releaseSock(sock);
 
     sock.mutex.lock();
     defer sock.mutex.unlock();
     if (sockState(sock) != .bound) return error.ConnectionClosed;
 
-    const buffers = shm.default_context.buffers orelse return error.WouldBlock;
+    const buffers = table.shm_ctx.buffers orelse return error.WouldBlock;
     var udp_desc: zabi.shm_pool.ShmUdpDesc = undefined;
     var lease: ?*anyopaque = null;
-    if (try shm.poolUdpRxForPortLeased(sock.local_port, &udp_desc, &lease)) {
-        const base_idx = @as(usize, udp_desc.slot_id) * shm.default_context.buffer_size + udp_desc.data_offset;
+    if (try shm.poolUdpRxForPortLeasedIn(table.shm_ctx, table.lease_ctx, sock.local_port, &udp_desc, &lease)) {
+        const base_idx = @as(usize, udp_desc.slot_id) * table.shm_ctx.buffer_size + udp_desc.data_offset;
         const slice = buffers[base_idx .. base_idx + udp_desc.data_len];
         return conn.ZcBuffer{
             .data = slice,
@@ -568,18 +603,18 @@ pub fn recvZc(handle: UdpHandle) !conn.ZcBuffer {
     return error.WouldBlock;
 }
 
-pub fn recvUdpZc(handle: UdpHandle) !@import("../../traits/socket.zig").UdpDatagramView {
-    const sock = acquireSock(handle) orelse return error.BadFd;
+pub fn recvUdpZcIn(table: *UdpTableContext, handle: UdpHandle) !@import("../../traits/socket.zig").UdpDatagramView {
+    const sock = acquireSockIn(table, handle) orelse return error.BadFd;
     defer releaseSock(sock);
 
     sock.mutex.lock();
     defer sock.mutex.unlock();
     if (sockState(sock) != .bound) return error.ConnectionClosed;
-    const buffers = shm.default_context.buffers orelse return error.WouldBlock;
+    const buffers = table.shm_ctx.buffers orelse return error.WouldBlock;
     var udp_desc: zabi.shm_pool.ShmUdpDesc = undefined;
     var lease: ?*anyopaque = null;
-    if (try shm.poolUdpRxForPortLeased(sock.local_port, &udp_desc, &lease)) {
-        const base_idx = @as(usize, udp_desc.slot_id) * shm.default_context.buffer_size + udp_desc.data_offset;
+    if (try shm.poolUdpRxForPortLeasedIn(table.shm_ctx, table.lease_ctx, sock.local_port, &udp_desc, &lease)) {
+        const base_idx = @as(usize, udp_desc.slot_id) * table.shm_ctx.buffer_size + udp_desc.data_offset;
         const slice = buffers[base_idx .. base_idx + udp_desc.data_len];
         return .{
             .data = slice,
@@ -595,23 +630,23 @@ pub fn recvUdpZc(handle: UdpHandle) !@import("../../traits/socket.zig").UdpDatag
 }
 
 /// UDP 批量零拷贝接收（P0-PERF: 一次无锁/原子获取 socket，批量提取描述符并映射缓冲区视图）
-pub fn recvUdpBatchZc(handle: UdpHandle, out: []@import("../../traits/socket.zig").UdpDatagramView) usize {
+pub fn recvUdpBatchZcIn(table: *UdpTableContext, handle: UdpHandle, out: []@import("../../traits/socket.zig").UdpDatagramView) usize {
     if (out.len == 0) return 0;
-    const sock = acquireSock(handle) orelse return 0;
+    const sock = acquireSockIn(table, handle) orelse return 0;
     defer releaseSock(sock);
 
     sock.mutex.lock();
     defer sock.mutex.unlock();
     if (sockState(sock) != .bound) return 0;
-    const buffers = shm.default_context.buffers orelse return 0;
-    const buf_size = shm.default_context.buffer_size;
+    const buffers = table.shm_ctx.buffers orelse return 0;
+    const buf_size = table.shm_ctx.buffer_size;
 
     var descs: [64]zabi.shm_pool.ShmUdpDesc = undefined;
     var leases: [64]?*anyopaque = [_]?*anyopaque{null} ** 64;
     const max_batch = @min(out.len, 64);
     var popped: usize = 0;
     while (popped < max_batch) {
-        const ready = shm.poolUdpRxForPortLeased(sock.local_port, &descs[popped], &leases[popped]) catch break;
+        const ready = shm.poolUdpRxForPortLeasedIn(table.shm_ctx, table.lease_ctx, sock.local_port, &descs[popped], &leases[popped]) catch break;
         if (!ready) break;
         popped += 1;
     }
@@ -632,12 +667,51 @@ pub fn recvUdpBatchZc(handle: UdpHandle, out: []@import("../../traits/socket.zig
     return popped;
 }
 
-
 /// Readiness uses the same worker affinity and destination selection as receive.
-pub fn udpHasPending(handle: UdpHandle) bool {
-    const sock = acquireSock(handle) orelse return false;
+pub fn udpHasPendingIn(table: *UdpTableContext, handle: UdpHandle) bool {
+    const sock = acquireSockIn(table, handle) orelse return false;
     defer releaseSock(sock);
-    return shm.poolUdpRxForPort(sock.local_port, null) catch false;
+    return shm.poolUdpRxForPortIn(table.shm_ctx, sock.local_port, null) catch false;
+}
+
+pub fn acquireSock(handle: UdpHandle) ?*UdpSocket {
+    return acquireSockIn(&default_udp_table, handle);
+}
+
+pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8) !usize {
+    return udpSendToIn(&default_udp_table, handle, dst_ip, dst_port, buf);
+}
+
+pub fn udpAllocTxBuffer() ?[]u8 {
+    return udpAllocTxBufferIn(&default_udp_table);
+}
+
+pub fn udpReleaseTxBuffer(slice: []u8) void {
+    udpReleaseTxBufferIn(&default_udp_table, slice);
+}
+
+pub fn udpSendBatch(handle: UdpHandle, msgs: anytype) usize {
+    return udpSendBatchIn(&default_udp_table, handle, msgs);
+}
+
+pub fn udpRecv(handle: UdpHandle, out: []u8) !UdpRecv {
+    return udpRecvIn(&default_udp_table, handle, out);
+}
+
+pub fn recvZc(handle: UdpHandle) !conn.ZcBuffer {
+    return recvZcIn(&default_udp_table, handle);
+}
+
+pub fn recvUdpZc(handle: UdpHandle) !@import("../../traits/socket.zig").UdpDatagramView {
+    return recvUdpZcIn(&default_udp_table, handle);
+}
+
+pub fn recvUdpBatchZc(handle: UdpHandle, out: []@import("../../traits/socket.zig").UdpDatagramView) usize {
+    return recvUdpBatchZcIn(&default_udp_table, handle, out);
+}
+
+pub fn udpHasPending(handle: UdpHandle) bool {
+    return udpHasPendingIn(&default_udp_table, handle);
 }
 
 comptime {

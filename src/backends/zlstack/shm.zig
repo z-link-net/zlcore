@@ -39,9 +39,9 @@ pub fn appIsSleeping() bool {
 
 /// 应用侧双检：睡眠前置位后再次确认 RX 环无包才真正入睡。
 /// 返回 true 表示环上仍有待消费数据（不应入睡）。
-pub fn rxRingHasPending() bool {
-    if (default_context.pool_header == null) return false;
-    const header = default_context.pool_header.?;
+pub fn rxRingHasPendingIn(shm_ctx: *ShmContext) bool {
+    if (shm_ctx.pool_header == null) return false;
+    const header = shm_ctx.pool_header.?;
     for (&header.rx_sub_rings) |*sr| {
         const w = sr.write_index.load(.acquire);
         const r = sr.read_index.load(.acquire);
@@ -50,6 +50,10 @@ pub fn rxRingHasPending() bool {
     const w = header.rx_write_index.load(.acquire);
     const r = header.rx_read_index.load(.acquire);
     return w != r;
+}
+
+pub fn rxRingHasPending() bool {
+    return rxRingHasPendingIn(&default_context);
 }
 
 pub const ShmSlot = zabi.shm_pool.ShmSlot;
@@ -93,6 +97,11 @@ pub const ShmContext = struct {
     udp_ownership_mapping: ?zabi.udp_ownership.Mapping = null,
     udp_ownership_table: ?zabi.udp_ownership.Table = null,
 
+    /// Local mappings owned by this context. Kept here (rather than in the IPC
+    /// client) so teardown has a single source of truth for unmap ordering.
+    registered_pool_memory: ?[]align(std.heap.page_size_min) u8 = null,
+    umem_memory: [MAX_AF_XDP_QUEUES]?[]align(std.heap.page_size_min) u8 = @splat(null),
+
     pub fn hasUmemMapped(self: *const ShmContext) bool {
         for (self.umem_maps) |m| {
             if (m != null) return true;
@@ -107,6 +116,33 @@ pub const ShmContext = struct {
         self.lend_chunk_count = 0;
         self.umem_chunk_size = 4096;
         self.lend_stack = &.{};
+    }
+
+    /// Release every resource owned by this context. Idempotent by design:
+    /// callers may invoke it on partially initialized or already cleared state.
+    /// `release_mappings=false` drops pointers without munmap for fork children.
+    pub fn deinit(self: *ShmContext, release_mappings: bool) void {
+        if (self.udp_ownership_mapping) |*mapping| {
+            mapping.deinit();
+            self.udp_ownership_mapping = null;
+        }
+        self.udp_ownership_table = null;
+        if (release_mappings) {
+            for (&self.umem_memory) |*mapping| {
+                if (mapping.*) |memory| std.posix.munmap(memory);
+            }
+            if (self.registered_pool_memory) |memory| std.posix.munmap(memory);
+        }
+        self.* = .{};
+    }
+
+    /// Drop fork-inherited mapping pointers without touching the allocator.
+    /// atfork children may run with locks held by threads that do not exist in
+    /// the child, so they must not deinit() heap-owned UDP ownership state.
+    pub fn abandonForkMappings(self: *ShmContext) void {
+        self.registered_pool_memory = null;
+        self.umem_memory = @splat(null);
+        self.clearUmemMaps();
     }
 
     pub fn getBufferSlice(self: *const ShmContext, buf_idx: u32) ?[]u8 {
@@ -142,6 +178,215 @@ pub const ShmContext = struct {
 
     pub fn txPush(self: *ShmContext, desc: ShmDescriptor) bool {
         return self.txPushWithStatus(desc).ok;
+    }
+
+    pub fn allocBufferWithWatermark(self: *ShmContext, allow_critical: bool) ?u32 {
+        // 快速路径：从本地线程私有 Magazine 栈分配 (0 自旋锁，纯下标操作 ~2ns)
+        if (tl_magazine.owner == @intFromPtr(self) and tl_magazine.count > 0) {
+            tl_magazine.count -= 1;
+            const buf_idx = tl_magazine.buffers[tl_magazine.count];
+            return buf_idx;
+        }
+
+        const header = self.pool_header orelse return null;
+        const free_stack = self.free_stack orelse return null;
+        const ref_counts = self.ref_counts orelse return null;
+
+        // 慢路径：单次获取全局锁，批量从全局 free_stack 预充 MAGAZINE_BATCH_REFILL 块到本地 Magazine
+        lockAllocLock(header);
+        defer header.alloc_lock.store(false, .release);
+
+        if (header.free_stack_top == 0) return null;
+
+        var available = header.free_stack_top;
+        if (!allow_critical) {
+            const total = header.buffer_count -| 1;
+            const critical_reserve = total * 15 / 100;
+            if (available <= critical_reserve) {
+                return null;
+            }
+            available -= critical_reserve;
+        }
+
+        if (tl_magazine.owner != 0 and tl_magazine.owner != @intFromPtr(self)) {
+            // 另一个上下文拥有本线程的 magazine：绕过缓存，直接从全局栈取一个。
+            header.free_stack_top -= 1;
+            const buf_idx = free_stack[header.free_stack_top];
+            if (buf_idx == 0 or buf_idx >= header.buffer_count) return null;
+            ref_counts[buf_idx].store(1, .release);
+            return buf_idx;
+        }
+        tl_magazine.owner = @intFromPtr(self);
+
+        const refill_count = @min(g_magazine_batch_refill, available);
+        if (refill_count == 0) return null;
+
+        var i: usize = 0;
+        while (i < refill_count) : (i += 1) {
+            header.free_stack_top -= 1;
+            const buf_idx = free_stack[header.free_stack_top];
+            if (buf_idx == 0 or buf_idx >= header.buffer_count) continue;
+            ref_counts[buf_idx].store(1, .release);
+            tl_magazine.buffers[tl_magazine.count] = buf_idx;
+            tl_magazine.count += 1;
+        }
+
+        if (tl_magazine.count == 0) return null;
+
+        tl_magazine.count -= 1;
+        return tl_magazine.buffers[tl_magazine.count];
+    }
+    pub fn allocBuffer(self: *ShmContext) ?u32 {
+        return self.allocBufferWithWatermark(true);
+    }
+    pub fn releaseBufferChecked(self: *ShmContext, buf_idx: u32) !void {
+        const header = self.pool_header orelse return error.MissingSharedBufferPool;
+        const free_stack = self.free_stack orelse return error.MissingSharedBufferPool;
+        const ref_counts = self.ref_counts orelse return error.MissingSharedBufferPool;
+        if (buf_idx == 0 or buf_idx >= header.buffer_count) return error.InvalidBufferSlot;
+
+        while (true) {
+            const current = ref_counts[buf_idx].load(.acquire);
+            if (current == 0) return error.BufferRefcountZero;
+            if (ref_counts[buf_idx].cmpxchgWeak(current, current - 1, .acq_rel, .acquire) == null) {
+                if (current != 1) return;
+
+                if (tl_magazine.owner != 0 and tl_magazine.owner != @intFromPtr(self)) {
+                    // 不同上下文拥有 magazine：直接归还全局栈，避免下标串池。
+                    lockAllocLock(header);
+                    ref_counts[buf_idx].store(0, .release);
+                    if (header.free_stack_top < header.buffer_count - 1) {
+                        free_stack[header.free_stack_top] = buf_idx;
+                        header.free_stack_top += 1;
+                    }
+                    header.alloc_lock.store(false, .release);
+                    return;
+                }
+                if (tl_magazine.owner == 0) tl_magazine.owner = @intFromPtr(self);
+
+                // 快速路径：放入本地 Magazine (0 自旋锁)
+                if (tl_magazine.count < g_magazine_capacity) {
+                    // 维持 ref_counts 为 1 供本地复用分配
+                    ref_counts[buf_idx].store(1, .release);
+                    tl_magazine.buffers[tl_magazine.count] = buf_idx;
+                    tl_magazine.count += 1;
+                    return;
+                }
+
+                // 本地 Magazine 已满，批量将一半刷回全局 free_stack
+                lockAllocLock(header);
+                const flush_count = g_magazine_batch_refill;
+                var i: usize = 0;
+                while (i < flush_count and tl_magazine.count > 0) : (i += 1) {
+                    tl_magazine.count -= 1;
+                    const idx = tl_magazine.buffers[tl_magazine.count];
+                    ref_counts[idx].store(0, .release);
+                    if (header.free_stack_top < header.buffer_count - 1) {
+                        free_stack[header.free_stack_top] = idx;
+                        header.free_stack_top += 1;
+                    }
+                }
+                // 将当前的 buf_idx 也归还全局
+                if (header.free_stack_top < header.buffer_count - 1) {
+                    free_stack[header.free_stack_top] = buf_idx;
+                    header.free_stack_top += 1;
+                }
+                header.alloc_lock.store(false, .release);
+                return;
+            }
+        }
+    }
+    pub fn releaseBufferDirectChecked(self: *ShmContext, buf_idx: u32) !void {
+        const header = self.pool_header orelse return error.MissingSharedBufferPool;
+        const free_stack = self.free_stack orelse return error.MissingSharedBufferPool;
+        const ref_counts = self.ref_counts orelse return error.MissingSharedBufferPool;
+        if (buf_idx == 0 or buf_idx >= header.buffer_count) return error.InvalidBufferSlot;
+
+        lockAllocLock(header);
+        defer header.alloc_lock.store(false, .release);
+        while (true) {
+            const current = ref_counts[buf_idx].load(.acquire);
+            if (current == 0) return error.BufferRefcountZero;
+            if (current == 1 and header.free_stack_top >= header.buffer_count - 1) return error.FreeStackFull;
+            if (ref_counts[buf_idx].cmpxchgWeak(current, current - 1, .acq_rel, .acquire) != null) continue;
+            if (current != 1) return;
+            free_stack[header.free_stack_top] = buf_idx;
+            header.free_stack_top += 1;
+            return;
+        }
+    }
+    pub fn releaseBuffer(self: *ShmContext, buf_idx: u32) void {
+        self.releaseBufferChecked(buf_idx) catch |err| switch (err) {
+            error.MissingSharedBufferPool, error.InvalidBufferSlot, error.BufferRefcountZero => {},
+        };
+    }
+    pub fn drainLocalMagazine(self: *ShmContext) usize {
+        const header = self.pool_header orelse return 0;
+        const free_stack = self.free_stack orelse return 0;
+        const ref_counts = self.ref_counts orelse return 0;
+        if (tl_magazine.owner != @intFromPtr(self) or tl_magazine.count == 0) return 0;
+
+        lockAllocLock(header);
+        defer header.alloc_lock.store(false, .release);
+
+        var drained: usize = 0;
+        while (tl_magazine.count > 0) {
+            tl_magazine.count -= 1;
+            const idx = tl_magazine.buffers[tl_magazine.count];
+            if (idx == 0 or idx >= header.buffer_count) continue;
+            ref_counts[idx].store(0, .release);
+            if (header.free_stack_top < header.buffer_count - 1) {
+                free_stack[header.free_stack_top] = idx;
+                header.free_stack_top += 1;
+                drained += 1;
+            }
+        }
+        return drained;
+    }
+    pub fn txPushBatchWithStatus(self: *ShmContext, descs: []const ShmDescriptor) TxPushBatchResult {
+        if (descs.len == 0 or self.tx_ring == null or self.pool_header == null) return .{ .pushed = 0, .was_empty = false };
+
+        const ring = self.tx_ring.?;
+        const header = self.pool_header.?;
+        const mask = header.ring_mask;
+        const cap = header.ring_capacity;
+
+        while (true) {
+            const w = header.tx_write_index.load(.monotonic);
+            const r = header.tx_read_index.load(.monotonic);
+            const used = w -% r;
+            if (used >= cap) return .{ .pushed = 0, .was_empty = false };
+
+            const available = cap - used;
+            const to_push: u32 = @intCast(@min(descs.len, available));
+
+            const slot0 = &ring[w & mask];
+            if (slot0.sequence.load(.acquire) != w) {
+                std.atomic.spinLoopHint();
+                continue;
+            }
+
+            if (header.tx_write_index.cmpxchgWeak(w, w + to_push, .acq_rel, .acquire) == null) {
+                var i: u32 = 0;
+                while (i < to_push) : (i += 1) {
+                    const pos = w + i;
+                    const slot = &ring[pos & mask];
+                    while (slot.sequence.load(.acquire) != pos) {
+                        std.atomic.spinLoopHint();
+                    }
+                    slot.desc = descs[i];
+                    slot.sequence.store(pos + 1, .release);
+                }
+                return .{
+                    .pushed = to_push,
+                    .was_empty = (used == 0),
+                };
+            }
+        }
+    }
+
+    pub fn txPushBatch(self: *ShmContext, descs: []const ShmDescriptor) usize {
+        return self.txPushBatchWithStatus(descs).pushed;
     }
 
     pub fn getStats(self: *const ShmContext) ShmPoolStats {
@@ -182,6 +427,44 @@ pub const ShmContext = struct {
         return .normal;
     }
 
+    pub fn poolClosePushBatch(self: *ShmContext, conn_ids: []const u64) usize {
+        if (conn_ids.len == 0 or self.close_ring == null or self.pool_header == null) return 0;
+        const ring = self.close_ring.?;
+        const header = self.pool_header.?;
+        const mask = header.lifecycle_ring_mask;
+        const cap = header.lifecycle_ring_capacity;
+        if (cap == 0) return 0;
+
+        while (true) {
+            const w = header.close_write_index.load(.monotonic);
+            const r = header.close_read_index.load(.monotonic);
+            const used = w -% r;
+            if (used >= cap) return 0;
+
+            const available = cap - used;
+            const to_push: u32 = @intCast(@min(conn_ids.len, available));
+
+            const slot0 = &ring[w & mask];
+            if (slot0.sequence.load(.acquire) != w) {
+                std.atomic.spinLoopHint();
+                continue;
+            }
+
+            if (header.close_write_index.cmpxchgWeak(w, w + to_push, .acq_rel, .acquire) == null) {
+                var i: u32 = 0;
+                while (i < to_push) : (i += 1) {
+                    const pos = w + i;
+                    const slot = &ring[pos & mask];
+                    while (slot.sequence.load(.acquire) != pos) {
+                        std.atomic.spinLoopHint();
+                    }
+                    slot.conn_id = conn_ids[i];
+                    slot.sequence.store(pos + 1, .release);
+                }
+                return to_push;
+            }
+        }
+    }
 };
 
 /// 默认单例上下文（SHM 映射与环形缓冲的唯一真源）
@@ -209,41 +492,11 @@ pub const WatermarkLevel = zabi.shm_pool.WatermarkLevel;
 pub const ShmPoolStats = zabi.shm_pool.ShmPoolStats;
 
 pub fn getStats() ShmPoolStats {
-    const header = default_context.pool_header orelse return .{
-        .total_buffers = 0,
-        .free_buffers = 0,
-        .used_buffers = 0,
-        .usage_ratio = 0.0,
-        .watermark = .normal,
-    };
-    const total = header.buffer_count -| 1;
-    const free = header.free_stack_top;
-    const used = total -| free;
-    const ratio = if (total > 0) @as(f32, @floatFromInt(used)) / @as(f32, @floatFromInt(total)) else 0.0;
-    const wm: WatermarkLevel = if (ratio >= 0.85)
-        .critical
-    else if (ratio >= 0.70)
-        .warning
-    else
-        .normal;
-    return .{
-        .total_buffers = total,
-        .free_buffers = free,
-        .used_buffers = used,
-        .usage_ratio = ratio,
-        .watermark = wm,
-    };
+    return default_context.getStats();
 }
 
 pub fn getWatermark() WatermarkLevel {
-    const header = default_context.pool_header orelse return .normal;
-    const total = header.buffer_count -| 1;
-    const free = header.free_stack_top;
-    const used = total -| free;
-    const ratio = if (total > 0) @as(f32, @floatFromInt(used)) / @as(f32, @floatFromInt(total)) else 0.0;
-    if (ratio >= 0.85) return .critical;
-    if (ratio >= 0.70) return .warning;
-    return .normal;
+    return default_context.getWatermark();
 }
 
 pub const MAX_MAGAZINE_CAPACITY: usize = 1024;
@@ -260,6 +513,8 @@ pub var g_magazine_batch_refill: usize = MAGAZINE_BATCH_REFILL;
 const LocalMagazine = struct {
     buffers: [MAX_MAGAZINE_CAPACITY]u32 = [_]u32{0} ** MAX_MAGAZINE_CAPACITY,
     count: usize = 0,
+    /// 该线程缓存属于哪个 ShmContext；不同实例不得互相复用缓冲区下标。
+    owner: usize = 0,
 };
 
 threadlocal var tl_magazine: LocalMagazine = .{};
@@ -281,56 +536,11 @@ inline fn lockAllocLock(header: *ShmPoolHeader) void {
 }
 
 pub fn shmAllocBufferWithWatermark(allow_critical: bool) ?u32 {
-    // 快速路径：从本地线程私有 Magazine 栈分配 (0 自旋锁，纯下标操作 ~2ns)
-    if (tl_magazine.count > 0) {
-        tl_magazine.count -= 1;
-        const buf_idx = tl_magazine.buffers[tl_magazine.count];
-        return buf_idx;
-    }
-
-    const header = default_context.pool_header orelse return null;
-    const free_stack = default_context.free_stack orelse return null;
-    const ref_counts = default_context.ref_counts orelse return null;
-
-    // 慢路径：单次获取全局锁，批量从全局 free_stack 预充 MAGAZINE_BATCH_REFILL 块到本地 Magazine
-    lockAllocLock(header);
-    defer header.alloc_lock.store(false, .release);
-
-    if (header.free_stack_top == 0) return null;
-
-    var available = header.free_stack_top;
-    if (!allow_critical) {
-        const total = header.buffer_count -| 1;
-        const critical_reserve = total * 15 / 100;
-        if (available <= critical_reserve) {
-            return null;
-        }
-        available -= critical_reserve;
-    }
-
-    const refill_count = @min(g_magazine_batch_refill, available);
-    if (refill_count == 0) return null;
-
-    var i: usize = 0;
-    while (i < refill_count) : (i += 1) {
-        header.free_stack_top -= 1;
-        const buf_idx = free_stack[header.free_stack_top];
-        if (buf_idx == 0 or buf_idx >= header.buffer_count) continue;
-        ref_counts[buf_idx].store(1, .release);
-        tl_magazine.buffers[tl_magazine.count] = buf_idx;
-        tl_magazine.count += 1;
-    }
-
-    if (tl_magazine.count == 0) return null;
-
-    tl_magazine.count -= 1;
-    return tl_magazine.buffers[tl_magazine.count];
+    return default_context.allocBufferWithWatermark(allow_critical);
 }
-
 pub fn shmAllocBuffer() ?u32 {
-    return shmAllocBufferWithWatermark(true);
+    return default_context.allocBuffer();
 }
-
 pub fn shmGetBufferSlice(buf_idx: u32) ?[]u8 {
     return default_context.getBufferSlice(buf_idx);
 }
@@ -352,79 +562,17 @@ pub fn shmReleaseSlab(class: SlabClass, buf_idx: u32) void {
 }
 
 pub fn shmReleaseBufferChecked(buf_idx: u32) !void {
-    const header = default_context.pool_header orelse return error.MissingSharedBufferPool;
-    const free_stack = default_context.free_stack orelse return error.MissingSharedBufferPool;
-    const ref_counts = default_context.ref_counts orelse return error.MissingSharedBufferPool;
-    if (buf_idx == 0 or buf_idx >= header.buffer_count) return error.InvalidBufferSlot;
-
-    while (true) {
-        const current = ref_counts[buf_idx].load(.acquire);
-        if (current == 0) return error.BufferRefcountZero;
-        if (ref_counts[buf_idx].cmpxchgWeak(current, current - 1, .acq_rel, .acquire) == null) {
-            if (current != 1) return;
-
-            // 快速路径：放入本地 Magazine (0 自旋锁)
-            if (tl_magazine.count < g_magazine_capacity) {
-                // 维持 ref_counts 为 1 供本地复用分配
-                ref_counts[buf_idx].store(1, .release);
-                tl_magazine.buffers[tl_magazine.count] = buf_idx;
-                tl_magazine.count += 1;
-                return;
-            }
-
-            // 本地 Magazine 已满，批量将一半刷回全局 free_stack
-            lockAllocLock(header);
-            const flush_count = g_magazine_batch_refill;
-            var i: usize = 0;
-            while (i < flush_count and tl_magazine.count > 0) : (i += 1) {
-                tl_magazine.count -= 1;
-                const idx = tl_magazine.buffers[tl_magazine.count];
-                ref_counts[idx].store(0, .release);
-                if (header.free_stack_top < header.buffer_count - 1) {
-                    free_stack[header.free_stack_top] = idx;
-                    header.free_stack_top += 1;
-                }
-            }
-            // 将当前的 buf_idx 也归还全局
-            if (header.free_stack_top < header.buffer_count - 1) {
-                free_stack[header.free_stack_top] = buf_idx;
-                header.free_stack_top += 1;
-            }
-            header.alloc_lock.store(false, .release);
-            return;
-        }
-    }
+    return default_context.releaseBufferChecked(buf_idx);
 }
-
 /// UDP receive leases can outlive a client process. Return their final
 /// reference to the shared stack rather than a thread-private magazine.
 /// A crash while holding the shared lock still needs recovery.
 pub fn shmReleaseBufferDirectChecked(buf_idx: u32) !void {
-    const header = default_context.pool_header orelse return error.MissingSharedBufferPool;
-    const free_stack = default_context.free_stack orelse return error.MissingSharedBufferPool;
-    const ref_counts = default_context.ref_counts orelse return error.MissingSharedBufferPool;
-    if (buf_idx == 0 or buf_idx >= header.buffer_count) return error.InvalidBufferSlot;
-
-    lockAllocLock(header);
-    defer header.alloc_lock.store(false, .release);
-    while (true) {
-        const current = ref_counts[buf_idx].load(.acquire);
-        if (current == 0) return error.BufferRefcountZero;
-        if (current == 1 and header.free_stack_top >= header.buffer_count - 1) return error.FreeStackFull;
-        if (ref_counts[buf_idx].cmpxchgWeak(current, current - 1, .acq_rel, .acquire) != null) continue;
-        if (current != 1) return;
-        free_stack[header.free_stack_top] = buf_idx;
-        header.free_stack_top += 1;
-        return;
-    }
+    return default_context.releaseBufferDirectChecked(buf_idx);
 }
-
 pub fn shmReleaseBuffer(buf_idx: u32) void {
-    shmReleaseBufferChecked(buf_idx) catch |err| switch (err) {
-        error.MissingSharedBufferPool, error.InvalidBufferSlot, error.BufferRefcountZero => {},
-    };
+    return default_context.releaseBuffer(buf_idx);
 }
-
 pub fn txPushWithStatus(desc: ShmDescriptor) TxPushStatus {
     return default_context.txPushWithStatus(desc);
 }
@@ -438,29 +586,8 @@ pub fn txPush(desc: ShmDescriptor) bool {
 /// ref_count 恒为 1，对全局水位统计与其他线程不可见，不回收即永久丢失。
 /// 返回实际归还数量。
 pub fn shmDrainLocalMagazine() usize {
-    const header = default_context.pool_header orelse return 0;
-    const free_stack = default_context.free_stack orelse return 0;
-    const ref_counts = default_context.ref_counts orelse return 0;
-    if (tl_magazine.count == 0) return 0;
-
-    lockAllocLock(header);
-    defer header.alloc_lock.store(false, .release);
-
-    var drained: usize = 0;
-    while (tl_magazine.count > 0) {
-        tl_magazine.count -= 1;
-        const idx = tl_magazine.buffers[tl_magazine.count];
-        if (idx == 0 or idx >= header.buffer_count) continue;
-        ref_counts[idx].store(0, .release);
-        if (header.free_stack_top < header.buffer_count - 1) {
-            free_stack[header.free_stack_top] = idx;
-            header.free_stack_top += 1;
-            drained += 1;
-        }
-    }
-    return drained;
+    return default_context.drainLocalMagazine();
 }
-
 /// 当前线程 Magazine 持有量（测试/诊断用）。
 pub fn localMagazineCount() usize {
     return tl_magazine.count;
@@ -502,51 +629,12 @@ pub const TxPushBatchResult = struct {
 };
 
 pub fn txPushBatchWithStatus(descs: []const ShmDescriptor) TxPushBatchResult {
-    if (descs.len == 0 or default_context.tx_ring == null or default_context.pool_header == null) return .{ .pushed = 0, .was_empty = false };
-
-    const ring = default_context.tx_ring.?;
-    const header = default_context.pool_header.?;
-    const mask = header.ring_mask;
-    const cap = header.ring_capacity;
-
-    while (true) {
-        const w = header.tx_write_index.load(.monotonic);
-        const r = header.tx_read_index.load(.monotonic);
-        const used = w -% r;
-        if (used >= cap) return .{ .pushed = 0, .was_empty = false };
-
-        const available = cap - used;
-        const to_push: u32 = @intCast(@min(descs.len, available));
-
-        const slot0 = &ring[w & mask];
-        if (slot0.sequence.load(.acquire) != w) {
-            std.atomic.spinLoopHint();
-            continue;
-        }
-
-        if (header.tx_write_index.cmpxchgWeak(w, w + to_push, .acq_rel, .acquire) == null) {
-            var i: u32 = 0;
-            while (i < to_push) : (i += 1) {
-                const pos = w + i;
-                const slot = &ring[pos & mask];
-                while (slot.sequence.load(.acquire) != pos) {
-                    std.atomic.spinLoopHint();
-                }
-                slot.desc = descs[i];
-                slot.sequence.store(pos + 1, .release);
-            }
-            return .{
-                .pushed = to_push,
-                .was_empty = (used == 0),
-            };
-        }
-    }
+    return default_context.txPushBatchWithStatus(descs);
 }
 
 pub fn txPushBatch(descs: []const ShmDescriptor) usize {
-    return txPushBatchWithStatus(descs).pushed;
+    return default_context.txPushBatch(descs);
 }
-
 pub fn poolRxPopBatch(out_descs: []ShmDescriptor) usize {
     return poolRxPopBatchForWorker(null, out_descs);
 }
@@ -554,9 +642,9 @@ pub fn poolRxPopBatch(out_descs: []ShmDescriptor) usize {
 /// Keep ownership in the ring until consume accepts the descriptor. Holding
 /// drain_lock through the callback also preserves processing order per shard.
 /// A blocked shard does not prevent trying the remaining shards.
-pub fn poolRxConsumeForWorker(caller_worker_id: ?u16, context: anytype, comptime consume: anytype) usize {
-    const ring = default_context.rx_ring orelse return 0;
-    const header = default_context.pool_header orelse return 0;
+pub fn poolRxConsumeForWorkerIn(shm_ctx: *ShmContext, caller_worker_id: ?u16, context: anytype, comptime consume: anytype) usize {
+    const ring = shm_ctx.rx_ring orelse return 0;
+    const header = shm_ctx.pool_header orelse return 0;
     const start_shard = if (caller_worker_id) |wid| wid % zabi.shm_pool.MAX_SHM_SHARDS else 0;
     var total: usize = 0;
     for (0..zabi.shm_pool.MAX_SHM_SHARDS) |step| {
@@ -586,6 +674,10 @@ pub fn poolRxConsumeForWorker(caller_worker_id: ?u16, context: anytype, comptime
         total += accepted;
     }
     return total;
+}
+
+pub fn poolRxConsumeForWorker(caller_worker_id: ?u16, context: anytype, comptime consume: anytype) usize {
+    return poolRxConsumeForWorkerIn(&default_context, caller_worker_id, context, consume);
 }
 
 pub fn poolRxPopBatchForWorker(caller_worker_id: ?u16, out_descs: []ShmDescriptor) usize {
@@ -671,8 +763,8 @@ pub inline fn getUdpSubRing(shard_index: usize) ?*const zabi.shm_pool.ShmSubRing
     return &header.udp_rx_sub_rings[shard_index];
 }
 
-pub fn udpSubRingHasPending(shard_index: usize) bool {
-    const header = default_context.pool_header orelse return false;
+pub fn udpSubRingHasPendingIn(shm_ctx: *ShmContext, shard_index: usize) bool {
+    const header = shm_ctx.pool_header orelse return false;
     if (shard_index >= zabi.shm_pool.MAX_SHM_SHARDS) return false;
     const sub_ring = &header.udp_rx_sub_rings[shard_index];
     const r = sub_ring.read_index.load(.monotonic);
@@ -680,8 +772,12 @@ pub fn udpSubRingHasPending(shard_index: usize) bool {
     return r != w;
 }
 
-pub fn udpAnySubRingHasPending() bool {
-    const header = default_context.pool_header orelse return false;
+pub fn udpSubRingHasPending(shard_index: usize) bool {
+    return udpSubRingHasPendingIn(&default_context, shard_index);
+}
+
+pub fn udpAnySubRingHasPendingIn(shm_ctx: *ShmContext) bool {
+    const header = shm_ctx.pool_header orelse return false;
     for (0..zabi.shm_pool.MAX_SHM_SHARDS) |s| {
         const sub_ring = &header.udp_rx_sub_rings[s];
         const r = sub_ring.read_index.load(.monotonic);
@@ -691,10 +787,14 @@ pub fn udpAnySubRingHasPending() bool {
     return false;
 }
 
+pub fn udpAnySubRingHasPending() bool {
+    return udpAnySubRingHasPendingIn(&default_context);
+}
+
 /// 检查当前 Worker 专属 Sub-Ring 是否有待处理报文（精准判定，杜绝无流量 Worker 假唤醒空转）
-pub fn udpWorkerSubRingHasPending(wid: ?u16) bool {
-    const header = default_context.pool_header orelse return false;
-    const caller_wid = wid orelse tl_worker_id orelse return udpAnySubRingHasPending();
+pub fn udpWorkerSubRingHasPendingIn(shm_ctx: *ShmContext, wid: ?u16) bool {
+    const header = shm_ctx.pool_header orelse return false;
+    const caller_wid = wid orelse tl_worker_id orelse return udpAnySubRingHasPendingIn(shm_ctx);
     const w_step: usize = if (tl_worker_count > 0) @min(@as(usize, tl_worker_count), zabi.shm_pool.MAX_SHM_SHARDS) else zabi.shm_pool.MAX_SHM_SHARDS;
     var s = @as(usize, caller_wid);
     while (s < zabi.shm_pool.MAX_SHM_SHARDS) : (s += w_step) {
@@ -702,6 +802,10 @@ pub fn udpWorkerSubRingHasPending(wid: ?u16) bool {
         if (sub_ring.read_index.load(.monotonic) != sub_ring.write_index.load(.monotonic)) return true;
     }
     return false;
+}
+
+pub fn udpWorkerSubRingHasPending(wid: ?u16) bool {
+    return udpWorkerSubRingHasPendingIn(&default_context, wid);
 }
 
 pub fn poolUdpRxPopBatch(caller_worker_id: ?u16, out_descs: []zabi.shm_pool.ShmUdpDesc) usize {
@@ -822,27 +926,39 @@ fn validateUdpDescriptor(desc: zabi.shm_pool.ShmUdpDesc, buffer_count: u32) erro
 
 /// Selectively consume a port while retaining every other descriptor in the ring.
 /// Invalid metadata and descriptors remain untouched for explicit recovery.
-pub fn poolUdpRxForPort(port: u16, out: ?*zabi.shm_pool.ShmUdpDesc) error{ InvalidUdpDescriptor, InvalidUdpRingMetadata }!bool {
+pub fn poolUdpRxForPortIn(ctx: *ShmContext, port: u16, out: ?*zabi.shm_pool.ShmUdpDesc) error{ InvalidUdpDescriptor, InvalidUdpRingMetadata }!bool {
     var ignored: ?*anyopaque = null;
-    return poolUdpRxForPortImpl(port, out, &ignored, .none) catch |err| switch (err) {
+    return poolUdpRxForPortImplIn(ctx, &@import("udp_lease.zig").default_lease_context, port, out, &ignored, .none) catch |err| switch (err) {
         error.InvalidUdpDescriptor, error.InvalidUdpRingMetadata => |e| return e,
         else => unreachable, // unreachable-proof: claim is disabled for this call
     };
 }
 
+pub fn poolUdpRxForPortLeasedIn(ctx: *ShmContext, lease_ctx: *@import("udp_lease.zig").UdpLeaseContext, port: u16, out: *zabi.shm_pool.ShmUdpDesc, lease: *?*anyopaque) !bool {
+    return poolUdpRxForPortImplIn(ctx, lease_ctx, port, out, lease, .leased);
+}
+
+pub fn poolUdpRxForPortReservedIn(ctx: *ShmContext, lease_ctx: *@import("udp_lease.zig").UdpLeaseContext, port: u16, out: *zabi.shm_pool.ShmUdpDesc) !bool {
+    var ignored: ?*anyopaque = null;
+    return poolUdpRxForPortImplIn(ctx, lease_ctx, port, out, &ignored, .reserved);
+}
+
+pub fn poolUdpRxForPort(port: u16, out: ?*zabi.shm_pool.ShmUdpDesc) error{ InvalidUdpDescriptor, InvalidUdpRingMetadata }!bool {
+    return poolUdpRxForPortIn(&default_context, port, out);
+}
+
 pub fn poolUdpRxForPortLeased(port: u16, out: *zabi.shm_pool.ShmUdpDesc, lease: *?*anyopaque) !bool {
-    return poolUdpRxForPortImpl(port, out, lease, .leased);
+    return poolUdpRxForPortLeasedIn(&default_context, &@import("udp_lease.zig").default_lease_context, port, out, lease);
 }
 
 pub fn poolUdpRxForPortReserved(port: u16, out: *zabi.shm_pool.ShmUdpDesc) !bool {
-    var ignored: ?*anyopaque = null;
-    return poolUdpRxForPortImpl(port, out, &ignored, .reserved);
+    return poolUdpRxForPortReservedIn(&default_context, &@import("udp_lease.zig").default_lease_context, port, out);
 }
 
 const UdpClaim = enum { none, leased, reserved };
-fn poolUdpRxForPortImpl(port: u16, out: ?*zabi.shm_pool.ShmUdpDesc, lease: *?*anyopaque, comptime mode: UdpClaim) !bool {
-    const ring = default_context.udp_rx_ring orelse return false;
-    const header = default_context.pool_header orelse return false;
+fn poolUdpRxForPortImplIn(ctx: *ShmContext, lease_ctx: *@import("udp_lease.zig").UdpLeaseContext, port: u16, out: ?*zabi.shm_pool.ShmUdpDesc, lease: *?*anyopaque, comptime mode: UdpClaim) !bool {
+    const ring = ctx.udp_rx_ring orelse return false;
+    const header = ctx.pool_header orelse return false;
     const capacity = header.udp_sub_ring_capacity;
     const mask = header.udp_sub_ring_mask;
     if (capacity == 0 or capacity > zabi.shm_pool.DEFAULT_UDP_SUB_RING_CAPACITY or
@@ -865,16 +981,16 @@ fn poolUdpRxForPortImpl(port: u16, out: ?*zabi.shm_pool.ShmUdpDesc, lease: *?*an
             const index = shard * capacity + ((read +% offset) & mask);
             if (ring[index].dst_port != port) continue;
             const desc = ring[index];
-            try validateUdpDescriptor(desc, default_context.buffer_count);
+            try validateUdpDescriptor(desc, ctx.buffer_count);
             if (out) |dest| {
-                const maybe_gen: ?u62 = if (default_context.udp_ownership_table != null)
+                const maybe_gen: ?u62 = if (ctx.udp_ownership_table != null)
                     zabi.udp_ownership.descriptorGeneration(&desc) catch return error.InvalidUdpDescriptor
                 else
                     null;
                 switch (mode) {
                     .none => {},
-                    .leased => lease.* = try @import("udp_lease.zig").claimWithGeneration(desc.slot_id, maybe_gen),
-                    .reserved => try @import("udp_lease.zig").reserveWithGeneration(desc.slot_id, maybe_gen),
+                    .leased => lease.* = try @import("udp_lease.zig").claimWithGenerationIn(lease_ctx, desc.slot_id, maybe_gen),
+                    .reserved => try @import("udp_lease.zig").reserveWithGenerationIn(lease_ctx, desc.slot_id, maybe_gen),
                 }
                 dest.* = desc;
                 var move = offset;
@@ -942,10 +1058,10 @@ pub fn poolUdpRxClearPort(port: u16) !usize {
                         zabi.udp_ownership.descriptorGeneration(&desc) catch null
                     else
                         null;
-                    if (release_error == null) udp_lease.reserveWithGeneration(desc.slot_id, maybe_gen) catch |err| {
+                    if (release_error == null) udp_lease.reserveWithGenerationIn(&udp_lease.default_lease_context, desc.slot_id, maybe_gen) catch |err| {
                         release_error = err;
                     };
-                    if (release_error == null) udp_lease.releaseReservedRetained(desc.slot_id) catch |err| {
+                    if (release_error == null) udp_lease.releaseReservedRetainedIn(&udp_lease.default_lease_context, desc.slot_id) catch |err| {
                         release_error = err;
                     };
                 }
@@ -1050,44 +1166,8 @@ pub fn poolAcceptPopBatch(out_slots: []ShmAcceptSlot) usize {
 }
 
 pub fn poolClosePushBatch(conn_ids: []const u64) usize {
-    if (conn_ids.len == 0 or default_context.close_ring == null or default_context.pool_header == null) return 0;
-    const ring = default_context.close_ring.?;
-    const header = default_context.pool_header.?;
-    const mask = header.lifecycle_ring_mask;
-    const cap = header.lifecycle_ring_capacity;
-    if (cap == 0) return 0;
-
-    while (true) {
-        const w = header.close_write_index.load(.monotonic);
-        const r = header.close_read_index.load(.monotonic);
-        const used = w -% r;
-        if (used >= cap) return 0;
-
-        const available = cap - used;
-        const to_push: u32 = @intCast(@min(conn_ids.len, available));
-
-        const slot0 = &ring[w & mask];
-        if (slot0.sequence.load(.acquire) != w) {
-            std.atomic.spinLoopHint();
-            continue;
-        }
-
-        if (header.close_write_index.cmpxchgWeak(w, w + to_push, .acq_rel, .acquire) == null) {
-            var i: u32 = 0;
-            while (i < to_push) : (i += 1) {
-                const pos = w + i;
-                const slot = &ring[pos & mask];
-                while (slot.sequence.load(.acquire) != pos) {
-                    std.atomic.spinLoopHint();
-                }
-                slot.conn_id = conn_ids[i];
-                slot.sequence.store(pos + 1, .release);
-            }
-            return to_push;
-        }
-    }
+    return default_context.poolClosePushBatch(conn_ids);
 }
-
 
 comptime {
     if (@import("builtin").is_test) _ = @import("shm_test.zig");

@@ -17,6 +17,8 @@ pub const poll = @import("poll.zig");
 pub const udp = @import("udp.zig");
 pub const dns_query = @import("dns_query.zig");
 pub const shm = @import("shm.zig");
+pub const context = @import("context.zig");
+pub const ZlstackContext = context.ZlstackContext;
 pub const posix = @import("../../impl/posix/socket.zig");
 
 // Re-export ABI types and stats used externally
@@ -41,6 +43,7 @@ pub const UdpRecv = udp.UdpRecv;
 // Runtime lifecycle + UDS control plane (ipc_client)
 pub const initRuntime = ipc_client.initRuntime;
 pub const getDnsConfig = ipc_client.getDnsConfig;
+pub const getDnsConfigWithContext = ipc_client.getDnsConfigIn;
 pub const getWorkersCount = runtime.getWorkersCount;
 pub const setWorkersCount = runtime.setWorkersCount;
 pub const getQueueCount = runtime.getQueueCount;
@@ -78,6 +81,8 @@ pub const hasPendingAccepts = ipc_client.hasPendingAccepts;
 pub const peekPendingAcceptListenerId = ipc_client.peekPendingAcceptListenerId;
 pub const connect = ipc_client.connect;
 pub const connectIp = ipc_client.connectIp;
+pub const connectWithContext = ipc_client.connectIn;
+pub const connectIpWithContext = ipc_client.connectIpIn;
 
 // Proxy & Asynchronous Outbound (Plan v2.2)
 pub const connectAsync = posix.connectAsync;
@@ -204,4 +209,38 @@ comptime {
     if (!socket_traits.isSocketApi(@This())) {
         @compileError("backends/zlstack/socket.zig violates isSocketApi contract");
     }
+}
+
+// ==== 显式 ZlstackContext 入口（同进程多实例） ====
+pub const initRuntimeWithContext = ipc_client.initRuntimeWithContext;
+pub const listenWithContext = ipc_client.listenIn;
+pub const listenOnAllShardsWithContext = ipc_client.listenOnAllShardsIn;
+pub const acceptWithContext = ipc_client.acceptIn;
+pub const acceptOnWithContext = ipc_client.acceptOnIn;
+pub const acceptBatchWithContext = ipc_client.acceptBatchIn;
+pub const acceptBatchLocalWithContext = ipc_client.acceptBatchLocalIn;
+pub const waitOnWithContext = poll.waitOnIn;
+pub const waitOnReadyWithContext = poll.waitOnReadyIn;
+pub const reapOnWithContext = poll.reapOnIn;
+pub const reapOnBatchWithContext = poll.reapOnBatchIn;
+pub const destroyWithContext = ipc_client.destroyQuiescedRuntimeWithContext;
+
+pub fn sendWithContext(zlctx: *ZlstackContext, conn_id: u64, buf: []const u8) !usize {
+    return transfer.sendIn(zlctx.shm_ctx, zlctx.conn_ctx, conn_id, buf);
+}
+
+pub fn sendLentWithContext(zlctx: *ZlstackContext, conn_id: u64, buf: []const u8) !usize {
+    return transfer.sendLentIn(zlctx.shm_ctx, zlctx.conn_ctx, conn_id, buf);
+}
+
+pub fn recvWithContext(zlctx: *ZlstackContext, conn_id: u64, buf: []u8) !usize {
+    return transfer.recvIn(zlctx.shm_ctx, zlctx.conn_ctx, conn_id, buf);
+}
+
+pub fn recvZcTcpWithContext(zlctx: *ZlstackContext, conn_id: u64) !conn.ZcBuffer {
+    return transfer.recvZcTcpIn(zlctx.shm_ctx, zlctx.conn_ctx, conn_id);
+}
+
+pub fn sendBatchMultiWithContext(zlctx: *ZlstackContext, reqs: []const transfer.SendRequest) anyerror!usize {
+    return transfer.sendBatchMultiIn(zlctx.shm_ctx, zlctx.conn_ctx, reqs);
 }

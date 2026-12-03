@@ -719,7 +719,6 @@ fn normalizeName(name: []const u8) ![]const u8 {
     return normalized;
 }
 
-
 comptime {
     if (@import("builtin").is_test) _ = @import("dns_query_test.zig");
 }

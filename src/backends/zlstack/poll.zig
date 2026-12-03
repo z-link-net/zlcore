@@ -8,6 +8,9 @@ const conn = @import("conn.zig");
 const worker_epoll = @import("worker_epoll.zig");
 const ipc_client = @import("ipc_client.zig");
 const event_queue = @import("event_queue.zig");
+const context = @import("context.zig");
+const ZlstackContext = context.ZlstackContext;
+const default_zlstack_context = &context.default_zlstack_context;
 const close_queue = @import("close_queue.zig");
 const ffi = @import("ffi.zig");
 const socket_traits = @import("../../traits/socket.zig");
@@ -29,24 +32,32 @@ inline fn hasControlPlaneWork() bool {
     return false;
 }
 
+pub fn waitOnIn(zlctx: *ZlstackContext, worker_id: u16, timeout_ms: i32) !usize {
+    return waitOnImplIn(zlctx, worker_id, timeout_ms, false);
+}
+
 pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
-    return waitOnImpl(worker_id, timeout_ms, false);
+    return waitOnIn(default_zlstack_context, worker_id, timeout_ms);
 }
 
 /// A multiplexing caller has already observed kernel readiness for this worker.
-pub fn waitOnReady(worker_id: u16) !usize {
-    return waitOnImpl(worker_id, 0, true);
+pub fn waitOnReadyIn(zlctx: *ZlstackContext, worker_id: u16) !usize {
+    return waitOnImplIn(zlctx, worker_id, 0, true);
 }
 
-fn waitOnImpl(worker_id: u16, timeout_ms: i32, kernel_ready: bool) !usize {
-    try ipc_client.initRuntime();
+pub fn waitOnReady(worker_id: u16) !usize {
+    return waitOnReadyIn(default_zlstack_context, worker_id);
+}
+
+fn waitOnImplIn(zlctx: *ZlstackContext, worker_id: u16, timeout_ms: i32, kernel_ready: bool) !usize {
+    try ipc_client.initRuntimeWithContext(zlctx);
     // P0-PERF: 准备等待或出队前，排空所有延迟聚合的 TX eventfd 通知
     transfer.flushPendingTxNotify();
     // A signal storm can exhaust the bounded eventfd write retries. Do not
     // sleep while this thread still owns a shared-fd wake to retry.
-    if (transfer.hasPendingTxNotify()) return error.WouldBlock;
-    const actual_id = runtime.getActualWorkerId(worker_id);
-    const ws = &worker_epoll.g_worker_states[actual_id % worker_epoll.g_worker_states.len];
+    if (transfer.hasPendingTxNotifyIn(zlctx.conn_ctx)) return error.WouldBlock;
+    const actual_id = runtime.getActualWorkerIdIn(zlctx.runtime_ctx, worker_id);
+    const ws = &zlctx.worker_ctx.states[actual_id % zlctx.worker_ctx.states.len];
     ws.wait_mutex.lock();
     defer ws.wait_mutex.unlock();
 
@@ -56,18 +67,18 @@ fn waitOnImpl(worker_id: u16, timeout_ms: i32, kernel_ready: bool) !usize {
     // 传入当前 worker_id，对自己属下的连接 0 次唤醒系统调用，外部 worker 批量去重唤醒
     var fast_drained: usize = 0;
     var control_retry = false;
-    if (shm.rxRingHasPending()) {
-        const drained = event_queue.drainRxForWait(worker_id);
+    if (shm.rxRingHasPendingIn(zlctx.shm_ctx)) {
+        const drained = event_queue.drainRxForWaitIn(zlctx, worker_id);
         fast_drained = drained.consumed;
         control_retry = drained.control_retry;
     }
-    if (shm.udpWorkerSubRingHasPending(worker_id)) {
+    if (shm.udpWorkerSubRingHasPendingIn(zlctx.shm_ctx, worker_id)) {
         fast_drained += 1;
     }
     if (fast_drained > 0) {
         ws.busy_empty_streak = 0;
         ws.busy_skip_quota = 0;
-        close_queue.flushPendingCloses();
+        zlctx.close_queue_ctx.flush();
         return fast_drained;
     }
 
@@ -76,7 +87,7 @@ fn waitOnImpl(worker_id: u16, timeout_ms: i32, kernel_ready: bool) !usize {
     if (local_ready > 0) {
         ws.busy_empty_streak = 0;
         ws.busy_skip_quota = 0;
-        close_queue.flushPendingCloses();
+        zlctx.close_queue_ctx.flush();
         return local_ready;
     }
 
@@ -85,7 +96,7 @@ fn waitOnImpl(worker_id: u16, timeout_ms: i32, kernel_ready: bool) !usize {
     // 在建连活跃期（最近 2 秒有新连接），100% 执行真实 epoll_wait(0)，保证 8,000 并发长连接瞬时 0 延迟建立。
     var is_steady_state = false;
     if (timeout_ms == 0) {
-        const last_act = runtime.default_runtime.last_accept_ms.load(.acquire);
+        const last_act = zlctx.runtime_ctx.last_accept_ms.load(.acquire);
         if (last_act == 0) {
             is_steady_state = true;
         } else {
@@ -130,12 +141,12 @@ fn waitOnImpl(worker_id: u16, timeout_ms: i32, kernel_ready: bool) !usize {
         sleeping_marked = true;
 
         const cur_local = if (ws.event_queue.items.len > ws.event_head) ws.event_queue.items.len - ws.event_head else 0;
-        const my_udp_has_pending = shm.udpWorkerSubRingHasPending(worker_id);
-        const rx_pending = shm.rxRingHasPending();
+        const my_udp_has_pending = shm.udpWorkerSubRingHasPendingIn(zlctx.shm_ctx, worker_id);
+        const rx_pending = shm.rxRingHasPendingIn(zlctx.shm_ctx);
         if (cur_local > 0 or rx_pending or my_udp_has_pending) {
-            const drained: event_queue.RxDrain = if (rx_pending) event_queue.drainRxForWait(worker_id) else .{};
+            const drained: event_queue.RxDrain = if (rx_pending) event_queue.drainRxForWaitIn(zlctx, worker_id) else .{};
             control_retry = control_retry or drained.control_retry;
-            close_queue.flushPendingCloses();
+            zlctx.close_queue_ctx.flush();
             const after_local = if (ws.event_queue.items.len > ws.event_head) ws.event_queue.items.len - ws.event_head else 0;
             if (drained.consumed > 0 or after_local > 0 or my_udp_has_pending) {
                 // 真正拿到了属于当前 Worker 的数据或事件，取消睡眠标记并返回就绪数量
@@ -148,7 +159,7 @@ fn waitOnImpl(worker_id: u16, timeout_ms: i32, kernel_ready: bool) !usize {
     }
 
     // P1-PERF: 使用每 worker 独立 epoll（未初始化时回退共享 backend epoll）。
-    const epoll_fd = if (ws.epoll_fd >= 0) ws.epoll_fd else ipc.default_ipc.backend_epoll_fd;
+    const epoll_fd = if (ws.epoll_fd >= 0) ws.epoll_fd else zlctx.ipc_ctx.backend_epoll_fd;
     if (epoll_fd < 0) return error.EpollWaitFailed;
 
     var ev_count: usize = 0;
@@ -230,18 +241,18 @@ fn waitOnImpl(worker_id: u16, timeout_ms: i32, kernel_ready: bool) !usize {
             continue;
         }
         const fd = event.data.fd;
-        if (fd == (if (ws.queue_eventfd >= 0) ws.queue_eventfd else ipc.default_ipc.queue_eventfd)) {
+        if (fd == (if (ws.queue_eventfd >= 0) ws.queue_eventfd else zlctx.ipc_ctx.queue_eventfd)) {
             _ = stats.g_poll_wake_eventfd.fetchAdd(1, .monotonic);
             ipc.drainEventfd(fd);
         } else if (ipc_client.isUdsFd(fd)) {
             _ = stats.g_poll_wake_uds.fetchAdd(1, .monotonic);
-            // P0-PERF: 移除 control_mutex — pumpIpc 只在 ipc.default_ipc.uds_fd 上做非阻塞
+            // P0-PERF: 移除 control_mutex — pumpIpc 只在 zlctx.ipc_ctx.uds_fd 上做非阻塞
             // recvmsg；在途命令槽位是 std.atomic.Value + CAS 占用，这里的
             // acquire-load 窥视不需要 mutex 保护。
             // 原 double-checked locking 导致 avg=604us max=2.97s 的 mutex 争用。
             // 槽位被占用时跳过本轮 pump：响应归属由持有者线程自行收敛。
             if (ipc_client.peekInFlight() == null) {
-                _ = ipc_client.pumpIpc() catch |err| {
+                _ = ipc_client.pumpIpcIn(zlctx) catch |err| {
                     if (err == error.Eof or err == error.ReceiveFailed) {
                         std.log.warn("pumpIpc: connection lost (err={any}), closing UDS", .{err});
                         ipc_client.closeIpcConnection();
@@ -249,11 +260,11 @@ fn waitOnImpl(worker_id: u16, timeout_ms: i32, kernel_ready: bool) !usize {
                     return err;
                 };
             }
-        } else if (fd == ipc.default_ipc.app_rx_eventfd) {
+        } else if (fd == zlctx.ipc_ctx.app_rx_eventfd) {
             _ = stats.g_poll_wake_rx.fetchAdd(1, .monotonic);
             ipc.drainEventfd(fd);
             if (ipc_client.hasPendingAccepts()) {
-                event_queue.enqueueLocalEvent(worker_id, .{
+                event_queue.enqueueLocalEventIn(zlctx, worker_id, .{
                     .typ = .accept_ready,
                     .listener_id = ipc_client.peekPendingAcceptListenerId(),
                 }) catch {
@@ -261,7 +272,7 @@ fn waitOnImpl(worker_id: u16, timeout_ms: i32, kernel_ready: bool) !usize {
                 };
             }
             // P0-UDP: 唤醒持有就绪 UDP 数据包的目标 Shard Worker
-            const w_count = if (shm.tl_worker_count > 0) shm.tl_worker_count else (if (runtime.default_runtime.worker_count > 0) @as(u16, @intCast(runtime.default_runtime.worker_count)) else 1);
+            const w_count = if (shm.tl_worker_count > 0) shm.tl_worker_count else (if (zlctx.runtime_ctx.worker_count > 0) @as(u16, @intCast(zlctx.runtime_ctx.worker_count)) else 1);
             for (0..zabi.shm_pool.MAX_SHM_SHARDS) |s| {
                 if (shm.udpSubRingHasPending(s)) {
                     const target_w: u16 = if (w_count >= zabi.shm_pool.MAX_SHM_SHARDS)
@@ -272,7 +283,7 @@ fn waitOnImpl(worker_id: u16, timeout_ms: i32, kernel_ready: bool) !usize {
                     if (target_w == worker_id) {
                         count += 1;
                     } else {
-                        event_queue.wakeWorker(target_w);
+                        event_queue.wakeWorkerIn(zlctx, target_w);
                     }
                 }
             }
@@ -285,19 +296,19 @@ fn waitOnImpl(worker_id: u16, timeout_ms: i32, kernel_ready: bool) !usize {
     // P0-PERF: drainRxRing 内部是 while(true) 循环取空整个共享 RX ring，
     // 因此只需在事件循环结束后调用一次即可，循环内逐事件调用是冗余的
     // （多事件时对同一 ring 重复 pop，加剧多 worker CAS 争用）。
-    if (shm.rxRingHasPending()) {
-        count += event_queue.drainRxRingForWorker(worker_id);
+    if (shm.rxRingHasPendingIn(zlctx.shm_ctx)) {
+        count += event_queue.drainRxRingForWorkerIn(zlctx, worker_id);
     }
-    if (shm.udpWorkerSubRingHasPending(worker_id)) {
+    if (shm.udpWorkerSubRingHasPendingIn(zlctx.shm_ctx, worker_id)) {
         count += 1;
     }
     ws.mutex.lock();
     const local_len = ws.event_queue.items.len;
     ws.mutex.unlock();
 
-    close_queue.flushPendingCloses();
+    zlctx.close_queue_ctx.flush();
     if (pending_rx.default_pending_rx.pending_rx_count.load(.acquire) > 0) {
-        pending_rx.cleanupPendingRx();
+        pending_rx.cleanupPendingRxIn(&pending_rx.default_pending_rx);
     }
 
     if (local_len > 0) {
@@ -311,12 +322,25 @@ fn waitOnImpl(worker_id: u16, timeout_ms: i32, kernel_ready: bool) !usize {
     return count + local_len;
 }
 
-pub fn driveOnce() !usize {
-    close_queue.flushPendingCloses();
-    if (pending_rx.default_pending_rx.pending_rx_count.load(.acquire) > 0) {
-        pending_rx.cleanupPendingRx();
+pub fn driveOnceIn(zlctx: *ZlstackContext) !usize {
+    zlctx.close_queue_ctx.flush();
+    if (zlctx.pending_rx_ctx.pending_rx_count.load(.acquire) > 0) {
+        pending_rx.cleanupPendingRxIn(&zlctx.pending_rx_ctx);
     }
-    if (runtime.isReady()) return 0;
+    if (runtime.isReadyIn(zlctx.runtime_ctx)) return 0;
+    if (ffi.__zlstack_runtime_ready()) {
+        return ffi.zlstack_drive_once();
+    }
+    return 0;
+}
+
+pub fn driveOnce() !usize {
+    return driveOnceIn(default_zlstack_context);
+}
+
+pub fn driveAndPublishIn(zlctx: *ZlstackContext) !usize {
+    zlctx.close_queue_ctx.flush();
+    if (runtime.isReadyIn(zlctx.runtime_ctx)) return 0;
     if (ffi.__zlstack_runtime_ready()) {
         return ffi.zlstack_drive_once();
     }
@@ -324,8 +348,13 @@ pub fn driveOnce() !usize {
 }
 
 pub fn driveAndPublish() !usize {
-    close_queue.flushPendingCloses();
-    if (runtime.isReady()) return 0;
+    return driveAndPublishIn(default_zlstack_context);
+}
+
+pub fn driveAndPublishOnIn(zlctx: *ZlstackContext, worker_id: u16) !usize {
+    _ = worker_id;
+    zlctx.close_queue_ctx.flush();
+    if (runtime.isReadyIn(zlctx.runtime_ctx)) return 0;
     if (ffi.__zlstack_runtime_ready()) {
         return ffi.zlstack_drive_once();
     }
@@ -333,27 +362,21 @@ pub fn driveAndPublish() !usize {
 }
 
 pub fn driveAndPublishOn(worker_id: u16) !usize {
-    _ = worker_id;
-    close_queue.flushPendingCloses();
-    if (runtime.isReady()) return 0;
-    if (ffi.__zlstack_runtime_ready()) {
-        return ffi.zlstack_drive_once();
-    }
-    return 0;
+    return driveAndPublishOnIn(default_zlstack_context, worker_id);
 }
 
-pub fn reapOn(worker_id: u16) ?SocketEvent {
-    if (event_queue.dequeueLocalEvent(worker_id)) |event| return event;
+pub fn reapOnIn(zlctx: *ZlstackContext, worker_id: u16) ?SocketEvent {
+    if (event_queue.dequeueLocalEventIn(zlctx, worker_id)) |event| return event;
     const posix = @import("../../impl/posix/socket.zig");
     if (posix.reapOn(worker_id)) |event| return event;
     // 在现代 IPC 模式下，事件全部由 SHM RX ring 和 UDS 控制面推送至本地队列；
     // 快速短路，消除热路径上穿透旧 direct in-process 轮询的冗余 FFI 与状态探测。
-    if (runtime.isReady()) return null;
+    if (runtime.isReadyIn(zlctx.runtime_ctx)) return null;
     if (!ffi.__zlstack_runtime_ready()) return null;
     const c_ev = ffi.zlstack_reap_on(worker_id);
     if (c_ev.conn_id == 0 and c_ev.listener_id == 0) return null;
     const handle = if (c_ev.conn_id != 0) c_ev.conn_id else c_ev.listener_id;
-    if (conn.isIpcOwned(handle)) return null;
+    if (conn.isIpcOwnedIn(zlctx.conn_ctx, handle)) return null;
     return SocketEvent{
         .typ = c_ev.typ,
         .conn_id = c_ev.conn_id,
@@ -363,14 +386,22 @@ pub fn reapOn(worker_id: u16) ?SocketEvent {
     };
 }
 
-pub fn reapOnBatch(worker_id: u16, out: []SocketEvent) usize {
-    var count = event_queue.dequeueLocalEventBatch(worker_id, out);
+pub fn reapOn(worker_id: u16) ?SocketEvent {
+    return reapOnIn(default_zlstack_context, worker_id);
+}
+
+pub fn reapOnBatchIn(zlctx: *ZlstackContext, worker_id: u16, out: []SocketEvent) usize {
+    var count = event_queue.dequeueLocalEventBatchIn(zlctx, worker_id, out);
     if (count < out.len) {
         const posix = @import("../../impl/posix/socket.zig");
         count += posix.reapOnBatch(worker_id, out[count..]);
     }
-    if (count == out.len or runtime.isReady() or !ffi.__zlstack_runtime_ready()) return count;
+    if (count == out.len or runtime.isReadyIn(zlctx.runtime_ctx) or !ffi.__zlstack_runtime_ready()) return count;
     return reapOnBatchFfiFallback(worker_id, out, count);
+}
+
+pub fn reapOnBatch(worker_id: u16, out: []SocketEvent) usize {
+    return reapOnBatchIn(default_zlstack_context, worker_id, out);
 }
 
 fn reapOnBatchFfiFallback(worker_id: u16, out: []SocketEvent, count_in: usize) usize {

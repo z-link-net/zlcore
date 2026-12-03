@@ -69,13 +69,21 @@ pub const RuntimeContext = struct {
 
 pub var default_runtime: RuntimeContext = .{};
 
+pub inline fn isReadyIn(ctx: *RuntimeContext) bool {
+    return ctx.isReady();
+}
+
 pub inline fn isReady() bool {
-    return default_runtime.isReady();
+    return isReadyIn(&default_runtime);
 }
 
 /// daemon 断开会话后返回 true（上层 worker 循环据此快速失败而非静默空转）。
+pub inline fn isSessionLostIn(ctx: *RuntimeContext) bool {
+    return ctx.isSessionLost();
+}
+
 pub inline fn isSessionLost() bool {
-    return default_runtime.isSessionLost();
+    return isSessionLostIn(&default_runtime);
 }
 
 pub inline fn monotonicNowMs() i64 {
@@ -84,12 +92,20 @@ pub inline fn monotonicNowMs() i64 {
     return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
 }
 
+pub inline fn recordAcceptActivityIn(ctx: *RuntimeContext) void {
+    ctx.recordAcceptActivity();
+}
+
 pub inline fn recordAcceptActivity() void {
-    default_runtime.recordAcceptActivity();
+    recordAcceptActivityIn(&default_runtime);
+}
+
+pub inline fn lockControlMutexIn(ctx: *RuntimeContext, comptime caller: []const u8) void {
+    ctx.lockControlMutex(caller);
 }
 
 pub inline fn lockControlMutex(comptime caller: []const u8) void {
-    default_runtime.lockControlMutex(caller);
+    lockControlMutexIn(&default_runtime, caller);
 }
 
 fn readCountFromConfig(allocator: std.mem.Allocator, section_name: []const u8, key_name: []const u8) ?usize {
@@ -154,17 +170,25 @@ fn isManyToManyFromFile(allocator: std.mem.Allocator) bool {
     return false;
 }
 
-pub fn isManyToMany(allocator: std.mem.Allocator) bool {
+pub fn isManyToManyIn(ctx: *RuntimeContext, allocator: std.mem.Allocator) bool {
     _ = allocator;
-    return default_runtime.is_many_to_many;
+    return ctx.is_many_to_many;
 }
 
-pub fn getActualWorkerId(worker_id: u16) u16 {
-    if (isManyToMany(std.heap.c_allocator)) {
-        const q_count = getQueueCount(std.heap.c_allocator);
+pub fn isManyToMany(allocator: std.mem.Allocator) bool {
+    return isManyToManyIn(&default_runtime, allocator);
+}
+
+pub fn getActualWorkerIdIn(ctx: *RuntimeContext, worker_id: u16) u16 {
+    if (isManyToManyIn(ctx, std.heap.c_allocator)) {
+        const q_count = getQueueCountIn(ctx, std.heap.c_allocator);
         return @intCast(q_count + worker_id);
     }
     return worker_id;
+}
+
+pub fn getActualWorkerId(worker_id: u16) u16 {
+    return getActualWorkerIdIn(&default_runtime, worker_id);
 }
 
 pub fn getWorkersCount(allocator: std.mem.Allocator) usize {
@@ -180,10 +204,14 @@ pub fn getWorkersCount(allocator: std.mem.Allocator) usize {
     return 1;
 }
 
-pub fn setWorkersCount(count: usize) void {
+pub fn setWorkersCountIn(ctx: *RuntimeContext, count: usize) void {
     if (count > 0) {
-        default_runtime.worker_count = count;
+        ctx.worker_count = count;
     }
+}
+
+pub fn setWorkersCount(count: usize) void {
+    setWorkersCountIn(&default_runtime, count);
 }
 
 fn getQueueCountFromFile(allocator: std.mem.Allocator) usize {
@@ -196,15 +224,23 @@ fn getQueueCountFromFile(allocator: std.mem.Allocator) usize {
     return 1;
 }
 
-pub fn getQueueCount(allocator: std.mem.Allocator) usize {
+pub fn getQueueCountIn(ctx: *RuntimeContext, allocator: std.mem.Allocator) usize {
     _ = allocator;
-    return default_runtime.queue_count;
+    return ctx.queue_count;
+}
+
+pub fn getQueueCount(allocator: std.mem.Allocator) usize {
+    return getQueueCountIn(&default_runtime, allocator);
+}
+
+pub fn loadRuntimeConfigIn(ctx: *RuntimeContext, allocator: std.mem.Allocator) void {
+    ctx.worker_count = getWorkersCount(allocator);
+    ctx.is_many_to_many = isManyToManyFromFile(allocator);
+    ctx.queue_count = getQueueCountFromFile(allocator);
 }
 
 pub fn loadRuntimeConfig(allocator: std.mem.Allocator) void {
-    default_runtime.worker_count = getWorkersCount(allocator);
-    default_runtime.is_many_to_many = isManyToManyFromFile(allocator);
-    default_runtime.queue_count = getQueueCountFromFile(allocator);
+    loadRuntimeConfigIn(&default_runtime, allocator);
 }
 
 // ==== P1-3 盲区确定性单测：runtime 状态机 / 时钟 / worker 映射 / 配置加载 ====

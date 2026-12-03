@@ -138,4 +138,28 @@ pub fn build(b: *std.Build) void {
         const run_backend_tests = b.addRunArtifact(backend_tests);
         test_step.dependOn(&run_backend_tests.step);
     }
+
+    // 双 daemon 端到端探针：需要特权网络环境，默认不参与 zig build test。
+    {
+        const e2e_mod = b.createModule(.{
+            .root_source_file = b.path("src/multi_instance_e2e.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        e2e_mod.addImport("zlstack_abi", zabi_dep.module("zlstack_abi"));
+        const e2e_tests = b.addTest(.{ .root_module = e2e_mod });
+        const run_e2e = b.addRunArtifact(e2e_tests);
+        const e2e_step = b.step("test-multi-instance-e2e", "Run two-daemon multi-instance E2E probe");
+        e2e_step.dependOn(&run_e2e.step);
+
+        const e2e_probe = b.addExecutable(.{
+            .name = "multi_instance_probe",
+            .root_module = e2e_mod,
+        });
+        b.installArtifact(e2e_probe);
+        const install_probe = b.addInstallArtifact(e2e_probe, .{});
+        const probe_step = b.step("multi-instance-probe", "Build two-daemon multi-instance E2E probe");
+        probe_step.dependOn(&install_probe.step);
+    }
 }

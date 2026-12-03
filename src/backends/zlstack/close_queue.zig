@@ -14,6 +14,10 @@ pub const CloseQueueContext = struct {
     pending_closes_mutex: Mutex = .{},
     pending_closes: std.ArrayList(u64) = std.ArrayList(u64).empty,
     pending_close_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    /// Dependency handles: an isolated close queue can point at its own
+    /// SHM/IPC contexts instead of the process-wide defaults.
+    shm_ctx: *shm.ShmContext = &shm.default_context,
+    ipc_ctx: *ipc.IpcContext = &ipc.default_ipc,
 
     pub fn flush(self: *CloseQueueContext) void {
         if (self.pending_close_count.load(.acquire) == 0) return;
@@ -28,7 +32,7 @@ pub const CloseQueueContext = struct {
         var i: usize = 0;
 
         // P0-PERF: 优先尝试通过 AppControlShm close_entries 无锁批量投递断连请求
-        if (shm.default_context.control_shm) |ctrl_shm| {
+        if (self.shm_ctx.control_shm) |ctrl_shm| {
             var close_entries: [128]zabi.AppCloseEntry = undefined;
             while (i < self.pending_closes.items.len) {
                 const remaining = self.pending_closes.items.len - i;
@@ -47,15 +51,15 @@ pub const CloseQueueContext = struct {
                 _ = stats.g_ipc_close_calls.fetchAdd(pushed, .monotonic);
                 if (pushed < batch_size) break;
             }
-        } else if (shm.default_context.close_ring != null) {
-            const pushed = shm.poolClosePushBatch(self.pending_closes.items);
+        } else if (self.shm_ctx.close_ring != null) {
+            const pushed = self.shm_ctx.poolClosePushBatch(self.pending_closes.items);
             if (pushed > 0) {
                 i += pushed;
                 _ = stats.g_ipc_close_calls.fetchAdd(pushed, .monotonic);
             }
         }
 
-        const conn_count = if (ipc.default_ipc.ipc_connection_count > 0) ipc.default_ipc.ipc_connection_count else 1;
+        const conn_count = if (self.ipc_ctx.ipc_connection_count > 0) self.ipc_ctx.ipc_connection_count else 1;
         var conn_idx: usize = 0;
         var blocked_count: usize = 0;
         while (i < self.pending_closes.items.len) {
@@ -64,7 +68,7 @@ pub const CloseQueueContext = struct {
             // 下逐连接 close_conn 的 N 次 sendmsg + N 次 UDS 往返（UDS 拥塞根因）。
             // close_conn=5 单发接口仍保留，供旧版/非批处理客户端向后兼容。
             const target_idx = conn_idx % conn_count;
-            const target_fd = if (ipc.default_ipc.ipc_connections[target_idx].uds_fd >= 0) ipc.default_ipc.ipc_connections[target_idx].uds_fd else ipc.default_ipc.uds_fd;
+            const target_fd = if (self.ipc_ctx.ipc_connections[target_idx].uds_fd >= 0) self.ipc_ctx.ipc_connections[target_idx].uds_fd else self.ipc_ctx.uds_fd;
             const remaining = self.pending_closes.items.len - i;
             const batch_size: usize = @min(remaining, zabi.ipc.CLOSE_BATCH_MAX);
             var batch = CloseBatchReq{
@@ -126,7 +130,7 @@ pub const CloseQueueContext = struct {
             // 队列 OOM：绝不能静默丢弃 close，否则 daemon 侧连接/fd 永久泄漏。
             // 退化到单条 UDS close_conn（慢路径，但保证最终一致）。
             const req = CloseConnReq{ .conn_id = conn_id };
-            ipc.sendIpcRecord(ipc.default_ipc.uds_fd, .close_conn, std.mem.asBytes(&req)) catch {
+            ipc.sendIpcRecord(self.ipc_ctx.uds_fd, .close_conn, std.mem.asBytes(&req)) catch {
                 // UDS 也不可用（daemon 失联）：只能计数，等待 daemon 重启后的
                 // 全量清理。此处不增加 pending_close_count，保持"计数 == 队列长度"
                 // 的不变式，避免 hasControlPlaneWork() 永久假阳性空转。
@@ -205,39 +209,26 @@ test "close_queue: enqueuePendingClose keeps count and queue length in sync" { /
 
 test "close_queue: flushPendingCloses drains the queue and clears count when every transport is dead" {
     const testing = std.testing;
-    const saved_uds = ipc.default_ipc.uds_fd;
-    const saved_conns = ipc.default_ipc.ipc_connections;
-    const saved_ctrl = shm.default_context.control_shm;
-    const saved_ring = shm.default_context.close_ring;
-    const saved_conn_count = ipc.default_ipc.ipc_connection_count;
-    // 全通道不可用：无 control shm、无旧 close ring、UDS fd 已死（EBADF=永久错误分支）。
-    ipc.default_ipc.uds_fd = -1;
-    ipc.default_ipc.ipc_connections = [_]ipc.IpcConnection{.{}} ** ipc.MAX_IPC_CONNECTIONS;
-    ipc.default_ipc.ipc_connection_count = 0;
-    shm.default_context.control_shm = null;
-    shm.default_context.close_ring = null;
-    defer {
-        ipc.default_ipc.uds_fd = saved_uds;
-        ipc.default_ipc.ipc_connections = saved_conns;
-        ipc.default_ipc.ipc_connection_count = saved_conn_count;
-        shm.default_context.control_shm = saved_ctrl;
-        shm.default_context.close_ring = saved_ring;
-    }
+    // Isolated contexts: no control shm, no legacy close ring, dead UDS fd.
+    var shm_ctx: shm.ShmContext = .{};
+    var ipc_ctx = ipc.IpcContext{ .uds_fd = -1 };
+    var queue = CloseQueueContext{ .shm_ctx = &shm_ctx, .ipc_ctx = &ipc_ctx };
+    defer queue.pending_closes.deinit(std.heap.c_allocator);
 
-    flushPendingCloses(); // 清掉历史残留，建立干净基线
-    const before = default_close_queue.pending_close_count.load(.acquire);
+    queue.flush();
+    const before = queue.pending_close_count.load(.acquire);
     try testing.expectEqual(@as(usize, 0), before);
 
-    enqueuePendingClose(95001);
-    enqueuePendingClose(95002);
-    try testing.expectEqual(@as(usize, 2), default_close_queue.pending_close_count.load(.acquire));
-    try testing.expectEqual(@as(usize, 2), default_close_queue.pending_closes.items.len);
+    queue.enqueue(95001);
+    queue.enqueue(95002);
+    try testing.expectEqual(@as(usize, 2), queue.pending_close_count.load(.acquire));
+    try testing.expectEqual(@as(usize, 2), queue.pending_closes.items.len);
 
-    flushPendingCloses();
+    queue.flush();
     // 永久性错误批次被丢弃推进（防死循环设计），队列与计数必须双双归零，
     // 维持「计数 == 队列长度」不变式，避免 hasControlPlaneWork 永久假阳性。
-    try testing.expectEqual(@as(usize, 0), default_close_queue.pending_close_count.load(.acquire));
-    try testing.expectEqual(@as(usize, 0), default_close_queue.pending_closes.items.len);
+    try testing.expectEqual(@as(usize, 0), queue.pending_close_count.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), queue.pending_closes.items.len);
 }
 
 test "close_queue: independent CloseQueueContext instances isolate state" {

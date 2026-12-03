@@ -5,17 +5,24 @@ const ipc = @import("ipc.zig");
 const shm = @import("shm.zig");
 const runtime = @import("runtime.zig");
 const ipc_client = @import("ipc_client.zig");
+const context = @import("context.zig");
+const ZlstackContext = context.ZlstackContext;
+const default_zlstack_context = &context.default_zlstack_context;
 
 /// Returns the daemon DNS settings without probing old daemons.
-pub fn getDnsConfig() !zabi.ipc.GetDnsConfigResp {
-    try ipc_client.initRuntime();
-    if (!ipc_client.dns_config_supported.load(.acquire)) return error.Unsupported;
-    runtime.lockControlMutex("getDnsConfig");
-    defer runtime.default_runtime.control_mutex.unlock();
-    const resp = try ipc_client.issueIpcCommand(ipc.default_ipc.uds_fd, zabi.ipc.GetDnsConfigResp, .get_dns_config, zabi.ipc.GetDnsConfigReq{}, null, null);
+pub fn getDnsConfigIn(zlctx: *ZlstackContext) !zabi.ipc.GetDnsConfigResp {
+    try ipc_client.initRuntimeWithContext(zlctx);
+    if (!zlctx.ipc_ctx.dns_config_supported.load(.acquire)) return error.Unsupported;
+    runtime.lockControlMutexIn(zlctx.runtime_ctx, "getDnsConfig");
+    defer zlctx.runtime_ctx.control_mutex.unlock();
+    const resp = try ipc_client.issueIpcCommandIn(zlctx, zlctx.ipc_ctx.uds_fd, zabi.ipc.GetDnsConfigResp, .get_dns_config, zabi.ipc.GetDnsConfigReq{}, null, null);
     if (resp.status != 0) return ipc_client.mapIpcError(resp.status);
     try validateDnsConfig(resp);
     return resp;
+}
+
+pub fn getDnsConfig() !zabi.ipc.GetDnsConfigResp {
+    return getDnsConfigIn(default_zlstack_context);
 }
 
 pub fn validateDnsConfig(resp: zabi.ipc.GetDnsConfigResp) !void {
@@ -26,14 +33,18 @@ pub fn validateDnsConfig(resp: zabi.ipc.GetDnsConfigResp) !void {
 }
 
 /// Only call after initRuntime; absent capability means an older daemon.
-pub fn prepareUdpOwnershipInternal() !zabi.udp_ownership.Mapping {
-    if (!ipc_client.udp_ownership_prepare_supported.load(.acquire)) return error.Unsupported;
-    runtime.lockControlMutex("prepareUdpOwnership");
-    defer runtime.default_runtime.control_mutex.unlock();
+pub fn prepareUdpOwnershipInternalIn(zlctx: *ZlstackContext) !zabi.udp_ownership.Mapping {
+    if (!zlctx.ipc_ctx.udp_ownership_prepare_supported.load(.acquire)) return error.Unsupported;
+    runtime.lockControlMutexIn(zlctx.runtime_ctx, "prepareUdpOwnership");
+    defer zlctx.runtime_ctx.control_mutex.unlock();
     const req = zabi.ipc.PrepareUdpOwnershipReq{};
-    var record = try ipc_client.sendSyncRecord(.prepare_udp_ownership, std.mem.asBytes(&req));
+    var record = try ipc_client.sendSyncRecordIn(zlctx, .prepare_udp_ownership, std.mem.asBytes(&req));
     defer record.closeFds();
-    return decodePreparedUdpOwnership(&record, shm.default_context.buffer_count);
+    return decodePreparedUdpOwnership(&record, zlctx.shm_ctx.buffer_count);
+}
+
+pub fn prepareUdpOwnershipInternal() !zabi.udp_ownership.Mapping {
+    return prepareUdpOwnershipInternalIn(default_zlstack_context);
 }
 
 pub fn prepareUdpOwnership() !zabi.udp_ownership.Mapping {
@@ -41,12 +52,12 @@ pub fn prepareUdpOwnership() !zabi.udp_ownership.Mapping {
     return prepareUdpOwnershipInternal();
 }
 
-pub fn activateUdpOwnershipInternal(incarnation: [16]u8) !void {
-    if (!ipc_client.udp_ownership_prepare_supported.load(.acquire)) return error.Unsupported;
-    runtime.lockControlMutex("activateUdpOwnership");
-    defer runtime.default_runtime.control_mutex.unlock();
+pub fn activateUdpOwnershipInternalIn(zlctx: *ZlstackContext, incarnation: [16]u8) !void {
+    if (!zlctx.ipc_ctx.udp_ownership_prepare_supported.load(.acquire)) return error.Unsupported;
+    runtime.lockControlMutexIn(zlctx.runtime_ctx, "activateUdpOwnership");
+    defer zlctx.runtime_ctx.control_mutex.unlock();
     const req = zabi.ipc.ActivateUdpOwnershipReq{ .incarnation = incarnation };
-    var record = try ipc_client.sendSyncRecord(.activate_udp_ownership, std.mem.asBytes(&req));
+    var record = try ipc_client.sendSyncRecordIn(zlctx, .activate_udp_ownership, std.mem.asBytes(&req));
     defer record.closeFds();
     if (record.payload_len != @sizeOf(zabi.ipc.ActivateUdpOwnershipResp)) return error.InvalidResponse;
     const resp: *align(1) const zabi.ipc.ActivateUdpOwnershipResp = @ptrCast(record.payload[0..@sizeOf(zabi.ipc.ActivateUdpOwnershipResp)].ptr);
@@ -54,6 +65,10 @@ pub fn activateUdpOwnershipInternal(incarnation: [16]u8) !void {
     if (resp.version != 1 or resp.reserved != 0 or !std.mem.eql(u8, &resp.incarnation, &incarnation)) {
         return error.InvalidResponse;
     }
+}
+
+pub fn activateUdpOwnershipInternal(incarnation: [16]u8) !void {
+    return activateUdpOwnershipInternalIn(default_zlstack_context, incarnation);
 }
 
 pub fn activateUdpOwnership(incarnation: [16]u8) !void {
@@ -74,19 +89,23 @@ pub fn decodePreparedUdpOwnership(record: *ipc.IpcRecord, expected_count: u32) !
     return zabi.udp_ownership.Mapping.attach(record.fds[0], expected_count, resp.incarnation) catch return error.InvalidResponse;
 }
 
+pub fn supportsUdpAutoIn(zlctx: *ZlstackContext) bool {
+    return zlctx.ipc_ctx.udp_auto_supported.load(.acquire);
+}
+
 pub fn supportsUdpAuto() bool {
-    return ipc_client.udp_auto_supported.load(.acquire);
+    return supportsUdpAutoIn(default_zlstack_context);
 }
 
 test "ipc_client_ext: DNS config does not probe an unsupported daemon" {
     const old_state = runtime.default_runtime.init_state.load(.acquire);
-    const old_capability = ipc_client.dns_config_supported.load(.acquire);
+    const old_capability = ipc.default_ipc.dns_config_supported.load(.acquire);
     defer {
         runtime.default_runtime.init_state.store(old_state, .release);
-        ipc_client.dns_config_supported.store(old_capability, .release);
+        ipc.default_ipc.dns_config_supported.store(old_capability, .release);
     }
     runtime.default_runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
-    ipc_client.dns_config_supported.store(false, .release);
+    ipc.default_ipc.dns_config_supported.store(false, .release);
     try std.testing.expectError(error.Unsupported, getDnsConfig());
 }
 
@@ -106,12 +125,12 @@ test "ipc_client_ext: DNS settings reject malformed daemon responses" {
 
 test "ipc_client_ext: automatic UDP bind does not probe an older daemon" {
     const old_state = runtime.default_runtime.init_state.load(.acquire);
-    const old_capability = ipc_client.udp_auto_supported.load(.acquire);
+    const old_capability = ipc.default_ipc.udp_auto_supported.load(.acquire);
     defer {
         runtime.default_runtime.init_state.store(old_state, .release);
-        ipc_client.udp_auto_supported.store(old_capability, .release);
+        ipc.default_ipc.udp_auto_supported.store(old_capability, .release);
     }
     runtime.default_runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
-    ipc_client.udp_auto_supported.store(false, .release);
+    ipc.default_ipc.udp_auto_supported.store(false, .release);
     try std.testing.expectError(error.Unsupported, @import("udp.zig").udpOpenAuto());
 }

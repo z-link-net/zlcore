@@ -58,6 +58,20 @@ pub const IpcContext = struct {
     /// App 级共享通知通道（替代逐连接 eventfd）。
     app_rx_eventfd: i32 = -1,
     app_tx_eventfd: i32 = -1,
+    /// In-flight control command slot for this context (0 = free).
+    in_flight_slot: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    /// Serializes close/teardown for this context.
+    close_mutex: Mutex = .{},
+    /// Primary poller descriptors deferred until quiesced teardown.
+    retired_primary_epoll: i32 = -1,
+    retired_primary_queue: i32 = -1,
+    /// Accept round-robin cursor and batch lock for this context.
+    accept_conn_rr: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    accept_batch_mutex: Mutex = .{},
+    /// Capabilities negotiated with this session's daemon.
+    dns_config_supported: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    udp_auto_supported: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    udp_ownership_prepare_supported: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// 多连接 IPC 池：每个连接独立处理 IPC 消息，实现并行 accept_conn 处理。
     ipc_connections: [MAX_IPC_CONNECTIONS]IpcConnection = [_]IpcConnection{.{}} ** MAX_IPC_CONNECTIONS,
     ipc_connection_count: usize = 0,
@@ -97,6 +111,24 @@ pub const IpcContext = struct {
             @intCast(fd),
             0,
         );
+    }
+
+    /// Close every owned descriptor and reset all fields. Idempotent, and safe
+    /// on partially initialized state. `ipc_connections[0]` normally aliases
+    /// the primary descriptors, so those are closed exactly once here.
+    pub fn deinit(self: *IpcContext) void {
+        for (self.ipc_connections[0..self.ipc_connection_count]) |*connection| {
+            if (connection.uds_fd >= 0 and connection.uds_fd != self.uds_fd) _ = std.os.linux.close(connection.uds_fd);
+            if (connection.backend_epoll_fd >= 0 and connection.backend_epoll_fd != self.backend_epoll_fd) _ = std.os.linux.close(connection.backend_epoll_fd);
+            if (connection.queue_eventfd >= 0 and connection.queue_eventfd != self.queue_eventfd) _ = std.os.linux.close(connection.queue_eventfd);
+            connection.* = .{};
+        }
+        if (self.uds_fd >= 0) _ = std.os.linux.close(self.uds_fd);
+        if (self.backend_epoll_fd >= 0) _ = std.os.linux.close(self.backend_epoll_fd);
+        if (self.queue_eventfd >= 0) _ = std.os.linux.close(self.queue_eventfd);
+        if (self.app_rx_eventfd >= 0) _ = std.os.linux.close(self.app_rx_eventfd);
+        if (self.app_tx_eventfd >= 0 and self.app_tx_eventfd != self.app_rx_eventfd) _ = std.os.linux.close(self.app_tx_eventfd);
+        self.* = .{};
     }
 };
 
@@ -142,12 +174,20 @@ pub fn connectUnixSeqpacket(path: []const u8) !i32 {
     return fd;
 }
 
+pub fn epollAddIn(ctx: *IpcContext, fd: i32, events: u32) !void {
+    return ctx.epollAdd(fd, events);
+}
+
 pub fn epollAdd(fd: i32, events: u32) !void {
-    return default_ipc.epollAdd(fd, events);
+    return epollAddIn(&default_ipc, fd, events);
+}
+
+pub fn epollDelIn(ctx: *IpcContext, fd: i32) void {
+    ctx.epollDel(fd);
 }
 
 pub fn epollDel(fd: i32) void {
-    default_ipc.epollDel(fd);
+    epollDelIn(&default_ipc, fd);
 }
 
 pub fn createConnectionEpoll(conn: *IpcConnection) !void {
@@ -194,25 +234,29 @@ pub fn connEpollDel(conn: *const IpcConnection, fd: i32) void {
     );
 }
 
-pub fn createBackendPoller() !void {
-    if (default_ipc.backend_epoll_fd >= 0) return;
+pub fn createBackendPollerIn(ctx: *IpcContext) !void {
+    if (ctx.backend_epoll_fd >= 0) return;
     const epoll_raw = std.os.linux.syscall1(std.os.linux.SYS.epoll_create1, 0);
     if (std.os.linux.errno(epoll_raw) != .SUCCESS) return error.EpollCreateFailed;
-    default_ipc.backend_epoll_fd = @intCast(epoll_raw);
+    ctx.backend_epoll_fd = @intCast(epoll_raw);
     errdefer {
-        _ = std.os.linux.close(default_ipc.backend_epoll_fd);
-        default_ipc.backend_epoll_fd = -1;
+        _ = std.os.linux.close(ctx.backend_epoll_fd);
+        ctx.backend_epoll_fd = -1;
     }
 
     const efd_raw = std.os.linux.eventfd(0, std.os.linux.EFD.NONBLOCK | std.os.linux.EFD.CLOEXEC);
     if (std.os.linux.errno(efd_raw) != .SUCCESS) return error.EventFdCreateFailed;
-    default_ipc.queue_eventfd = @intCast(efd_raw);
+    ctx.queue_eventfd = @intCast(efd_raw);
     errdefer {
-        _ = std.os.linux.close(default_ipc.queue_eventfd);
-        default_ipc.queue_eventfd = -1;
+        _ = std.os.linux.close(ctx.queue_eventfd);
+        ctx.queue_eventfd = -1;
     }
-    try epollAdd(default_ipc.queue_eventfd, std.os.linux.EPOLL.IN);
-    try epollAdd(default_ipc.uds_fd, std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP);
+    try epollAddIn(ctx, ctx.queue_eventfd, std.os.linux.EPOLL.IN);
+    try epollAddIn(ctx, ctx.uds_fd, std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP);
+}
+
+pub fn createBackendPoller() !void {
+    return createBackendPollerIn(&default_ipc);
 }
 
 pub fn drainEventfd(fd: i32) void {
@@ -558,4 +602,27 @@ test "ipc: independent IpcContext instances isolate state" {
     try std.testing.expectEqual(@as(usize, 0), ctx_b.ipc_connection_count);
     try std.testing.expectEqual(@as(i32, -1), default_ipc.uds_fd);
     try std.testing.expect(!default_ipc.ipc_connected);
+}
+
+test "ipc: IpcContext.deinit closes owned fds only once and is idempotent" {
+    var ctx_a: IpcContext = .{};
+    var ctx_b: IpcContext = .{};
+    const raw_a = std.os.linux.eventfd(0, std.os.linux.EFD.CLOEXEC);
+    const raw_b = std.os.linux.eventfd(0, std.os.linux.EFD.CLOEXEC);
+
+    ctx_a.app_rx_eventfd = @intCast(raw_a);
+    ctx_a.app_tx_eventfd = @intCast(raw_a);
+    ctx_a.uds_fd = -1;
+    ctx_b.app_rx_eventfd = @intCast(raw_b);
+    ctx_b.app_tx_eventfd = @intCast(raw_b);
+    ctx_b.uds_fd = -1;
+
+    ctx_a.deinit();
+
+    try std.testing.expectEqual(@as(i32, -1), ctx_a.app_rx_eventfd);
+    try std.testing.expectEqual(std.os.linux.E.BADF, std.os.linux.errno(std.os.linux.fcntl(@intCast(raw_a), std.os.linux.F.GETFD, 0)));
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(std.os.linux.fcntl(@intCast(raw_b), std.os.linux.F.GETFD, 0)));
+
+    ctx_a.deinit();
+    ctx_b.deinit();
 }

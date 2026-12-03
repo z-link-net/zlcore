@@ -21,6 +21,7 @@ fn checkRxTerminal(c: *const conn.Connection) error{ConnectionResetByPeer}!void 
 
 threadlocal var tl_pending_tx_notifies: usize = 0;
 threadlocal var tl_unique_fds: [16]i32 = [_]i32{-1} ** 16;
+threadlocal var tl_fd_owner: [16]?*conn.ConnTableContext = @splat(null);
 threadlocal var tl_fd_count: usize = 0;
 threadlocal var tl_retained_app_fd: i32 = -1;
 
@@ -47,7 +48,7 @@ fn writeTxEventfd(fd: i32, comptime writeFn: anytype) std.os.linux.E {
 /// 把 fd 并入当前线程的待通知集合。集合满 16 个时先落盘再复用槽位：
 /// 原实现「满则静默丢弃」会让第 17 个 fd 的唤醒永久丢失，daemon 阻塞在
 /// app_tx_eventfd 上时该连接的 TX 包滞留（批量聚合的正确性前提）。
-inline fn addPendingTxFd(tx_fd: i32) void {
+inline fn addPendingTxFd(tx_fd: i32, owner: *conn.ConnTableContext) void {
     if (tx_fd < 0) return;
     for (tl_unique_fds[0..tl_fd_count]) |existing| {
         if (existing == tx_fd) return;
@@ -56,12 +57,17 @@ inline fn addPendingTxFd(tx_fd: i32) void {
         flushPendingTxNotify();
     }
     tl_unique_fds[tl_fd_count] = tx_fd;
+    tl_fd_owner[tl_fd_count] = owner;
     tl_fd_count += 1;
 }
 
 pub fn notifyTxFd(tx_fd: i32) void {
+    notifyTxFdIn(&conn.default_conn_table, tx_fd);
+}
+
+pub fn notifyTxFdIn(owner: *conn.ConnTableContext, tx_fd: i32) void {
     if (tx_fd < 0) return;
-    addPendingTxFd(tx_fd);
+    addPendingTxFd(tx_fd, owner);
     tl_pending_tx_notifies += 1;
     if (tl_pending_tx_notifies >= TX_NOTIFY_BATCH_THRESHOLD) {
         flushPendingTxNotify();
@@ -78,13 +84,23 @@ pub fn hasPendingTxNotify() bool {
     return tl_pending_tx_notifies != 0;
 }
 
+/// 只判断指定上下文是否仍有未落盘的唤醒，避免多实例互相阻塞。
+pub fn hasPendingTxNotifyIn(owner: *conn.ConnTableContext) bool {
+    if (tl_pending_tx_notifies == 0) return false;
+    for (tl_fd_owner[0..tl_fd_count]) |fd_owner| {
+        if (fd_owner == owner) return true;
+    }
+    return false;
+}
+
 fn flushPendingTxNotifyWith(comptime writeFn: anytype) void {
     var retained: usize = 0;
     if (tl_pending_tx_notifies > 0) {
-        for (tl_unique_fds[0..tl_fd_count]) |ufd| {
-            if (ufd == tl_retained_app_fd and
-                (ufd != ipc.default_ipc.app_tx_eventfd or runtime.default_runtime.init_state.load(.acquire) != @intFromEnum(runtime.InitState.ready)))
-            {
+        for (tl_unique_fds[0..tl_fd_count], 0..) |ufd, idx| {
+            const owner = tl_fd_owner[idx];
+            const app_fd = if (owner) |o| o.ipc_ctx.app_tx_eventfd else ipc.default_ipc.app_tx_eventfd;
+            const session_ready = if (owner) |o| o.runtime_ctx.isReady() else runtime.default_runtime.isReady();
+            if (ufd == tl_retained_app_fd and (ufd != app_fd or !session_ready)) {
                 // A deferred shared wake must never target a replacement fd
                 // after its IPC session has ended.
                 swallowed.note(.tx_eventfd_notify);
@@ -92,8 +108,9 @@ fn flushPendingTxNotifyWith(comptime writeFn: anytype) void {
             }
             const err = writeTxEventfd(ufd, writeFn);
             _ = stats.ipc_tx_eventfd_write.fetchAdd(1, .monotonic);
-            if (err == .INTR and ufd == ipc.default_ipc.app_tx_eventfd and ufd >= 0) {
+            if (err == .INTR and ufd == app_fd and ufd >= 0) {
                 tl_unique_fds[retained] = ufd;
+                tl_fd_owner[retained] = owner;
                 retained += 1;
                 continue;
             }
@@ -253,13 +270,13 @@ test "transfer: send chunk length follows POSIX partial-write contract" {
     try std.testing.expectEqual(@as(usize, 0), sendChunkLen(0, 2048));
 }
 
-pub fn send(conn_id: u64, buf: []const u8) !usize {
+pub fn sendIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, conn_id: u64, buf: []const u8) !usize {
     // P0-PERF: 移除热路径中的 6 次 clock_gettime 系统调用和 3 个 CAS 循环。
     // 原实现每次 send() 调用 6 次 clock_gettime (vDSO ~20-30ns/次 = 120-180ns)
     // 加上 3 个 atomic CAS 循环用于 max 统计追踪，总计 ~200-300ns/send 开销。
     // 在 5000+ QPS 下，这相当于 ~1-1.5ms/s 的纯统计开销（~0.1% CPU）。
     _ = stats.ipc_send_calls.fetchAdd(1, .monotonic);
-    const c = conn.getConnCached(conn_id) orelse {
+    const c = conn.getConnCachedIn(conn_ctx, conn_id) orelse {
         _ = stats.ipc_send_badfd.fetchAdd(1, .monotonic);
         return error.BadFd;
     };
@@ -273,12 +290,12 @@ pub fn send(conn_id: u64, buf: []const u8) !usize {
     // buf 超过单个 SHM buffer 时只写前缀并返回实际写入量，调用方按
     // `sent += n` 续发剩余（pipeline / tls_engine / decouple_adapter 均如此）。
     // 这里若 fail-closed，>2048B 的普通响应与 16KB TLS 握手会被直接中断。
-    if (shm.default_context.buffer_size == 0) return error.WouldBlock;
+    if (shm_ctx.buffer_size == 0) return error.WouldBlock;
     if (buf.len == 0) return 0;
-    const buffer_size = @as(usize, shm.default_context.buffer_size);
+    const buffer_size = @as(usize, shm_ctx.buffer_size);
 
-    const buffers = shm.default_context.buffers orelse return error.WouldBlock;
-    const buf_idx = shm.shmAllocBufferWithWatermark(false) orelse return error.WouldBlock;
+    const buffers = shm_ctx.buffers orelse return error.WouldBlock;
+    const buf_idx = shm_ctx.allocBufferWithWatermark(false) orelse return error.WouldBlock;
 
     const write_len = sendChunkLen(buf.len, buffer_size);
     if (write_len < buf.len) _ = stats.g_tx_partial_writes.fetchAdd(1, .monotonic);
@@ -294,9 +311,9 @@ pub fn send(conn_id: u64, buf: []const u8) !usize {
         .flags = 0,
     };
 
-    const push_res = shm.txPushWithStatus(desc);
+    const push_res = shm_ctx.txPushWithStatus(desc);
     if (!push_res.ok) {
-        shm.shmReleaseBuffer(buf_idx);
+        shm_ctx.releaseBuffer(buf_idx);
         _ = stats.ipc_tx_push_fail.fetchAdd(1, .monotonic);
         return error.WouldBlock;
     }
@@ -322,27 +339,27 @@ pub fn send(conn_id: u64, buf: []const u8) !usize {
 // NOTE: 依赖 app 已 mmap daemon 共享的 UMEM（见 ipc_client 初始化时
 // 从 register 响应获取的 lend 几何信息）。
 // ==========================================================================
-pub fn sendLent(conn_id: u64, buf: []const u8) !usize {
-    const c = conn.getConnCached(conn_id) orelse return error.BadFd;
+pub fn sendLentIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, conn_id: u64, buf: []const u8) !usize {
+    const c = conn.getConnCachedIn(conn_ctx, conn_id) orelse return error.BadFd;
     // 首次调用时懒加载 UMEM 共享映射；失败则回退拷贝路径。
     // Phase 8 / Task 12.5: 节流版——失败后 100ms 冷却内不再发起 UDS 探测
     // （每次探测都是一次完整命令往返），冷却结束由下一次 send 重新尝试。
-    if (!shm.hasUmemMapped()) {
-        if (!ipc_client.enableZeroCopyTxThrottled()) return send(conn_id, buf);
+    if (!shm_ctx.hasUmemMapped()) {
+        if (!ipc_client.enableZeroCopyTxThrottled()) return sendIn(shm_ctx, conn_ctx, conn_id, buf);
     }
     // 借出池不可用（未启用/耗尽）→ 回退拷贝路径
-    if (shm.default_context.pool_header == null) return send(conn_id, buf);
+    if (shm_ctx.pool_header == null) return sendIn(shm_ctx, conn_ctx, conn_id, buf);
     const queue_id = c.queue_id;
-    const token = shm.lendAcquireTokenForQueue(queue_id) orelse return send(conn_id, buf);
+    const token = shm.lendAcquireTokenForQueue(shm_ctx, queue_id) orelse return sendIn(shm_ctx, conn_ctx, conn_id, buf);
     const chunk = token.chunk_idx;
     const gen = token.generation;
-    const slice = shm.lendGetSlice(queue_id, chunk, buf.len) orelse {
-        _ = shm.lendReturnChunkForQueueWithGen(queue_id, chunk, gen);
-        return send(conn_id, buf);
+    const slice = shm.lendGetSlice(shm_ctx, queue_id, chunk, buf.len) orelse {
+        _ = shm.lendReturnChunkForQueueWithGen(shm_ctx, queue_id, chunk, gen);
+        return sendIn(shm_ctx, conn_ctx, conn_id, buf);
     };
     @memcpy(slice[0..buf.len], buf[0..buf.len]);
-    if (!shm.lendPushTxWithGen(conn_id, chunk, 0, @intCast(buf.len), gen)) {
-        _ = shm.lendReturnChunkForQueueWithGen(queue_id, chunk, gen);
+    if (!shm.lendPushTxWithGen(shm_ctx, conn_id, chunk, 0, @intCast(buf.len), gen)) {
+        _ = shm.lendReturnChunkForQueueWithGen(shm_ctx, queue_id, chunk, gen);
         return error.WouldBlock;
     }
     // P0-TASK14/15 修复: FLAG_LENT 描述符已入 TX 环，必须通知 daemon 消费，
@@ -358,12 +375,12 @@ const RingDrain = struct {
     }
 };
 
-pub fn recv(conn_id: u64, out: []u8) !usize {
-    return recvWithDrain(conn_id, out, RingDrain);
+pub fn recvIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, conn_id: u64, out: []u8) !usize {
+    return recvWithDrain(shm_ctx, conn_ctx, conn_id, out, RingDrain);
 }
 
-fn recvWithDrain(conn_id: u64, out: []u8, comptime Drain: type) !usize {
-    const c = conn.getConnCached(conn_id) orelse return error.BadFd;
+fn recvWithDrain(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, conn_id: u64, out: []u8, comptime Drain: type) !usize {
+    const c = conn.getConnCachedIn(conn_ctx, conn_id) orelse return error.BadFd;
 
     c.mutex.lock();
     defer c.mutex.unlock();
@@ -425,7 +442,7 @@ fn recvWithDrain(conn_id: u64, out: []u8, comptime Drain: type) !usize {
             continue;
         }
 
-        const slice = if (shm.default_context.buffers) |buffers| buffers[desc.buf_index * shm.default_context.buffer_size .. desc.buf_index * shm.default_context.buffer_size + shm.default_context.buffer_size] else return error.WouldBlock;
+        const slice = if (shm_ctx.buffers) |buffers| buffers[desc.buf_index * shm_ctx.buffer_size .. desc.buf_index * shm_ctx.buffer_size + shm_ctx.buffer_size] else return error.WouldBlock;
         const read_len = @min(desc.len, out.len, slice.len);
         @memcpy(out[0..read_len], slice[desc.offset .. desc.offset + read_len]);
 
@@ -442,12 +459,12 @@ fn recvWithDrain(conn_id: u64, out: []u8, comptime Drain: type) !usize {
     }
 }
 
-pub fn recvZcTcp(conn_id: u64) !conn.ZcBuffer {
-    return recvZcWithDrain(conn_id, RingDrain);
+pub fn recvZcTcpIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, conn_id: u64) !conn.ZcBuffer {
+    return recvZcWithDrain(shm_ctx, conn_ctx, conn_id, RingDrain);
 }
 
-fn recvZcWithDrain(conn_id: u64, comptime Drain: type) !conn.ZcBuffer {
-    const c = conn.getConnCached(conn_id) orelse return error.BadFd;
+fn recvZcWithDrain(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, conn_id: u64, comptime Drain: type) !conn.ZcBuffer {
+    const c = conn.getConnCachedIn(conn_ctx, conn_id) orelse return error.BadFd;
 
     c.mutex.lock();
     defer c.mutex.unlock();
@@ -499,14 +516,34 @@ fn recvZcWithDrain(conn_id: u64, comptime Drain: type) !conn.ZcBuffer {
             continue;
         }
 
-        const base_idx = desc.buf_index * shm.default_context.buffer_size + desc.offset;
-        const slice = if (shm.default_context.buffers) |buffers| buffers[base_idx .. base_idx + desc.len] else return error.WouldBlock;
+        const base_idx = desc.buf_index * shm_ctx.buffer_size + desc.offset;
+        const slice = if (shm_ctx.buffers) |buffers| buffers[base_idx .. base_idx + desc.len] else return error.WouldBlock;
 
         return conn.ZcBuffer{
             .data = slice,
             .handle = @ptrFromInt(@as(usize, desc.buf_index) + 2),
         };
     }
+}
+
+pub fn send(conn_id: u64, buf: []const u8) !usize {
+    return sendIn(&shm.default_context, &conn.default_conn_table, conn_id, buf);
+}
+
+pub fn sendLent(conn_id: u64, buf: []const u8) !usize {
+    return sendLentIn(&shm.default_context, &conn.default_conn_table, conn_id, buf);
+}
+
+pub fn recv(conn_id: u64, out: []u8) !usize {
+    return recvIn(&shm.default_context, &conn.default_conn_table, conn_id, out);
+}
+
+pub fn recvZcTcp(conn_id: u64) !conn.ZcBuffer {
+    return recvZcTcpIn(&shm.default_context, &conn.default_conn_table, conn_id);
+}
+
+pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
+    return sendBatchMultiIn(&shm.default_context, &conn.default_conn_table, reqs);
 }
 
 test "transfer: terminal RX allocation failure maps to reset after queue drains" {
@@ -527,7 +564,7 @@ test "transfer: terminal RX allocation failure maps to reset after queue drains"
 
 pub fn releaseZcBuffer(handle: *anyopaque) void {
     const udp_lease = @import("udp_lease.zig");
-    if (udp_lease.isTagged(handle)) return udp_lease.release(handle);
+    if (udp_lease.isTagged(handle)) return udp_lease.releaseIn(&udp_lease.default_lease_context, handle);
     const val = @intFromPtr(handle);
     if (val > 1) {
         shm.shmReleaseBuffer(@intCast(val - 2));
@@ -580,10 +617,10 @@ pub fn isZeroCopyTxEnabled() bool {
     return g_zero_copy_tx;
 }
 
-fn reclaimUnsubmitted(desc: ShmDescriptor, lend_queue: u32) void {
+fn reclaimUnsubmitted(shm_ctx: *shm.ShmContext, desc: ShmDescriptor, lend_queue: u32) void {
     if (desc.flags & zabi.ipc.ShmDescriptor.FLAG_LENT != 0) {
         const gen = zabi.ipc.ShmDescriptor.unpackLendGeneration(desc.flags);
-        _ = shm.lendReturnChunkForQueueWithGen(lend_queue, desc.buf_index, gen);
+        _ = shm.lendReturnChunkForQueueWithGen(shm_ctx, lend_queue, desc.buf_index, gen);
     } else if (desc.buf_index != 0) {
         shm.shmReleaseBuffer(desc.buf_index);
     }
@@ -614,14 +651,14 @@ test "transfer: unsubmitted lent chunk returns to its original queue after conne
     shm.default_context.pool_header = header;
     shm.default_context.lend_stack = stack;
     const desc = ShmDescriptor{ .conn_id = std.math.maxInt(u64), .buf_index = 100, .offset = 0, .len = 1, .flags = zabi.ipc.ShmDescriptor.packLendFlags(1) };
-    reclaimUnsubmitted(desc, 1);
+    reclaimUnsubmitted(&shm.default_context, desc, 1);
     try std.testing.expectEqual(@as(u32, 0), header.lend_queues[0].free_count.load(.acquire));
     try std.testing.expectEqual(@as(u32, 1), header.lend_queues[1].free_count.load(.acquire));
 }
 
-pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
+pub fn sendBatchMultiIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, reqs: []const SendRequest) anyerror!usize {
     if (reqs.len == 0) return 0;
-    const buffers = shm.default_context.buffers orelse return error.WouldBlock;
+    const buffers = shm_ctx.buffers orelse return error.WouldBlock;
 
     // P2-8: 同 conn 批量锁优化——如果连续多个请求属于同一连接，
     // 可以复用已持有的锁避免重复 lock/unlock 开销。
@@ -639,17 +676,17 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
     // ②daemon Lend Arbiter 水位快照（copy 模式不尝试借出，省一次失败 CAS）；
     // ③UMEM 已映射。mode=copy（旧 daemon/耗尽/低水位）时自动走 SHM 拷贝通道。
     const zc_tx = isZeroCopyTxEnabled() and
-        shm.lendTxMode() == .zero_copy and
-        (shm.hasUmemMapped() or blk: {
+        shm.lendTxMode(shm_ctx) == .zero_copy and
+        (shm_ctx.hasUmemMapped() or blk: {
             ipc_client.enableZeroCopyTx() catch {
                 // 启用失败会走拷贝路径（功能不丢），但需要计数以便定位降级。
                 swallowed.note(.zc_enable);
             };
-            break :blk shm.hasUmemMapped();
+            break :blk shm_ctx.hasUmemMapped();
         });
 
     for (reqs[0..max_batch]) |req| {
-        const c = conn.getConnCached(req.conn_id) orelse {
+        const c = conn.getConnCachedIn(conn_ctx, req.conn_id) orelse {
             _ = stats.ipc_send_badfd.fetchAdd(1, .monotonic);
             // The caller consumes the returned count as a successful prefix
             // of reqs. Stop at the first invalid entry so a later success is
@@ -670,8 +707,8 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
         var write_slice: []u8 = undefined;
 
         if (zc_tx) {
-            if (shm.lendAcquireTokenForQueue(c.queue_id)) |token| {
-                if (shm.lendGetSlice(c.queue_id, token.chunk_idx, req.buf.len)) |slice| {
+            if (shm.lendAcquireTokenForQueue(shm_ctx, c.queue_id)) |token| {
+                if (shm.lendGetSlice(shm_ctx, c.queue_id, token.chunk_idx, req.buf.len)) |slice| {
                     buf_idx = token.chunk_idx;
                     lent_gen = token.generation;
                     is_lent = true;
@@ -679,7 +716,7 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
                     // Phase 8 / Task 12.4 观测: 零拷贝命中
                     _ = shm.g_lend_hit_count.fetchAdd(1, .monotonic);
                 } else {
-                    _ = shm.lendReturnChunkForQueueWithGen(c.queue_id, token.chunk_idx, token.generation);
+                    _ = shm.lendReturnChunkForQueueWithGen(shm_ctx, c.queue_id, token.chunk_idx, token.generation);
                 }
             }
         }
@@ -688,23 +725,23 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
             // Phase 8 / Task 12.4 观测: mode=zero_copy 但借出失败 → 溢出拷贝
             // （设计 §4 fail-safe：自动降级写 SHM ring，绝不阻塞）
             if (zc_tx) _ = shm.g_lend_spill_count.fetchAdd(1, .monotonic);
-            const shm_idx = shm.shmAllocBufferWithWatermark(false) orelse {
+            const shm_idx = shm_ctx.allocBufferWithWatermark(false) orelse {
                 c.mutex.unlock();
                 if (count > 0) break;
                 return error.WouldBlock;
             };
             buf_idx = shm_idx;
-            const buf_offset = @as(usize, shm_idx) * @as(usize, shm.default_context.buffer_size);
-            write_slice = buffers[buf_offset .. buf_offset + shm.default_context.buffer_size];
+            const buf_offset = @as(usize, shm_idx) * @as(usize, shm_ctx.buffer_size);
+            write_slice = buffers[buf_offset .. buf_offset + shm_ctx.buffer_size];
         }
 
         if (req.buf.len > write_slice.len) {
             // 批量接口按"成功条数"返回，无法表达部分写：超长请求 fail-closed，
             // 由调用方按 maxSendPayload() 切片（未切片时本轮前缀返回、下轮报错关连接）。
             if (is_lent) {
-                _ = shm.lendReturnChunkForQueueWithGen(c.queue_id, buf_idx, lent_gen);
+                _ = shm.lendReturnChunkForQueueWithGen(shm_ctx, c.queue_id, buf_idx, lent_gen);
             } else {
-                shm.shmReleaseBuffer(buf_idx);
+                shm_ctx.releaseBuffer(buf_idx);
             }
             c.mutex.unlock();
             _ = stats.g_tx_truncated.fetchAdd(1, .monotonic);
@@ -748,7 +785,7 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
     if (count == 0) return 0;
 
     // 真正批量推送：通过 txPushBatchWithStatus 一次性预留槽位并原子写入
-    const push_res = shm.txPushBatchWithStatus(descs[0..count]);
+    const push_res = shm_ctx.txPushBatchWithStatus(descs[0..count]);
     const pushed = push_res.pushed;
     if (pushed > 0) {
         _ = stats.ipc_tx_push_ok.fetchAdd(pushed, .monotonic);
@@ -756,12 +793,12 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
 
     // 如果队列已满导致部分未能推送，释放未推入的 SHM 缓冲或归还借出 chunk
     if (pushed < count) {
-        for (descs[pushed..count], lend_queues[pushed..count]) |desc, lend_queue| reclaimUnsubmitted(desc, lend_queue);
+        for (descs[pushed..count], lend_queues[pushed..count]) |desc, lend_queue| reclaimUnsubmitted(shm_ctx, desc, lend_queue);
         if (pushed == 0) return error.WouldBlock;
     }
 
     for (unique_fds[0..fd_count]) |ufd| {
-        addPendingTxFd(ufd);
+        addPendingTxFd(ufd, conn_ctx);
     }
     tl_pending_tx_notifies += pushed;
 
@@ -788,8 +825,8 @@ test "transfer: recv reports terminal RX failure raised by its own drain immedia
         conn.releaseConn(c);
     }
     var out: [1]u8 = undefined;
-    try std.testing.expectError(error.ConnectionResetByPeer, recvWithDrain(id, &out, OomDrain));
+    try std.testing.expectError(error.ConnectionResetByPeer, recvWithDrain(&shm.default_context, &conn.default_conn_table, id, &out, OomDrain));
     c.rx_failed = false;
     c.setState(.connected);
-    try std.testing.expectError(error.ConnectionResetByPeer, recvZcWithDrain(id, OomDrain));
+    try std.testing.expectError(error.ConnectionResetByPeer, recvZcWithDrain(&shm.default_context, &conn.default_conn_table, id, OomDrain));
 }

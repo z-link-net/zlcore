@@ -61,6 +61,11 @@ pub const impl = struct {
     /// @deprecated 已从默认编译图剔除：direct in-process embedded socket 适配层
     /// （accept 恒 WouldBlock、UDP 全 stub），生产统一走 impl.socket。
     /// 仅当 -Denable_deprecated_direct=true 时才重新编入。
+    pub const zlstack_context = if (build_options.enable_zlstack)
+        @import("backends/zlstack/context.zig")
+    else
+        struct {};
+
     pub const direct_socket = if (build_options.enable_deprecated_direct)
         (if (build_options.enable_zlstack)
             @import("backends/zlstack/direct_socket.zig")

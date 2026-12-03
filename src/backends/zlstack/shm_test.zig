@@ -444,3 +444,76 @@ test "shm: independent shm.ShmContext instances operate without mutating shm.def
     try std.testing.expect(!ctx_b.txPush(.{ .conn_id = 42, .buf_index = 1, .offset = 0, .len = 4, .flags = 0 }));
     try std.testing.expectEqual(@as(u64, 1), hdr_a.tx_write_index.load(.acquire));
 }
+
+test "shm: magazine owner isolates buffer reuse across contexts" {
+    const testing = std.testing;
+    var header_a = std.mem.zeroes(shm.ShmPoolHeader);
+    var header_b = std.mem.zeroes(shm.ShmPoolHeader);
+    header_a.buffer_count = 17;
+    header_b.buffer_count = 17;
+
+    var free_a: [16]u32 = undefined;
+    var free_b: [16]u32 = undefined;
+    var refs_a: [17]std.atomic.Value(u32) = undefined;
+    var refs_b: [17]std.atomic.Value(u32) = undefined;
+    for (0..8) |i| {
+        free_a[i] = @intCast(i + 1);
+        free_b[i] = @intCast(i + 9);
+    }
+    for (&refs_a) |*rc| rc.* = std.atomic.Value(u32).init(0);
+    for (&refs_b) |*rc| rc.* = std.atomic.Value(u32).init(0);
+    header_a.free_stack_top = 8;
+    header_b.free_stack_top = 8;
+
+    var a = shm.ShmContext{ .pool_header = &header_a, .free_stack = &free_a, .ref_counts = &refs_a };
+    var b = shm.ShmContext{ .pool_header = &header_b, .free_stack = &free_b, .ref_counts = &refs_b };
+    defer {
+        _ = a.drainLocalMagazine();
+        a.deinit(false);
+        _ = b.drainLocalMagazine();
+        b.deinit(false);
+    }
+
+    const from_a = a.allocBuffer() orelse return error.TestUnexpectedResult;
+    try testing.expect(from_a >= 1 and from_a <= 8);
+    a.releaseBuffer(from_a);
+
+    const from_b = b.allocBuffer() orelse return error.TestUnexpectedResult;
+    try testing.expect(from_b >= 9 and from_b <= 16);
+    b.releaseBuffer(from_b);
+
+    const from_a_again = a.allocBuffer() orelse return error.TestUnexpectedResult;
+    try testing.expect(from_a_again >= 1 and from_a_again <= 8);
+}
+
+test "shm: ShmContext.deinit releases local mappings, resets state, and is idempotent" {
+    const memory = try std.posix.mmap(null, std.heap.page_size_min, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
+    var hdr = std.mem.zeroes(shm.ShmPoolHeader);
+    var ctx = shm.ShmContext{
+        .pool_header = &hdr,
+        .registered_pool_memory = memory,
+    };
+
+    ctx.deinit(true);
+
+    try std.testing.expect(ctx.pool_header == null);
+    try std.testing.expect(ctx.registered_pool_memory == null);
+    try std.testing.expect(!ctx.hasUmemMapped());
+
+    ctx.deinit(true);
+}
+
+test "shm: abandonForkMappings drops pointers without unmapping inherited memory" {
+    const memory = try std.posix.mmap(null, std.heap.page_size_min, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
+    var ctx = shm.ShmContext{
+        .registered_pool_memory = memory,
+        .umem_memory = @splat(null),
+    };
+
+    ctx.abandonForkMappings();
+
+    try std.testing.expect(ctx.registered_pool_memory == null);
+    try std.testing.expect(!ctx.hasUmemMapped());
+    // abandonForkMappings must not unmap: the caller still owns this mapping.
+    std.posix.munmap(memory);
+}

@@ -7,6 +7,9 @@ const swallowed = @import("../../utils/swallowed.zig");
 const runtime = @import("runtime.zig");
 const conn = @import("conn.zig");
 const worker_epoll = @import("worker_epoll.zig");
+const context = @import("context.zig");
+const ZlstackContext = context.ZlstackContext;
+const default_zlstack_context = &context.default_zlstack_context;
 const pending_rx = @import("pending_rx.zig");
 const socket_traits = @import("../../traits/socket.zig");
 
@@ -39,46 +42,66 @@ fn releaseShmBuffer(_: ?*anyopaque, buf_index: u32) void {
     shm.shmReleaseBuffer(buf_index);
 }
 
-pub fn enqueueLocalEventNoWake(worker_id: u16, event: SocketEvent) !void {
-    return enqueueLocalEventNoWakeWithAllocator(worker_id, event, std.heap.c_allocator);
+pub fn enqueueLocalEventNoWakeIn(zlctx: *ZlstackContext, worker_id: u16, event: SocketEvent) !void {
+    return enqueueLocalEventNoWakeWithAllocatorIn(zlctx, worker_id, event, std.heap.c_allocator);
 }
 
-fn enqueueLocalEventNoWakeWithAllocator(worker_id: u16, event: SocketEvent, allocator: std.mem.Allocator) !void {
-    const actual_id = runtime.getActualWorkerId(worker_id);
-    const ws = &worker_epoll.g_worker_states[actual_id % worker_epoll.g_worker_states.len];
+pub fn enqueueLocalEventNoWake(worker_id: u16, event: SocketEvent) !void {
+    return enqueueLocalEventNoWakeIn(default_zlstack_context, worker_id, event);
+}
+
+fn enqueueLocalEventNoWakeWithAllocatorIn(zlctx: *ZlstackContext, worker_id: u16, event: SocketEvent, allocator: std.mem.Allocator) !void {
+    const actual_id = runtime.getActualWorkerIdIn(zlctx.runtime_ctx, worker_id);
+    const ws = &zlctx.worker_ctx.states[actual_id % zlctx.worker_ctx.states.len];
     ws.mutex.lock();
     defer ws.mutex.unlock();
     try ws.event_queue.append(allocator, event);
 }
 
-pub fn wakeWorkerDirect(worker_id: u16) void {
-    const actual_id = runtime.getActualWorkerId(worker_id);
-    const ws = &worker_epoll.g_worker_states[actual_id % worker_epoll.g_worker_states.len];
-    const target_efd = if (ws.queue_eventfd >= 0) ws.queue_eventfd else ipc.default_ipc.queue_eventfd;
+pub fn enqueueLocalEventNoWakeWithAllocator(worker_id: u16, event: SocketEvent, allocator: std.mem.Allocator) !void {
+    return enqueueLocalEventNoWakeWithAllocatorIn(default_zlstack_context, worker_id, event, allocator);
+}
+
+pub fn wakeWorkerDirectIn(zlctx: *ZlstackContext, worker_id: u16) void {
+    const actual_id = runtime.getActualWorkerIdIn(zlctx.runtime_ctx, worker_id);
+    const ws = &zlctx.worker_ctx.states[actual_id % zlctx.worker_ctx.states.len];
+    const target_efd = if (ws.queue_eventfd >= 0) ws.queue_eventfd else zlctx.ipc_ctx.queue_eventfd;
     if (target_efd >= 0) {
         const one: u64 = 1;
         _ = std.os.linux.write(target_efd, @ptrCast(&one), @sizeOf(u64));
     }
 }
 
+pub fn wakeWorkerDirect(worker_id: u16) void {
+    wakeWorkerDirectIn(default_zlstack_context, worker_id);
+}
+
+pub fn enqueueLocalEventIn(zlctx: *ZlstackContext, worker_id: u16, event: SocketEvent) !void {
+    try enqueueLocalEventNoWakeIn(zlctx, worker_id, event);
+    wakeWorkerDirectIn(zlctx, worker_id);
+}
+
 pub fn enqueueLocalEvent(worker_id: u16, event: SocketEvent) !void {
-    try enqueueLocalEventNoWake(worker_id, event);
-    wakeWorkerDirect(worker_id);
+    return enqueueLocalEventIn(default_zlstack_context, worker_id, event);
 }
 
 /// P0-3 CPU-OPT 2026-09-03: 唤醒目标 worker 的 epoll_wait（写其 queue_eventfd）。
-pub fn wakeWorker(worker_id: u16) void {
-    wakeWorkerDirect(worker_id);
+pub fn wakeWorkerIn(zlctx: *ZlstackContext, worker_id: u16) void {
+    wakeWorkerDirectIn(zlctx, worker_id);
 }
 
-pub fn dequeueLocalEventBatch(worker_id: u16, out: []SocketEvent) usize {
+pub fn wakeWorker(worker_id: u16) void {
+    wakeWorkerIn(default_zlstack_context, worker_id);
+}
+
+pub fn dequeueLocalEventBatchIn(zlctx: *ZlstackContext, worker_id: u16, out: []SocketEvent) usize {
     if (out.len == 0) return 0;
-    const actual_id = runtime.getActualWorkerId(worker_id);
-    const ws = &worker_epoll.g_worker_states[actual_id % worker_epoll.g_worker_states.len];
+    const actual_id = runtime.getActualWorkerIdIn(zlctx.runtime_ctx, worker_id);
+    const ws = &zlctx.worker_ctx.states[actual_id % zlctx.worker_ctx.states.len];
 
     // Fast path: 无锁探测队列是否为空，且无 pending rx errors 时直接返回 0，消除空转互斥锁开销
     if (@as(*const volatile usize, &ws.event_head).* >= @as(*const volatile usize, &ws.event_queue.items.len).*) {
-        if (conn.default_conn_table.pending_rx_errors.load(.monotonic) == 0) return 0;
+        if (zlctx.conn_ctx.pending_rx_errors.load(.monotonic) == 0) return 0;
     }
 
     ws.mutex.lock();
@@ -87,7 +110,7 @@ pub fn dequeueLocalEventBatch(worker_id: u16, out: []SocketEvent) usize {
     if (ws.event_head >= ws.event_queue.items.len) {
         ws.event_head = 0;
         ws.event_queue.clearRetainingCapacity();
-        const failed_id = conn.takePendingRxError(actual_id) orelse return 0;
+        const failed_id = conn.takePendingRxErrorIn(zlctx.conn_ctx, actual_id) orelse return 0;
         out[0] = .{ .typ = .err, .conn_id = failed_id };
         return 1;
     }
@@ -109,13 +132,21 @@ pub fn dequeueLocalEventBatch(worker_id: u16, out: []SocketEvent) usize {
     return n;
 }
 
-pub fn dequeueLocalEvent(worker_id: u16) ?SocketEvent {
+pub fn dequeueLocalEventBatch(worker_id: u16, out: []SocketEvent) usize {
+    return dequeueLocalEventBatchIn(default_zlstack_context, worker_id, out);
+}
+
+pub fn dequeueLocalEventIn(zlctx: *ZlstackContext, worker_id: u16) ?SocketEvent {
     var ev: [1]SocketEvent = undefined;
-    if (dequeueLocalEventBatch(worker_id, &ev) > 0) return ev[0];
+    if (dequeueLocalEventBatchIn(zlctx, worker_id, &ev) > 0) return ev[0];
     return null;
 }
 
-pub fn queueAsyncEvent(record: *const ipc.IpcRecord) !void {
+pub fn dequeueLocalEvent(worker_id: u16) ?SocketEvent {
+    return dequeueLocalEventIn(default_zlstack_context, worker_id);
+}
+
+pub fn queueAsyncEventIn(zlctx: *ZlstackContext, record: *const ipc.IpcRecord) !void {
     if (record.payload_len != @sizeOf(AsyncEvent) or record.fd_count != 0) return error.InvalidAsyncEvent;
     const event: *align(1) const AsyncEvent = @ptrCast(record.payload[0..@sizeOf(AsyncEvent)].ptr);
     if (!std.mem.allEqual(u8, &event.reserved, 0) or event.event_type != .accept_ready or event.handle == 0) return error.InvalidAsyncEvent;
@@ -128,8 +159,8 @@ pub fn queueAsyncEvent(record: *const ipc.IpcRecord) !void {
     // 彻底消除错位丢失。accept_ready 事件本身极轻量（listener_id 布尔信号），
     // 广播成本可忽略。
     var worker_id: usize = 0;
-    while (worker_id < @min(worker_epoll.g_worker_states.len, @max(runtime.default_runtime.worker_count, 16))) : (worker_id += 1) {
-        enqueueLocalEvent(@intCast(worker_id), .{
+    while (worker_id < @min(zlctx.worker_ctx.states.len, @max(zlctx.runtime_ctx.worker_count, 16))) : (worker_id += 1) {
+        enqueueLocalEventIn(zlctx, @intCast(worker_id), .{
             .typ = .accept_ready,
             .listener_id = event.handle,
         }) catch {
@@ -138,49 +169,71 @@ pub fn queueAsyncEvent(record: *const ipc.IpcRecord) !void {
     }
 }
 
+pub fn queueAsyncEvent(record: *const ipc.IpcRecord) !void {
+    return queueAsyncEventIn(default_zlstack_context, record);
+}
+
 pub fn testQueueShmEvent(worker_id: u16, event: SocketEvent) !void {
     worker_epoll.initTestWorkers();
     try enqueueLocalEvent(worker_id, event);
 }
 
+pub fn drainRxRingIn(zlctx: *ZlstackContext) usize {
+    return drainRxRingForWorkerIn(zlctx, null);
+}
+
 pub fn drainRxRing() usize {
-    return drainRxRingForWorker(null);
+    return drainRxRingIn(default_zlstack_context);
+}
+
+pub fn drainRxRingForWorkerIn(zlctx: *ZlstackContext, caller_worker_id: ?u16) usize {
+    return drainRxRingForWorkerWithAllocatorsIn(zlctx, caller_worker_id, std.heap.c_allocator, std.heap.c_allocator);
 }
 
 pub fn drainRxRingForWorker(caller_worker_id: ?u16) usize {
-    return drainRxRingForWorkerWithAllocators(caller_worker_id, std.heap.c_allocator, std.heap.c_allocator);
+    return drainRxRingForWorkerIn(default_zlstack_context, caller_worker_id);
 }
 
 /// RX delivery must remain observable even if allocating the event also fails.
 /// Preserve queued data, then report the failure with a per-connection marker.
-pub fn publishRxEvent(worker_id: u16, event: SocketEvent, allocator: std.mem.Allocator) bool {
-    const queued = enqueueRxEventNoWake(worker_id, event, allocator);
-    wakeWorkerDirect(worker_id);
+pub fn publishRxEventIn(zlctx: *ZlstackContext, worker_id: u16, event: SocketEvent, allocator: std.mem.Allocator) bool {
+    const queued = enqueueRxEventNoWakeIn(zlctx, worker_id, event, allocator);
+    wakeWorkerDirectIn(zlctx, worker_id);
     return queued;
 }
 
-fn enqueueRxEventNoWake(worker_id: u16, event: SocketEvent, allocator: std.mem.Allocator) bool {
-    enqueueLocalEventNoWakeWithAllocator(worker_id, event, allocator) catch {
+pub fn publishRxEvent(worker_id: u16, event: SocketEvent, allocator: std.mem.Allocator) bool {
+    return publishRxEventIn(default_zlstack_context, worker_id, event, allocator);
+}
+
+fn enqueueRxEventNoWakeIn(zlctx: *ZlstackContext, worker_id: u16, event: SocketEvent, allocator: std.mem.Allocator) bool {
+    enqueueLocalEventNoWakeWithAllocatorIn(zlctx, worker_id, event, allocator) catch {
         if (event.conn_id) |id| {
-            if (conn.getConn(id)) |c| {
+            if (conn.getConnIn(zlctx.conn_ctx, id)) |c| {
                 c.mutex.lock();
                 c.rx_failed = true;
                 c.setState(.closed);
                 c.mutex.unlock();
             }
-            if (conn.markPendingRxError(id, worker_id))
+            if (conn.markPendingRxErrorIn(zlctx.conn_ctx, id, worker_id))
                 _ = g_rx_error_fallback_count.fetchAdd(1, .monotonic);
         }
-        wakeWorkerDirect(worker_id);
+        wakeWorkerDirectIn(zlctx, worker_id);
         return false;
     };
     return true;
+}
+
+pub fn enqueueRxEventNoWake(worker_id: u16, event: SocketEvent, allocator: std.mem.Allocator) bool {
+    return enqueueRxEventNoWakeIn(default_zlstack_context, worker_id, event, allocator);
 }
 
 const RxConsumer = struct {
     caller_worker_id: ?u16,
     rx_allocator: std.mem.Allocator,
     event_allocator: std.mem.Allocator,
+    conn_ctx: *conn.ConnTableContext,
+    pending_rx_ctx: *pending_rx.PendingRxContext,
     wake_mask: u128 = 0,
     recent_conns: [64]u64 = [_]u64{0} ** 64,
     recent_count: usize = 0,
@@ -189,7 +242,7 @@ const RxConsumer = struct {
     fn consume(self: *@This(), desc: ShmDescriptor) bool {
         if (desc.len == 0 and (desc.flags & (ShmDescriptor.FLAG_CONNECTED | ShmDescriptor.FLAG_SEND_READY) != 0)) {
             const event_type: EventType = if (desc.flags & ShmDescriptor.FLAG_CONNECTED != 0) .connected else .send_ready;
-            const target_worker = conn.eventQueueProjection(desc.conn_id);
+            const target_worker = conn.eventQueueProjectionIn(self.conn_ctx, desc.conn_id);
             enqueueLocalEventNoWakeWithAllocator(target_worker, .{ .typ = event_type, .conn_id = desc.conn_id }, self.event_allocator) catch {
                 // Leave the descriptor at the head of this shard until the
                 // event owns it. Later events cannot overtake it.
@@ -200,19 +253,19 @@ const RxConsumer = struct {
             return true;
         }
 
-        var c = conn.getConnCached(desc.conn_id);
+        var c = conn.getConnCachedIn(self.conn_ctx, desc.conn_id);
         if (c == null) {
-            const res = pending_rx.tryAppendPendingRx(desc.conn_id, desc);
+            const res = pending_rx.tryAppendPendingRxIn(self.pending_rx_ctx, desc.conn_id, desc);
             switch (res) {
                 .queued => return true,
                 .blocked => return false,
                 // Registration may have completed after the first lookup.
-                .registered => c = conn.getConnCached(desc.conn_id),
+                .registered => c = conn.getConnCachedIn(self.conn_ctx, desc.conn_id),
             }
             if (c == null) return false;
         }
         // Finish the pre-registration prefix before appending newer RX data.
-        pending_rx.replayPendingRxForConn(desc.conn_id);
+        pending_rx.replayPendingRxForConnIn(self.pending_rx_ctx, desc.conn_id);
         const current = c.?;
         current.mutex.lock();
         if (current.rx_failed) {
@@ -276,33 +329,45 @@ const RxConsumer = struct {
     }
 };
 
-fn drainRxRingForWorkerWithAllocators(caller_worker_id: ?u16, rx_allocator: std.mem.Allocator, event_allocator: std.mem.Allocator) usize {
-    return drainRxRingDetailed(caller_worker_id, rx_allocator, event_allocator).consumed;
+fn drainRxRingForWorkerWithAllocatorsIn(zlctx: *ZlstackContext, caller_worker_id: ?u16, rx_allocator: std.mem.Allocator, event_allocator: std.mem.Allocator) usize {
+    return drainRxRingDetailedIn(zlctx, caller_worker_id, rx_allocator, event_allocator).consumed;
+}
+
+pub fn drainRxRingForWorkerWithAllocators(caller_worker_id: ?u16, rx_allocator: std.mem.Allocator, event_allocator: std.mem.Allocator) usize {
+    return drainRxRingForWorkerWithAllocatorsIn(default_zlstack_context, caller_worker_id, rx_allocator, event_allocator);
 }
 
 pub const RxDrain = struct { consumed: usize = 0, control_retry: bool = false };
 
-pub fn drainRxForWait(worker_id: u16) RxDrain {
-    return drainRxRingDetailed(worker_id, std.heap.c_allocator, std.heap.c_allocator);
+pub fn drainRxForWaitIn(zlctx: *ZlstackContext, worker_id: u16) RxDrain {
+    return drainRxRingDetailedIn(zlctx, worker_id, std.heap.c_allocator, std.heap.c_allocator);
 }
 
-fn drainRxRingDetailed(caller_worker_id: ?u16, rx_allocator: std.mem.Allocator, event_allocator: std.mem.Allocator) RxDrain {
-    if (@as(runtime.InitState, @enumFromInt(runtime.default_runtime.init_state.load(.acquire))) != .ready) return .{};
-    var consumer = RxConsumer{ .caller_worker_id = caller_worker_id, .rx_allocator = rx_allocator, .event_allocator = event_allocator };
+pub fn drainRxForWait(worker_id: u16) RxDrain {
+    return drainRxForWaitIn(default_zlstack_context, worker_id);
+}
+
+fn drainRxRingDetailedIn(zlctx: *ZlstackContext, caller_worker_id: ?u16, rx_allocator: std.mem.Allocator, event_allocator: std.mem.Allocator) RxDrain {
+    if (@as(runtime.InitState, @enumFromInt(zlctx.runtime_ctx.init_state.load(.acquire))) != .ready) return .{};
+    var consumer = RxConsumer{ .caller_worker_id = caller_worker_id, .rx_allocator = rx_allocator, .event_allocator = event_allocator, .conn_ctx = zlctx.conn_ctx, .pending_rx_ctx = zlctx.pending_rx_ctx };
     var count: usize = 0;
     while (true) {
-        const consumed = shm.poolRxConsumeForWorker(caller_worker_id, &consumer, RxConsumer.consume);
+        const consumed = shm.poolRxConsumeForWorkerIn(zlctx.shm_ctx, caller_worker_id, &consumer, RxConsumer.consume);
         if (consumed == 0) break;
         _ = stats.ipc_rx_pop_count.fetchAdd(consumed, .monotonic);
         count += consumed;
         for (0..128) |bit| {
             if (consumer.wake_mask & (@as(u128, 1) << @intCast(bit)) != 0)
-                wakeWorkerDirect(@intCast(bit));
+                wakeWorkerDirectIn(zlctx, @intCast(bit));
         }
         consumer.wake_mask = 0;
         consumer.recent_count = 0;
     }
     return .{ .consumed = count, .control_retry = consumer.control_retry };
+}
+
+pub fn drainRxRingDetailed(caller_worker_id: ?u16, rx_allocator: std.mem.Allocator, event_allocator: std.mem.Allocator) RxDrain {
+    return drainRxRingDetailedIn(default_zlstack_context, caller_worker_id, rx_allocator, event_allocator);
 }
 
 test "event_queue: RX queue OOM preserves prefix and rejects later descriptors" {
@@ -445,7 +510,7 @@ test "event_queue: real SHM ring drain returns rejected OOM descriptors exactly 
 test "event_queue: local event queue round-trips FIFO and resets cursor after full drain" {
     const testing = std.testing;
     const w: u16 = 0;
-    const actual = runtime.getActualWorkerId(w);
+    const actual = runtime.getActualWorkerIdIn(&runtime.default_runtime, w);
     const ws = &worker_epoll.g_worker_states[actual % worker_epoll.g_worker_states.len];
 
     // 清空残留（含上一轮可能留下的 pending ERR 标记，避免兜底路径污染首条断言）。
@@ -499,7 +564,7 @@ test "event_queue: SHM control edges retain the ring suffix and retry in order" 
 
     const id: u64 = 0xAABB;
     const worker = conn.eventQueueProjection(id);
-    const actual = runtime.getActualWorkerId(worker);
+    const actual = runtime.getActualWorkerIdIn(&runtime.default_runtime, worker);
     const ws = &worker_epoll.g_worker_states[actual % worker_epoll.g_worker_states.len];
     defer ws.event_queue.deinit(std.heap.c_allocator);
     for ([_]u32{ ShmDescriptor.FLAG_CONNECTED, ShmDescriptor.FLAG_SEND_READY }) |flag| {

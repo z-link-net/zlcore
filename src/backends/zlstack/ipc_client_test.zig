@@ -8,6 +8,78 @@ const stats = @import("stats.zig");
 const runtime = @import("runtime.zig");
 const conn = @import("conn.zig");
 const ipc_client = @import("ipc_client.zig");
+const context = @import("context.zig");
+const worker_epoll = @import("worker_epoll.zig");
+const close_queue = @import("close_queue.zig");
+const pending_rx = @import("pending_rx.zig");
+const udp = @import("udp.zig");
+
+test "context: destroying one aggregate leaves another intact" {
+    const testing = std.testing;
+    var shm_a: shm.ShmContext = .{};
+    var ipc_a: ipc.IpcContext = .{};
+    var rt_a: runtime.RuntimeContext = .{};
+    var wk_a: worker_epoll.WorkerContext = .{};
+    var conn_a: conn.ConnTableContext = .{};
+    var cq_a: close_queue.CloseQueueContext = .{};
+    var pr_a: pending_rx.PendingRxContext = .{};
+    var header_a = std.mem.zeroes(shm.ShmPoolHeader);
+    shm_a.pool_header = &header_a;
+    worker_epoll.initTestWorkersIn(&wk_a);
+
+    var shm_b: shm.ShmContext = .{};
+    var ipc_b: ipc.IpcContext = .{};
+    var rt_b = runtime.RuntimeContext{ .worker_count = 7 };
+    var wk_b: worker_epoll.WorkerContext = .{};
+    var conn_b: conn.ConnTableContext = .{};
+    var cq_b: close_queue.CloseQueueContext = .{};
+    var pr_b: pending_rx.PendingRxContext = .{};
+    var header_b = std.mem.zeroes(shm.ShmPoolHeader);
+    shm_b.pool_header = &header_b;
+    worker_epoll.initTestWorkersIn(&wk_b);
+
+    var ctx_a = context.ZlstackContext{ .shm_ctx = &shm_a, .ipc_ctx = &ipc_a, .runtime_ctx = &rt_a, .worker_ctx = &wk_a, .conn_ctx = &conn_a, .close_queue_ctx = &cq_a, .pending_rx_ctx = &pr_a };
+    var ctx_b = context.ZlstackContext{ .shm_ctx = &shm_b, .ipc_ctx = &ipc_b, .runtime_ctx = &rt_b, .worker_ctx = &wk_b, .conn_ctx = &conn_b, .close_queue_ctx = &cq_b, .pending_rx_ctx = &pr_b };
+
+    const udp_a = try std.heap.c_allocator.create(udp.UdpTableContext);
+    defer std.heap.c_allocator.destroy(udp_a);
+    udp_a.* = .{};
+
+    ipc_client.destroyQuiescedRuntimeInWithUdp(&ctx_a, udp_a, true);
+
+    try testing.expectEqual(@as(u8, 0), @intFromEnum(@as(runtime.InitState, @enumFromInt(rt_a.init_state.load(.acquire)))));
+    try testing.expect(shm_a.pool_header == null);
+    try testing.expectEqual(@as(i32, -1), ipc_a.uds_fd);
+
+    try testing.expect(ctx_b.shm_ctx.pool_header == &header_b);
+    try testing.expectEqual(@as(usize, 7), ctx_b.runtime_ctx.worker_count);
+    try testing.expectEqual(@as(i32, -1), ctx_b.ipc_ctx.uds_fd);
+
+    var udp_b: udp.UdpTableContext = .{};
+    ipc_client.destroyQuiescedRuntimeInWithUdp(&ctx_b, &udp_b, false);
+}
+
+test "ipc_client: in-flight slot is isolated per IpcContext" {
+    var a: ipc.IpcContext = .{};
+    var b: ipc.IpcContext = .{};
+    defer {
+        a.deinit();
+        b.deinit();
+    }
+    var pa = ipc_client.PendingCommand{ .expected_type = .get_dns_config };
+    var pb = ipc_client.PendingCommand{ .expected_type = .get_dns_config };
+
+    try std.testing.expect(ipc_client.claimInFlightIn(&a, &pa));
+    try std.testing.expect(ipc_client.claimInFlightIn(&b, &pb));
+    try std.testing.expect(ipc_client.peekInFlightIn(&a).? == &pa);
+    try std.testing.expect(ipc_client.peekInFlightIn(&b).? == &pb);
+    try std.testing.expect(!ipc_client.claimInFlightIn(&a, &pb));
+
+    ipc_client.releaseInFlightIn(&a);
+    try std.testing.expect(ipc_client.peekInFlightIn(&a) == null);
+    try std.testing.expect(ipc_client.peekInFlightIn(&b).? == &pb);
+    ipc_client.releaseInFlightIn(&b);
+}
 
 test "ipc_client: in-flight command slot enforces single-owner acquisition" {
     ipc_client.releaseInFlight();
@@ -154,7 +226,6 @@ test "ipc_client: ipc_client.acceptBatch SHM fast path installs connections and 
     if (conn.removeConnCached(id_a)) |c| conn.releaseConn(c);
     if (conn.removeConnCached(id_b)) |c| conn.releaseConn(c);
 }
-
 
 // 普通 tmpfs 文件即可覆盖客户端真实 open/statx/mmap，不依赖 hugepage。
 // O_EXCL 先占名，绝不截断或清理其他测试/进程的文件。
@@ -432,13 +503,13 @@ test "ipc client: unsolicited descriptors stay owned by the record" {
 
 test "ipc client: ownership prepare refuses an unadvertised command" {
     const old_state = runtime.default_runtime.init_state.load(.acquire);
-    const old_supported = ipc_client.udp_ownership_prepare_supported.load(.acquire);
+    const old_supported = ipc.default_ipc.udp_ownership_prepare_supported.load(.acquire);
     defer {
         runtime.default_runtime.init_state.store(old_state, .release);
-        ipc_client.udp_ownership_prepare_supported.store(old_supported, .release);
+        ipc.default_ipc.udp_ownership_prepare_supported.store(old_supported, .release);
     }
     runtime.default_runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
-    ipc_client.udp_ownership_prepare_supported.store(false, .release);
+    ipc.default_ipc.udp_ownership_prepare_supported.store(false, .release);
     try std.testing.expectError(error.Unsupported, ipc_client.prepareUdpOwnership());
 }
 
@@ -489,13 +560,13 @@ test "ipc client: ownership response checks metadata and transfers exactly one f
 
 test "ipc client: ownership activate refuses an unadvertised command" {
     const old_state = runtime.default_runtime.init_state.load(.acquire);
-    const old_supported = ipc_client.udp_ownership_prepare_supported.load(.acquire);
+    const old_supported = ipc.default_ipc.udp_ownership_prepare_supported.load(.acquire);
     defer {
         runtime.default_runtime.init_state.store(old_state, .release);
-        ipc_client.udp_ownership_prepare_supported.store(old_supported, .release);
+        ipc.default_ipc.udp_ownership_prepare_supported.store(old_supported, .release);
     }
     runtime.default_runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
-    ipc_client.udp_ownership_prepare_supported.store(false, .release);
+    ipc.default_ipc.udp_ownership_prepare_supported.store(false, .release);
     try std.testing.expectError(error.Unsupported, ipc_client.activateUdpOwnership([_]u8{0} ** 16));
 }
 

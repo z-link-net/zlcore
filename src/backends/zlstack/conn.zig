@@ -89,6 +89,10 @@ pub const ConnTableContext = struct {
     pending_rx_errors: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     conn_pool_head: ?*Connection = null,
     conn_pool_mutex: Mutex = .{},
+    ipc_ctx: *ipc.IpcContext = &ipc.default_ipc,
+    shm_ctx: *shm.ShmContext = &shm.default_context,
+    runtime_ctx: *runtime.RuntimeContext = &runtime.default_runtime,
+    worker_ctx: *worker_epoll.WorkerContext = &worker_epoll.default_worker_context,
 };
 
 pub var default_conn_table: ConnTableContext = .{};
@@ -103,11 +107,15 @@ inline fn releaseShardPendingRxError(shard: *ConnShard) void {
 /// P3-20: 递减 pending RX 错误计数。计数为 0 说明标记与计数失配
 /// （重复清理或漏加），直接 fetchSub 会无符号下溢到 ~2^64，导致
 /// takePendingRxError 的快速返回永远失效、每次调用全量扫描分片。
-inline fn releasePendingRxError() void {
-    if (default_conn_table.pending_rx_errors.fetchSub(1, .monotonic) == 0) {
-        _ = default_conn_table.pending_rx_errors.fetchAdd(1, .monotonic);
+inline fn releasePendingRxErrorIn(table: *ConnTableContext) void {
+    if (table.pending_rx_errors.fetchSub(1, .monotonic) == 0) {
+        _ = table.pending_rx_errors.fetchAdd(1, .monotonic);
         _ = stats.g_pending_rx_mismatch.fetchAdd(1, .monotonic);
     }
+}
+
+inline fn releasePendingRxError() void {
+    releasePendingRxErrorIn(&default_conn_table);
 }
 
 // ============================================================================
@@ -137,42 +145,56 @@ const LOCAL_CACHE_MASK: u64 = LOCAL_CACHE_SIZE - 1;
 const LocalCacheEntry = struct {
     conn_id: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     conn: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    /// 命中必须同时匹配连接表实例，避免多实例同 conn_id 串用缓存。
+    table_key: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 };
 
 threadlocal var g_local_cache: [LOCAL_CACHE_SIZE]LocalCacheEntry = [_]LocalCacheEntry{.{}} ** LOCAL_CACHE_SIZE;
 
-fn connPoolGet() ?*Connection {
-    default_conn_table.conn_pool_mutex.lock();
-    defer default_conn_table.conn_pool_mutex.unlock();
-    const c = default_conn_table.conn_pool_head;
+fn connPoolGetIn(table: *ConnTableContext) ?*Connection {
+    table.conn_pool_mutex.lock();
+    defer table.conn_pool_mutex.unlock();
+    const c = table.conn_pool_head;
     if (c) |conn_ptr| {
-        default_conn_table.conn_pool_head = conn_ptr.free_next;
+        table.conn_pool_head = conn_ptr.free_next;
         conn_ptr.free_next = null;
     }
     return c;
 }
 
-fn connPoolPut(c: *Connection) void {
-    default_conn_table.conn_pool_mutex.lock();
-    defer default_conn_table.conn_pool_mutex.unlock();
+fn connPoolGet() ?*Connection {
+    return connPoolGetIn(&default_conn_table);
+}
+
+fn connPoolPutIn(table: *ConnTableContext, c: *Connection) void {
+    table.conn_pool_mutex.lock();
+    defer table.conn_pool_mutex.unlock();
     // 其他线程的 Local Conn Cache 仍可能双检该字段（对象指针 never freed），
     // 必须原子清零，否则是 data race 且可能让旧 conn_id 命中复用对象。
     @atomicStore(u64, &c.conn_id, 0, .release);
-    c.free_next = default_conn_table.conn_pool_head;
-    default_conn_table.conn_pool_head = c;
+    c.free_next = table.conn_pool_head;
+    table.conn_pool_head = c;
+}
+
+fn connPoolPut(c: *Connection) void {
+    connPoolPutIn(&default_conn_table, c);
+}
+
+pub fn closeQuiescedSockets() void {
+    closeQuiescedSocketsIn(&default_conn_table);
 }
 
 /// The peer is responsible for reclaiming the SHM pool after IPC detaches.
 /// Retain the connection objects because other threads may hold cache pointers.
-pub fn closeQuiescedSockets() void {
-    for (&default_conn_table.shards) |*shard| {
+pub fn closeQuiescedSocketsIn(table: *ConnTableContext) void {
+    for (&table.shards) |*shard| {
         var entries = shard.map.valueIterator();
         while (entries.next()) |entry| {
             const c = entry.*;
             const rx = c.rx_eventfd;
             const tx = c.tx_eventfd;
-            if (rx >= 0 and rx != ipc.default_ipc.app_rx_eventfd and rx != ipc.default_ipc.app_tx_eventfd) _ = std.os.linux.close(rx);
-            if (tx >= 0 and tx != rx and tx != ipc.default_ipc.app_rx_eventfd and tx != ipc.default_ipc.app_tx_eventfd) _ = std.os.linux.close(tx);
+            if (rx >= 0 and rx != table.ipc_ctx.app_rx_eventfd and rx != table.ipc_ctx.app_tx_eventfd) _ = std.os.linux.close(rx);
+            if (tx >= 0 and tx != rx and tx != table.ipc_ctx.app_rx_eventfd and tx != table.ipc_ctx.app_tx_eventfd) _ = std.os.linux.close(tx);
             c.rx_eventfd = -1;
             c.tx_eventfd = -1;
             c.setState(.closed);
@@ -185,12 +207,12 @@ pub fn closeQuiescedSockets() void {
         shard.map.clearAndFree();
         shard.pending_rx_errors.store(0, .monotonic);
     }
-    default_conn_table.pending_rx_errors.store(0, .monotonic);
+    table.pending_rx_errors.store(0, .monotonic);
 }
 
 /// 分配连接对象：优先从池取（保留 rx_descs 容量零 malloc），池空则堆分配。
-pub inline fn allocConn() !*Connection {
-    if (connPoolGet()) |c| {
+pub inline fn allocConnIn(table: *ConnTableContext) !*Connection {
+    if (connPoolGetIn(table)) |c| {
         c.rx_descs.clearRetainingCapacity();
         c.rx_head = 0;
         c.partial_desc = null;
@@ -228,11 +250,15 @@ pub inline fn allocConn() !*Connection {
     return c;
 }
 
+pub inline fn allocConn() !*Connection {
+    return allocConnIn(&default_conn_table);
+}
+
 /// 释放连接对象：回收进池（保留容量不销毁 —— 保证 Local Conn Cache 指针安全与零分配复用）。
-pub inline fn releaseConn(c: *Connection) void {
+pub inline fn releaseConnIn(table: *ConnTableContext, c: *Connection) void {
     if (c.partial_desc) |pd| {
         if (pd.buf_index != 0) {
-            shm.shmReleaseBuffer(pd.buf_index);
+            table.shm_ctx.releaseBuffer(pd.buf_index);
         }
         c.partial_desc = null;
     }
@@ -240,12 +266,16 @@ pub inline fn releaseConn(c: *Connection) void {
         const desc = c.rx_descs.items[c.rx_head];
         c.rx_head += 1;
         if (desc.buf_index != 0) {
-            shm.shmReleaseBuffer(desc.buf_index);
+            table.shm_ctx.releaseBuffer(desc.buf_index);
         }
     }
     c.rx_descs.clearRetainingCapacity();
     c.rx_head = 0;
-    connPoolPut(c);
+    connPoolPutIn(table, c);
+}
+
+pub inline fn releaseConn(c: *Connection) void {
+    releaseConnIn(&default_conn_table, c);
 }
 
 inline fn cacheIdx(conn_id: u64) usize {
@@ -253,10 +283,10 @@ inline fn cacheIdx(conn_id: u64) usize {
 }
 
 /// 快速路径：线程本地免锁查找。命中且 conn_id 匹配（含对象双检）→ 直接返回。
-pub inline fn getConnCached(conn_id: u64) ?*Connection {
+pub inline fn getConnCachedIn(table: *ConnTableContext, conn_id: u64) ?*Connection {
     const idx = cacheIdx(conn_id);
     const entry = &g_local_cache[idx];
-    if (entry.conn_id.load(.acquire) == conn_id) {
+    if (entry.conn_id.load(.acquire) == conn_id and entry.table_key.load(.acquire) == @intFromPtr(table)) {
         const raw = entry.conn.load(.acquire);
         if (raw != 0) {
             const c: *Connection = @ptrFromInt(raw);
@@ -265,37 +295,56 @@ pub inline fn getConnCached(conn_id: u64) ?*Connection {
         }
     }
     // 未命中：带锁查 shard map，成功后回填缓存。
-    const c = getConn(conn_id) orelse return null;
+    const c = getConnIn(table, conn_id) orelse return null;
     entry.conn.store(@intFromPtr(c), .monotonic);
+    entry.table_key.store(@intFromPtr(table), .monotonic);
     entry.conn_id.store(conn_id, .release);
     return c;
 }
 
+pub inline fn getConnCached(conn_id: u64) ?*Connection {
+    return getConnCachedIn(&default_conn_table, conn_id);
+}
+
 /// 缓存失效：连接关闭/destroy 时由当前线程调用（该连接一定在本线程亲和域内）。
-pub inline fn evictConnFromLocalCache(conn_id: u64) void {
+pub inline fn evictConnFromLocalCacheIn(table: *ConnTableContext, conn_id: u64) void {
     const idx = cacheIdx(conn_id);
     const entry = &g_local_cache[idx];
-    if (entry.conn_id.load(.acquire) == conn_id) {
+    if (entry.conn_id.load(.acquire) == conn_id and entry.table_key.load(.acquire) == @intFromPtr(table)) {
         entry.conn_id.store(0, .release);
         entry.conn.store(0, .monotonic);
+        entry.table_key.store(0, .monotonic);
     }
 }
 
+pub inline fn evictConnFromLocalCache(conn_id: u64) void {
+    evictConnFromLocalCacheIn(&default_conn_table, conn_id);
+}
+
 /// 插入/更新连接（线程安全）。同时回填本线程 Local Conn Cache。
-pub inline fn putConnCached(conn_id: u64, conn_ptr: *Connection) !void {
-    try putConn(conn_id, conn_ptr);
+pub inline fn putConnCachedIn(table: *ConnTableContext, conn_id: u64, conn_ptr: *Connection) !void {
+    try putConnIn(table, conn_id, conn_ptr);
     const idx = cacheIdx(conn_id);
     const entry = &g_local_cache[idx];
     entry.conn.store(@intFromPtr(conn_ptr), .monotonic);
+    entry.table_key.store(@intFromPtr(table), .monotonic);
     entry.conn_id.store(conn_id, .release);
+}
+
+pub inline fn putConnCached(conn_id: u64, conn_ptr: *Connection) !void {
+    return putConnCachedIn(&default_conn_table, conn_id, conn_ptr);
 }
 
 /// 移除连接（线程安全）。返回被移除的连接指针，不存在则返回 null。
 /// 同时清除本线程 Local Conn Cache 条目。
-pub inline fn removeConnCached(conn_id: u64) ?*Connection {
-    const c = removeConn(conn_id);
-    if (c != null) evictConnFromLocalCache(conn_id);
+pub inline fn removeConnCachedIn(table: *ConnTableContext, conn_id: u64) ?*Connection {
+    const c = removeConnIn(table, conn_id);
+    if (c != null) evictConnFromLocalCacheIn(table, conn_id);
     return c;
+}
+
+pub inline fn removeConnCached(conn_id: u64) ?*Connection {
+    return removeConnCachedIn(&default_conn_table, conn_id);
 }
 
 inline fn connShardIdx(conn_id: u64) usize {
@@ -304,16 +353,20 @@ inline fn connShardIdx(conn_id: u64) usize {
 }
 
 /// 获取连接（线程安全）。返回时 shard mutex 已释放，调用方需自行管理 conn.mutex。
-pub inline fn getConn(conn_id: u64) ?*Connection {
-    const shard = &default_conn_table.shards[connShardIdx(conn_id)];
+pub inline fn getConnIn(table: *ConnTableContext, conn_id: u64) ?*Connection {
+    const shard = &table.shards[connShardIdx(conn_id)];
     shard.mutex.lock();
     defer shard.mutex.unlock();
     return shard.map.get(conn_id);
 }
 
+pub inline fn getConn(conn_id: u64) ?*Connection {
+    return getConnIn(&default_conn_table, conn_id);
+}
+
 /// 插入连接（线程安全）。
-pub inline fn putConn(conn_id: u64, conn: *Connection) !void {
-    const shard = &default_conn_table.shards[connShardIdx(conn_id)];
+pub inline fn putConnIn(table: *ConnTableContext, conn_id: u64, conn: *Connection) !void {
+    const shard = &table.shards[connShardIdx(conn_id)];
     shard.mutex.lock();
     defer shard.mutex.unlock();
     const previous = shard.map.get(conn_id);
@@ -322,30 +375,38 @@ pub inline fn putConn(conn_id: u64, conn: *Connection) !void {
         if (old != conn and old.rx_error_pending) {
             old.rx_error_pending = false;
             releaseShardPendingRxError(shard);
-            releasePendingRxError();
+            releasePendingRxErrorIn(table);
         }
     }
 }
 
+pub inline fn putConn(conn_id: u64, conn: *Connection) !void {
+    return putConnIn(&default_conn_table, conn_id, conn);
+}
+
 /// 移除连接（线程安全）。返回被移除的连接指针，不存在则返回 null。
-pub inline fn removeConn(conn_id: u64) ?*Connection {
-    const shard = &default_conn_table.shards[connShardIdx(conn_id)];
+pub inline fn removeConnIn(table: *ConnTableContext, conn_id: u64) ?*Connection {
+    const shard = &table.shards[connShardIdx(conn_id)];
     shard.mutex.lock();
     defer shard.mutex.unlock();
     if (shard.map.fetchRemove(conn_id)) |kv| {
         if (kv.value.rx_error_pending) {
             kv.value.rx_error_pending = false;
             releaseShardPendingRxError(shard);
-            releasePendingRxError();
+            releasePendingRxErrorIn(table);
         }
         return kv.value;
     }
     return null;
 }
 
+pub inline fn removeConn(conn_id: u64) ?*Connection {
+    return removeConnIn(&default_conn_table, conn_id);
+}
+
 /// Mark under the map lock so removal cannot leave a marker on a pooled object.
-pub fn markPendingRxError(conn_id: u64, worker_id: u16) bool {
-    const shard = &default_conn_table.shards[connShardIdx(conn_id)];
+pub fn markPendingRxErrorIn(table: *ConnTableContext, conn_id: u64, worker_id: u16) bool {
+    const shard = &table.shards[connShardIdx(conn_id)];
     shard.mutex.lock();
     defer shard.mutex.unlock();
     const c = shard.map.get(conn_id) orelse return false;
@@ -353,13 +414,17 @@ pub fn markPendingRxError(conn_id: u64, worker_id: u16) bool {
     c.rx_error_worker_id = worker_id;
     c.rx_error_pending = true;
     _ = shard.pending_rx_errors.fetchAdd(1, .monotonic);
-    _ = default_conn_table.pending_rx_errors.fetchAdd(1, .monotonic);
+    _ = table.pending_rx_errors.fetchAdd(1, .monotonic);
     return true;
 }
 
-pub fn takePendingRxError(actual_worker: u16) ?u64 {
-    if (default_conn_table.pending_rx_errors.load(.monotonic) == 0) return null;
-    for (&default_conn_table.shards) |*shard| {
+pub fn markPendingRxError(conn_id: u64, worker_id: u16) bool {
+    return markPendingRxErrorIn(&default_conn_table, conn_id, worker_id);
+}
+
+pub fn takePendingRxErrorIn(table: *ConnTableContext, actual_worker: u16) ?u64 {
+    if (table.pending_rx_errors.load(.monotonic) == 0) return null;
+    for (&table.shards) |*shard| {
         // P0-PERF: 快速跳过无 pending 错误的分片，避免在无错误分片上争用 shard.mutex 与全表扫描
         if (shard.pending_rx_errors.load(.monotonic) == 0) continue;
         shard.mutex.lock();
@@ -369,11 +434,11 @@ pub fn takePendingRxError(actual_worker: u16) ?u64 {
             if (!c.rx_error_pending) continue;
             // Preserve the enqueue-time destination just like a normal FIFO
             // event, without introducing a map-lock -> connection-lock edge.
-            const owns = runtime.getActualWorkerId(c.rx_error_worker_id) % worker_epoll.g_worker_states.len == actual_worker % worker_epoll.g_worker_states.len;
+            const owns = runtime.getActualWorkerIdIn(table.runtime_ctx, c.rx_error_worker_id) % table.worker_ctx.states.len == actual_worker % table.worker_ctx.states.len;
             if (!owns) continue;
             c.rx_error_pending = false;
             releaseShardPendingRxError(shard);
-            releasePendingRxError();
+            releasePendingRxErrorIn(table);
             const id = entry.key_ptr.*;
             shard.mutex.unlock();
             return id;
@@ -383,8 +448,12 @@ pub fn takePendingRxError(actual_worker: u16) ?u64 {
     return null;
 }
 
-pub fn getStateById(conn_id: u64) ConnState {
-    if (getConnCached(conn_id)) |conn| {
+pub fn takePendingRxError(actual_worker: u16) ?u64 {
+    return takePendingRxErrorIn(&default_conn_table, actual_worker);
+}
+
+pub fn getStateByIdIn(table: *ConnTableContext, conn_id: u64) ConnState {
+    if (getConnCachedIn(table, conn_id)) |conn| {
         // 无锁快照：与 setState 的 @atomicStore 配对（acquire 语义），
         // 不会读到撕裂或陈旧值（P3-17）。
         return conn.getState();
@@ -392,20 +461,28 @@ pub fn getStateById(conn_id: u64) ConnState {
     return .closed;
 }
 
-pub fn isIpcOwned(handle: u64) bool {
-    if (getConnCached(handle)) |conn| {
+pub fn getStateById(conn_id: u64) ConnState {
+    return getStateByIdIn(&default_conn_table, conn_id);
+}
+
+pub fn isIpcOwnedIn(table: *ConnTableContext, handle: u64) bool {
+    if (getConnCachedIn(table, handle)) |conn| {
         return conn.ipc_owned;
     }
     return false;
 }
 
-pub fn eventQueueProjection(handle: u64) u16 {
-    if (getConnCached(handle)) |conn| {
+pub fn isIpcOwned(handle: u64) bool {
+    return isIpcOwnedIn(&default_conn_table, handle);
+}
+
+pub fn eventQueueProjectionIn(table: *ConnTableContext, handle: u64) u16 {
+    if (getConnCachedIn(table, handle)) |conn| {
         conn.mutex.lock();
         defer conn.mutex.unlock();
         return conn.owner_worker_id;
     }
-    const total_workers = @max(runtime.default_runtime.registered_worker_count.load(.acquire), @max(runtime.default_runtime.worker_count, 1));
+    const total_workers = @max(table.runtime_ctx.registered_worker_count.load(.acquire), @max(table.runtime_ctx.worker_count, 1));
     if ((handle & 0xFFFF_0000_0000_0000) == 0xFFFF_0000_0000_0000) {
         // AppRuntime tokens are registry keys, not physical shard IDs. Use a
         // queue projection only for local event scheduling.
@@ -416,8 +493,12 @@ pub fn eventQueueProjection(handle: u64) u16 {
     return zabi.Handle.decodeShard(handle) % @as(u16, @intCast(total_workers));
 }
 
-pub fn setConnWorker(conn_id: u64, worker_id: u16) void {
-    if (getConnCached(conn_id)) |conn| {
+pub fn eventQueueProjection(handle: u64) u16 {
+    return eventQueueProjectionIn(&default_conn_table, handle);
+}
+
+pub fn setConnWorkerIn(table: *ConnTableContext, conn_id: u64, worker_id: u16) void {
+    if (getConnCachedIn(table, conn_id)) |conn| {
         conn.mutex.lock();
         defer conn.mutex.unlock();
         if (conn.owner_worker_id != worker_id) {
@@ -430,8 +511,8 @@ pub fn setConnWorker(conn_id: u64, worker_id: u16) void {
             // 实测负载后空闲 CPU 150~250%（7 worker 各 ~40%）。
             const old_worker = conn.owner_worker_id;
             if (conn.rx_eventfd >= 0) {
-                worker_epoll.connEpollDelOwner(old_worker, conn.rx_eventfd);
-                worker_epoll.connEpollAddOwner(worker_id, conn.rx_eventfd, std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP) catch {
+                worker_epoll.connEpollDelOwnerIn(table.worker_ctx, old_worker, conn.rx_eventfd);
+                worker_epoll.connEpollAddOwnerIn(table.worker_ctx, worker_id, conn.rx_eventfd, std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP) catch {
                     // 迁移失败：保留原 epoll 注册，owner 仍用旧值避免 DEL 落空。
                     conn.owner_worker_id = old_worker;
                     return;
@@ -442,14 +523,42 @@ pub fn setConnWorker(conn_id: u64, worker_id: u16) void {
     }
 }
 
-pub fn getConnWorker(conn_id: u64) ?u16 {
-    if (getConnCached(conn_id)) |conn| {
+pub fn setConnWorker(conn_id: u64, worker_id: u16) void {
+    setConnWorkerIn(&default_conn_table, conn_id, worker_id);
+}
+
+pub fn getConnWorkerIn(table: *ConnTableContext, conn_id: u64) ?u16 {
+    if (getConnCachedIn(table, conn_id)) |conn| {
         return conn.owner_worker_id;
     }
     return null;
 }
 
+pub fn getConnWorker(conn_id: u64) ?u16 {
+    return getConnWorkerIn(&default_conn_table, conn_id);
+}
+
 // ==== P1-3 盲区确定性单测：连接表 / 线程本地缓存 / pending RX 错误生命周期 ====
+
+test "conn: local cache keys include the table instance" {
+    const testing = std.testing;
+    var a: ConnTableContext = .{};
+    var b: ConnTableContext = .{};
+    defer {
+        for (&a.shards) |*shard| shard.map.deinit();
+        for (&b.shards) |*shard| shard.map.deinit();
+    }
+
+    var ca = Connection{ .conn_id = 7001, .state = .connected, .rx_eventfd = -1, .tx_eventfd = -1, .rx_descs = .empty, .mutex = .{} };
+    var cb = Connection{ .conn_id = 7001, .state = .connected, .rx_eventfd = -1, .tx_eventfd = -1, .rx_descs = .empty, .mutex = .{} };
+    try putConnCachedIn(&a, 7001, &ca);
+    try putConnCachedIn(&b, 7001, &cb);
+
+    try testing.expect(getConnCachedIn(&a, 7001).? == &ca);
+    try testing.expect(getConnCachedIn(&b, 7001).? == &cb);
+    try testing.expect(removeConnCachedIn(&a, 7001).? == &ca);
+    try testing.expect(removeConnCachedIn(&b, 7001).? == &cb);
+}
 
 test "P1-3: local conn cache roundtrip, pool double-check and worker migration" {
     const testing = std.testing;

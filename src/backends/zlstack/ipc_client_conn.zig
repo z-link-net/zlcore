@@ -9,25 +9,32 @@ const conn = @import("conn.zig");
 const worker_epoll = @import("worker_epoll.zig");
 const close_queue = @import("close_queue.zig");
 const parent = @import("ipc_client.zig");
+const context = @import("context.zig");
+const ZlstackContext = context.ZlstackContext;
+const default_zlstack_context = &context.default_zlstack_context;
 
 const ShmDescriptor = zabi.ipc.ShmDescriptor;
 const ConnectReq = zabi.ipc.ConnectReq;
 const ConnectResp = zabi.ipc.ConnectResp;
 
-pub fn connect(host: []const u8, port: u16) !u64 {
+pub fn connectIn(zlctx: *ZlstackContext, host: []const u8, port: u16) !u64 {
     const ip = try resolveHost(host);
-    return connectIp(ip, port);
+    return connectIpIn(zlctx, ip, port);
 }
 
-pub fn connectIp(ip: u32, port: u16) !u64 {
+pub fn connect(host: []const u8, port: u16) !u64 {
+    return connectIn(default_zlstack_context, host, port);
+}
+
+pub fn connectIpIn(zlctx: *ZlstackContext, ip: u32, port: u16) !u64 {
     try parent.initRuntime();
 
-    runtime.lockControlMutex("connect");
-    defer runtime.default_runtime.control_mutex.unlock();
+    runtime.lockControlMutexIn(zlctx.runtime_ctx, "connect");
+    defer zlctx.runtime_ctx.control_mutex.unlock();
     const req = ConnectReq{ .remote_ip = ip, .remote_port = port };
     var rx_fd: i32 = -1;
     var tx_fd: i32 = -1;
-    const resp = try parent.issueIpcCommand(ipc.default_ipc.uds_fd, ConnectResp, .connect_req, req, &rx_fd, &tx_fd);
+    const resp = try parent.issueIpcCommandIn(zlctx, zlctx.ipc_ctx.uds_fd, ConnectResp, .connect_req, req, &rx_fd, &tx_fd);
 
     if (resp.status != 0) {
         if (rx_fd >= 0) _ = std.os.linux.close(rx_fd);
@@ -35,32 +42,35 @@ pub fn connectIp(ip: u32, port: u16) !u64 {
         return mapIpcError(resp.status);
     }
 
-    if (ipc.default_ipc.app_tx_eventfd >= 0) {
-        if (tx_fd >= 0 and tx_fd != ipc.default_ipc.app_tx_eventfd) {
+    if (zlctx.ipc_ctx.app_tx_eventfd >= 0) {
+        if (tx_fd >= 0 and tx_fd != zlctx.ipc_ctx.app_tx_eventfd) {
             _ = std.os.linux.close(tx_fd);
         }
-        tx_fd = ipc.default_ipc.app_tx_eventfd;
+        tx_fd = zlctx.ipc_ctx.app_tx_eventfd;
     }
 
     // 本地资源失败：daemon 侧连接已建立（eventfds 已送达），必须异步回收，
     // 否则会留下永远无法关闭的孤儿连接。热路径禁止 catch unreachable。
-    const rollback = struct {
-        fn run(conn_id: u64, rfd: i32, tfd: i32) void {
-            close_queue.enqueuePendingClose(conn_id);
+    const Rollback = struct {
+        zlctx: *ZlstackContext,
+
+        fn run(self: @This(), conn_id: u64, rfd: i32, tfd: i32) void {
+            self.zlctx.close_queue_ctx.enqueue(conn_id);
             if (rfd >= 0) {
-                worker_epoll.connEpollDelOwner(0, rfd);
+                worker_epoll.connEpollDelOwnerIn(self.zlctx.worker_ctx, 0, rfd);
                 _ = std.os.linux.close(rfd);
             }
-            if (tfd >= 0 and tfd != ipc.default_ipc.app_tx_eventfd) _ = std.os.linux.close(tfd);
+            if (tfd >= 0 and tfd != self.zlctx.ipc_ctx.app_tx_eventfd) _ = std.os.linux.close(tfd);
         }
     };
+    const rollback = Rollback{ .zlctx = zlctx };
 
-    const c = conn.allocConn() catch |err| {
+    const c = conn.allocConnIn(zlctx.conn_ctx) catch |err| {
         rollback.run(resp.conn_id, rx_fd, tx_fd);
         return err;
     };
     var conn_installed = false;
-    errdefer if (!conn_installed) conn.releaseConn(c);
+    errdefer if (!conn_installed) conn.releaseConnIn(zlctx.conn_ctx, c);
     c.* = .{
         .conn_id = resp.conn_id,
         .state = .connecting,
@@ -72,12 +82,12 @@ pub fn connectIp(ip: u32, port: u16) !u64 {
         .ipc_owned = true,
     };
     if (rx_fd >= 0) {
-        worker_epoll.connEpollAddOwner(0, rx_fd, std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP) catch |err| {
+        worker_epoll.connEpollAddOwnerIn(zlctx.worker_ctx, 0, rx_fd, std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP) catch |err| {
             rollback.run(resp.conn_id, rx_fd, tx_fd);
             return err;
         };
     }
-    conn.putConnCached(resp.conn_id, c) catch |err| {
+    conn.putConnCachedIn(zlctx.conn_ctx, resp.conn_id, c) catch |err| {
         rollback.run(resp.conn_id, rx_fd, tx_fd);
         return err;
     };
@@ -86,6 +96,10 @@ pub fn connectIp(ip: u32, port: u16) !u64 {
     tx_fd = -1;
 
     return resp.conn_id;
+}
+
+pub fn connectIp(ip: u32, port: u16) !u64 {
+    return connectIpIn(default_zlstack_context, ip, port);
 }
 
 /// P3-12: 解析主机地址为 IPv4 网络序 u32。
@@ -121,8 +135,8 @@ pub fn mapIpcError(status: i32) anyerror {
         unknown_status_value.store(status, .monotonic);
         unknown_status_seen.store(true, .release);
         if (!@import("builtin").is_test) {
-        std.log.warn("mapIpcError: unknown IPC status {d}（daemon 与 zlcore 版本不一致？）→ IpcUnknownStatus", .{status});
-    }
+            std.log.warn("mapIpcError: unknown IPC status {d}（daemon 与 zlcore 版本不一致？）→ IpcUnknownStatus", .{status});
+        }
         return error.IpcUnknownStatus;
     };
     return switch (err) {
