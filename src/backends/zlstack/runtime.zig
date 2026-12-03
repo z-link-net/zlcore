@@ -10,21 +10,73 @@ const stats = @import("stats.zig");
 ///   恢复语义 = 进程重启（restart_clean.sh），initRuntime 对此状态直接失败。
 /// - `.closed`：调用方主动关闭，后续访问同样拒绝复用已释放的控制面 fd。
 pub const InitState = enum(u8) { uninit = 0, initing = 1, ready = 2, failed = 3, session_lost = 4, closed = 5 };
-pub var init_state = std.atomic.Value(u8).init(@intFromEnum(InitState.uninit));
+
+/// 显式运行时控制面上下文（支持多实例隔离与可重入测试）。
+pub const RuntimeContext = struct {
+    init_state: std.atomic.Value(u8) = std.atomic.Value(u8).init(@intFromEnum(InitState.uninit)),
+    control_mutex: Mutex = .{},
+    registered_worker_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    conn_owner_counter: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    last_accept_ms: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
+    worker_count: usize = 1,
+    is_many_to_many: bool = false,
+    queue_count: usize = 1,
+
+    pub inline fn isReady(self: *const RuntimeContext) bool {
+        return self.init_state.load(.acquire) == @intFromEnum(InitState.ready);
+    }
+
+    pub inline fn isSessionLost(self: *const RuntimeContext) bool {
+        return self.init_state.load(.acquire) == @intFromEnum(InitState.session_lost);
+    }
+
+    pub inline fn recordAcceptActivity(self: *RuntimeContext) void {
+        self.last_accept_ms.store(monotonicNowMs(), .release);
+    }
+
+    pub inline fn lockControlMutex(self: *RuntimeContext, comptime caller: []const u8) void {
+        var ts_before: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts_before);
+        const t_before: u64 = @as(u64, @intCast(ts_before.sec)) * 1_000_000_000 + @as(u64, @intCast(ts_before.nsec));
+
+        self.control_mutex.lock();
+
+        var ts_after: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts_after);
+        const t_after: u64 = @as(u64, @intCast(ts_after.sec)) * 1_000_000_000 + @as(u64, @intCast(ts_after.nsec));
+
+        if (t_after >= t_before) {
+            const elapsed = t_after - t_before;
+            _ = stats.g_ctrl_mutex_lock_calls.fetchAdd(1, .monotonic);
+            _ = stats.g_ctrl_mutex_lock_total_ns.fetchAdd(elapsed, .monotonic);
+            var cur_max = stats.g_ctrl_mutex_lock_max_ns.load(.monotonic);
+            while (elapsed > cur_max) {
+                if (stats.g_ctrl_mutex_lock_max_ns.cmpxchgWeak(cur_max, elapsed, .monotonic, .monotonic)) |actual| {
+                    cur_max = actual;
+                } else {
+                    break;
+                }
+            }
+            if (elapsed >= 100 * std.time.ns_per_ms) {
+                std.log.warn("ZLCORE_CONTROL_LOCK_WAIT caller={s} wait_ms={d}", .{
+                    caller,
+                    @as(f64, @floatFromInt(elapsed)) / @as(f64, @floatFromInt(std.time.ns_per_ms)),
+                });
+            }
+        }
+    }
+};
+
+pub var default_runtime: RuntimeContext = .{};
 
 pub inline fn isReady() bool {
-    return init_state.load(.acquire) == @intFromEnum(InitState.ready);
+    return default_runtime.isReady();
 }
 
 /// daemon 断开会话后返回 true（上层 worker 循环据此快速失败而非静默空转）。
 pub inline fn isSessionLost() bool {
-    return init_state.load(.acquire) == @intFromEnum(InitState.session_lost);
+    return default_runtime.isSessionLost();
 }
-
-pub var control_mutex = Mutex{};
-pub var registered_worker_count = std.atomic.Value(usize).init(0);
-pub var g_conn_owner_counter = std.atomic.Value(u64).init(0);
-pub var g_last_accept_ms = std.atomic.Value(i64).init(0);
 
 pub inline fn monotonicNowMs() i64 {
     var ts: std.os.linux.timespec = undefined;
@@ -33,44 +85,12 @@ pub inline fn monotonicNowMs() i64 {
 }
 
 pub inline fn recordAcceptActivity() void {
-    g_last_accept_ms.store(monotonicNowMs(), .release);
+    default_runtime.recordAcceptActivity();
 }
 
 pub inline fn lockControlMutex(comptime caller: []const u8) void {
-    var ts_before: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts_before);
-    const t_before: u64 = @as(u64, @intCast(ts_before.sec)) * 1_000_000_000 + @as(u64, @intCast(ts_before.nsec));
-
-    control_mutex.lock();
-
-    var ts_after: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts_after);
-    const t_after: u64 = @as(u64, @intCast(ts_after.sec)) * 1_000_000_000 + @as(u64, @intCast(ts_after.nsec));
-
-    if (t_after >= t_before) {
-        const elapsed = t_after - t_before;
-        _ = stats.g_ctrl_mutex_lock_calls.fetchAdd(1, .monotonic);
-        _ = stats.g_ctrl_mutex_lock_total_ns.fetchAdd(elapsed, .monotonic);
-        var cur_max = stats.g_ctrl_mutex_lock_max_ns.load(.monotonic);
-        while (elapsed > cur_max) {
-            if (stats.g_ctrl_mutex_lock_max_ns.cmpxchgWeak(cur_max, elapsed, .monotonic, .monotonic)) |actual| {
-                cur_max = actual;
-            } else {
-                break;
-            }
-        }
-        if (elapsed >= 100 * std.time.ns_per_ms) {
-            std.log.warn("ZLCORE_CONTROL_LOCK_WAIT caller={s} wait_ms={d}", .{
-                caller,
-                @as(f64, @floatFromInt(elapsed)) / @as(f64, @floatFromInt(std.time.ns_per_ms)),
-            });
-        }
-    }
+    default_runtime.lockControlMutex(caller);
 }
-
-pub var g_worker_count: usize = 1;
-pub var g_is_many_to_many: bool = false;
-pub var g_queue_count: usize = 1;
 
 fn readCountFromConfig(allocator: std.mem.Allocator, section_name: []const u8, key_name: []const u8) ?usize {
     const raw_path = std.c.getenv("ZLSTACK_CONFIG_FILE") orelse return null;
@@ -136,7 +156,7 @@ fn isManyToManyFromFile(allocator: std.mem.Allocator) bool {
 
 pub fn isManyToMany(allocator: std.mem.Allocator) bool {
     _ = allocator;
-    return g_is_many_to_many;
+    return default_runtime.is_many_to_many;
 }
 
 pub fn getActualWorkerId(worker_id: u16) u16 {
@@ -162,7 +182,7 @@ pub fn getWorkersCount(allocator: std.mem.Allocator) usize {
 
 pub fn setWorkersCount(count: usize) void {
     if (count > 0) {
-        g_worker_count = count;
+        default_runtime.worker_count = count;
     }
 }
 
@@ -178,13 +198,13 @@ fn getQueueCountFromFile(allocator: std.mem.Allocator) usize {
 
 pub fn getQueueCount(allocator: std.mem.Allocator) usize {
     _ = allocator;
-    return g_queue_count;
+    return default_runtime.queue_count;
 }
 
 pub fn loadRuntimeConfig(allocator: std.mem.Allocator) void {
-    g_worker_count = getWorkersCount(allocator);
-    g_is_many_to_many = isManyToManyFromFile(allocator);
-    g_queue_count = getQueueCountFromFile(allocator);
+    default_runtime.worker_count = getWorkersCount(allocator);
+    default_runtime.is_many_to_many = isManyToManyFromFile(allocator);
+    default_runtime.queue_count = getQueueCountFromFile(allocator);
 }
 
 // ==== P1-3 盲区确定性单测：runtime 状态机 / 时钟 / worker 映射 / 配置加载 ====
@@ -195,56 +215,56 @@ extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 test "P1-3: init state machine exposes ready and session_lost distinctly" {
     const testing = std.testing;
-    const saved = init_state.load(.monotonic);
-    defer init_state.store(saved, .release);
+    const saved = default_runtime.init_state.load(.monotonic);
+    defer default_runtime.init_state.store(saved, .release);
 
-    init_state.store(@intFromEnum(InitState.ready), .release);
+    default_runtime.init_state.store(@intFromEnum(InitState.ready), .release);
     try testing.expect(isReady());
     try testing.expect(!isSessionLost());
 
-    init_state.store(@intFromEnum(InitState.session_lost), .release);
+    default_runtime.init_state.store(@intFromEnum(InitState.session_lost), .release);
     try testing.expect(!isReady());
     try testing.expect(isSessionLost());
 }
 
 test "P1-3: monotonic clock watermark and accept activity recording" {
     const testing = std.testing;
-    const saved = g_last_accept_ms.load(.monotonic);
-    defer g_last_accept_ms.store(saved, .release);
+    const saved = default_runtime.last_accept_ms.load(.monotonic);
+    defer default_runtime.last_accept_ms.store(saved, .release);
 
     const t0 = monotonicNowMs();
     recordAcceptActivity();
-    const logged = g_last_accept_ms.load(.acquire);
+    const logged = default_runtime.last_accept_ms.load(.acquire);
     try testing.expect(logged >= t0);
     try testing.expect(monotonicNowMs() >= t0);
 }
 
 test "P1-3: getActualWorkerId identity vs many-to-many queue offset" {
     const testing = std.testing;
-    const saved_m2m = g_is_many_to_many;
-    const saved_qc = g_queue_count;
+    const saved_m2m = default_runtime.is_many_to_many;
+    const saved_qc = default_runtime.queue_count;
     defer {
-        g_is_many_to_many = saved_m2m;
-        g_queue_count = saved_qc;
+        default_runtime.is_many_to_many = saved_m2m;
+        default_runtime.queue_count = saved_qc;
     }
 
-    g_is_many_to_many = false;
+    default_runtime.is_many_to_many = false;
     try testing.expectEqual(@as(u16, 5), getActualWorkerId(5));
 
-    g_is_many_to_many = true;
-    g_queue_count = 3;
+    default_runtime.is_many_to_many = true;
+    default_runtime.queue_count = 3;
     try testing.expectEqual(@as(u16, 8), getActualWorkerId(5));
 }
 
 test "P1-3: loadRuntimeConfig env overrides take precedence deterministically" {
     const testing = std.testing;
-    const saved_workers = g_worker_count;
-    const saved_m2m = g_is_many_to_many;
-    const saved_qc = g_queue_count;
+    const saved_workers = default_runtime.worker_count;
+    const saved_m2m = default_runtime.is_many_to_many;
+    const saved_qc = default_runtime.queue_count;
     defer {
-        g_worker_count = saved_workers;
-        g_is_many_to_many = saved_m2m;
-        g_queue_count = saved_qc;
+        default_runtime.worker_count = saved_workers;
+        default_runtime.is_many_to_many = saved_m2m;
+        default_runtime.queue_count = saved_qc;
         _ = unsetenv("ZLWEBSERVER_WORKERS");
         _ = unsetenv("ZLSTACK_WORKERS");
         _ = unsetenv("ZLSTACK_AF_XDP_QUEUE_COUNT");
@@ -257,9 +277,9 @@ test "P1-3: loadRuntimeConfig env overrides take precedence deterministically" {
 
     _ = setenv("ZLWEBSERVER_WORKERS", "4", 1);
     loadRuntimeConfig(std.heap.c_allocator);
-    try testing.expectEqual(@as(usize, 4), g_worker_count);
-    try testing.expect(!g_is_many_to_many);
-    try testing.expectEqual(@as(usize, 1), g_queue_count);
+    try testing.expectEqual(@as(usize, 4), default_runtime.worker_count);
+    try testing.expect(!default_runtime.is_many_to_many);
+    try testing.expectEqual(@as(usize, 1), default_runtime.queue_count);
 
     // 非法数值 fail 到 1（而非崩溃或残留旧值）。
     _ = setenv("ZLWEBSERVER_WORKERS", "not-a-number", 1);
@@ -271,5 +291,30 @@ test "P1-3: loadRuntimeConfig env overrides take precedence deterministically" {
 
     _ = setenv("ZLSTACK_AF_XDP_QUEUE_COUNT", "8", 1);
     loadRuntimeConfig(std.heap.c_allocator);
-    try testing.expectEqual(@as(usize, 8), g_queue_count);
+    try testing.expectEqual(@as(usize, 8), default_runtime.queue_count);
+}
+
+test "runtime: independent RuntimeContext instances isolate state" {
+    var ctx_a: RuntimeContext = .{};
+    var ctx_b: RuntimeContext = .{};
+
+    try std.testing.expect(!ctx_a.isReady());
+    try std.testing.expect(!ctx_b.isReady());
+    try std.testing.expect(!default_runtime.isReady());
+
+    ctx_a.init_state.store(@intFromEnum(InitState.ready), .release);
+    ctx_a.recordAcceptActivity();
+
+    try std.testing.expect(ctx_a.isReady());
+    try std.testing.expect(!ctx_a.isSessionLost());
+    try std.testing.expect(ctx_a.last_accept_ms.load(.acquire) > 0);
+
+    try std.testing.expect(!ctx_b.isReady());
+    try std.testing.expectEqual(@as(i64, 0), ctx_b.last_accept_ms.load(.acquire));
+
+    ctx_b.init_state.store(@intFromEnum(InitState.session_lost), .release);
+    try std.testing.expect(ctx_b.isSessionLost());
+    try std.testing.expect(ctx_a.isReady());
+    try std.testing.expect(!default_runtime.isReady());
+    try std.testing.expect(!default_runtime.isSessionLost());
 }

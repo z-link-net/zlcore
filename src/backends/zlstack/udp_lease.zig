@@ -15,8 +15,13 @@ const active: u64 = 1;
 const releasing: u64 = 2;
 const reserved: u64 = 3;
 const quarantined: u64 = @as(u64, 1) << 63;
-var slots = [_]std.atomic.Value(u64){std.atomic.Value(u64).init(0)} ** count;
-var ownership_generations = [_]std.atomic.Value(u64){std.atomic.Value(u64).init(0)} ** count;
+/// 显式 UDP 租约表上下文（支持多实例隔离与可重入测试）。
+pub const UdpLeaseContext = struct {
+    slots: [count]std.atomic.Value(u64) = [_]std.atomic.Value(u64){std.atomic.Value(u64).init(0)} ** count,
+    ownership_generations: [count]std.atomic.Value(u64) = [_]std.atomic.Value(u64){std.atomic.Value(u64).init(0)} ** count,
+};
+
+pub var default_lease_context: UdpLeaseContext = .{};
 
 fn noteQuarantine(slot: u32) void {
     const previous = swallowed.notePrev(.udp_rx_descriptor);
@@ -31,7 +36,7 @@ pub fn claimWithGeneration(slot: u32, maybe_generation: ?u62) !*anyopaque {
     if (comptime @bitSizeOf(usize) < 64) return error.UnsupportedUdpLease;
     if (slot >= count) return error.UnsupportedUdpLease;
 
-    if (shm.g_udp_ownership_table) |table| {
+    if (shm.default_context.udp_ownership_table) |table| {
         if (maybe_generation) |gen| {
             const cell = table.cell(slot) catch return error.InvalidUdpDescriptor;
             cell.claim(gen) catch return error.UdpLeaseBusy;
@@ -41,7 +46,7 @@ pub fn claimWithGeneration(slot: u32, maybe_generation: ?u62) !*anyopaque {
     }
 
     errdefer {
-        if (shm.g_udp_ownership_table) |table| {
+        if (shm.default_context.udp_ownership_table) |table| {
             if (maybe_generation) |gen| {
                 if (table.cell(slot)) |cell| {
                     cell.unclaim(gen) catch |err| {
@@ -52,7 +57,7 @@ pub fn claimWithGeneration(slot: u32, maybe_generation: ?u62) !*anyopaque {
         }
     }
 
-    const entry = &slots[slot];
+    const entry = &default_lease_context.slots[slot];
     var previous = entry.load(.acquire);
     while (true) {
         if (previous & quarantined != 0) return error.UdpLeaseBusy;
@@ -74,7 +79,7 @@ pub fn claimWithGeneration(slot: u32, maybe_generation: ?u62) !*anyopaque {
             previous = actual;
         } else {
             if (maybe_generation) |gen| {
-                ownership_generations[slot].store(gen, .release);
+                default_lease_context.ownership_generations[slot].store(gen, .release);
             }
             return @ptrFromInt(@as(usize, @intCast(tagged | ((generation + 1) << 32) | slot)));
         }
@@ -90,7 +95,7 @@ pub fn reserve(slot: u32) !void {
 pub fn reserveWithGeneration(slot: u32, maybe_generation: ?u62) !void {
     if (slot >= count) return error.UnsupportedUdpLease;
 
-    if (shm.g_udp_ownership_table) |table| {
+    if (shm.default_context.udp_ownership_table) |table| {
         if (maybe_generation) |gen| {
             const cell = table.cell(slot) catch return error.InvalidUdpDescriptor;
             cell.claim(gen) catch return error.UdpLeaseBusy;
@@ -100,7 +105,7 @@ pub fn reserveWithGeneration(slot: u32, maybe_generation: ?u62) !void {
     }
 
     errdefer {
-        if (shm.g_udp_ownership_table) |table| {
+        if (shm.default_context.udp_ownership_table) |table| {
             if (maybe_generation) |gen| {
                 if (table.cell(slot)) |cell| {
                     cell.unclaim(gen) catch |err| {
@@ -111,7 +116,7 @@ pub fn reserveWithGeneration(slot: u32, maybe_generation: ?u62) !void {
         }
     }
 
-    const entry = &slots[slot];
+    const entry = &default_lease_context.slots[slot];
     var previous = entry.load(.acquire);
     while (true) {
         if (previous & quarantined != 0) return error.UdpLeaseBusy;
@@ -130,7 +135,7 @@ pub fn reserveWithGeneration(slot: u32, maybe_generation: ?u62) !void {
             previous = actual;
         } else {
             if (maybe_generation) |gen| {
-                ownership_generations[slot].store(gen, .release);
+                default_lease_context.ownership_generations[slot].store(gen, .release);
             }
             return;
         }
@@ -151,19 +156,19 @@ pub fn releaseReservedRetained(slot: u32) !void {
 /// Failure leaves physical ownership with this process; after a crash between
 /// these steps the slot requires separate quiescent recovery.
 fn releaseOwnershipBeforeBuffer(slot: u32) !void {
-    const generation = ownership_generations[slot].load(.acquire);
-    if (shm.g_udp_ownership_table) |table| {
+    const generation = default_lease_context.ownership_generations[slot].load(.acquire);
+    if (shm.default_context.udp_ownership_table) |table| {
         if (generation == 0) return error.InvalidUdpDescriptor;
         const cell = table.cell(slot) catch return error.InvalidUdpDescriptor;
         cell.release(@intCast(generation)) catch return error.UdpLeaseBusy;
-        ownership_generations[slot].store(0, .release);
+        default_lease_context.ownership_generations[slot].store(0, .release);
     } else if (generation != 0) {
         return error.MissingUdpOwnership;
     }
 }
 
 fn releaseReservedImpl(slot: u32, descriptor_retained: bool) !void {
-    const entry = &slots[slot];
+    const entry = &default_lease_context.slots[slot];
     var state = entry.load(.acquire);
     while (true) {
         std.debug.assert(state & 3 == reserved);
@@ -176,7 +181,7 @@ fn releaseReservedImpl(slot: u32, descriptor_retained: bool) !void {
             // If a tracked release fails after the sidecar became idle, the
             // slot stays unavailable; reusing its old descriptor is unsafe.
             shm.shmReleaseBufferDirectChecked(slot) catch |err| {
-                if (descriptor_retained and shm.g_udp_ownership_table == null) entry.store(state & ~@as(u64, 3), .release);
+                if (descriptor_retained and shm.default_context.udp_ownership_table == null) entry.store(state & ~@as(u64, 3), .release);
                 return err;
             };
             entry.store(state & ~@as(u64, 3), .release);
@@ -188,9 +193,9 @@ fn releaseReservedImpl(slot: u32, descriptor_retained: bool) !void {
 // Tests explicitly discard their injected corrupt descriptor before recovery.
 pub fn testOnlyUnquarantine(slot: u32) void {
     if (!@import("builtin").is_test) @compileError("test-only recovery");
-    const state = slots[slot].load(.acquire);
+    const state = default_lease_context.slots[slot].load(.acquire);
     std.debug.assert(state & quarantined != 0 and state & 3 == releasing);
-    slots[slot].store(state & ~(quarantined | @as(u64, 3)), .release);
+    default_lease_context.slots[slot].store(state & ~(quarantined | @as(u64, 3)), .release);
 }
 
 pub fn isTagged(handle: *anyopaque) bool {
@@ -203,7 +208,7 @@ pub fn release(handle: *anyopaque) void {
     if (slot >= count) return;
     const generation = (value & ~tagged) >> 32;
     if (generation == 0 or generation > max_generation) return;
-    const entry = &slots[slot];
+    const entry = &default_lease_context.slots[slot];
     var expected = (generation << 2) | active;
     while (true) {
         const next = (expected & ~@as(u64, 3)) | releasing;
@@ -222,18 +227,18 @@ pub fn release(handle: *anyopaque) void {
 
 pub fn testOnlyReset(slot: u32) void {
     if (!@import("builtin").is_test) @compileError("test-only reset");
-    slots[slot].store(0, .release);
-    ownership_generations[slot].store(0, .release);
+    default_lease_context.slots[slot].store(0, .release);
+    default_lease_context.ownership_generations[slot].store(0, .release);
 }
 
 test "udp lease: release in progress is transient, not quarantined" {
     const slot = count - 1;
     const state: u64 = (13 << 2) | releasing;
-    const old = slots[slot].swap(state, .acq_rel);
-    defer slots[slot].store(old, .release);
+    const old = default_lease_context.slots[slot].swap(state, .acq_rel);
+    defer default_lease_context.slots[slot].store(old, .release);
     try std.testing.expectError(error.UdpLeaseBusy, reserve(slot));
     if (@bitSizeOf(usize) >= 64) try std.testing.expectError(error.UdpLeaseBusy, claim(slot));
-    try std.testing.expectEqual(state, slots[slot].load(.acquire));
+    try std.testing.expectEqual(state, default_lease_context.slots[slot].load(.acquire));
 }
 
 test "udp lease: failed local claim restores queued sidecar state" {
@@ -242,12 +247,12 @@ test "udp lease: failed local claim restores queued sidecar state" {
     const memory = try std.posix.mmap(null, std.heap.page_size_min, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
     defer std.posix.munmap(memory);
     const table = try ownership.Table.initialize(memory[0..try ownership.Table.requiredBytes(4)], 4, [_]u8{1} ** 16);
-    const old_table = shm.g_udp_ownership_table;
-    defer shm.g_udp_ownership_table = old_table;
-    shm.g_udp_ownership_table = table;
+    const old_table = shm.default_context.udp_ownership_table;
+    defer shm.default_context.udp_ownership_table = old_table;
+    shm.default_context.udp_ownership_table = table;
     const slot: u32 = 1;
-    const old_state = slots[slot].swap((7 << 2) | active, .acq_rel);
-    defer slots[slot].store(old_state, .release);
+    const old_state = default_lease_context.slots[slot].swap((7 << 2) | active, .acq_rel);
+    defer default_lease_context.slots[slot].store(old_state, .release);
     const cell = try table.cell(slot);
     const generation = try cell.begin();
     try cell.publish(generation);
@@ -264,24 +269,23 @@ test "udp lease: rejected sidecar release does not return physical slot" {
     const memory = try std.posix.mmap(null, std.heap.page_size_min, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
     defer std.posix.munmap(memory);
     const table = try ownership.Table.initialize(memory[0..try ownership.Table.requiredBytes(4)], 4, [_]u8{2} ** 16);
-    var saved = shm.ShmContext{};
-    saved.syncFromGlobals();
-    defer saved.syncToGlobals();
+    const saved = shm.default_context;
+    defer shm.default_context = saved;
     var header = std.mem.zeroes(shm.ShmPoolHeader);
     header.buffer_count = 4;
     var refs = [_]std.atomic.Value(u32){.init(0)} ** 4;
     refs[1].store(1, .release);
     var free_stack = [_]u32{0} ** 4;
-    shm.g_pool_header = &header;
-    shm.g_ref_counts = &refs;
-    shm.g_free_stack = &free_stack;
-    shm.g_udp_ownership_table = table;
+    shm.default_context.pool_header = &header;
+    shm.default_context.ref_counts = &refs;
+    shm.default_context.free_stack = &free_stack;
+    shm.default_context.udp_ownership_table = table;
     const slot: u32 = 1;
-    const old_state = slots[slot].swap((7 << 2) | active, .acq_rel);
-    const old_generation = ownership_generations[slot].swap(1, .acq_rel);
+    const old_state = default_lease_context.slots[slot].swap((7 << 2) | active, .acq_rel);
+    const old_generation = default_lease_context.ownership_generations[slot].swap(1, .acq_rel);
     defer {
-        slots[slot].store(old_state, .release);
-        ownership_generations[slot].store(old_generation, .release);
+        default_lease_context.slots[slot].store(old_state, .release);
+        default_lease_context.ownership_generations[slot].store(old_generation, .release);
     }
     // Cell is idle, so it refuses the borrowed-to-idle transition.
     const token: *anyopaque = @ptrFromInt(@as(usize, @intCast(tagged | (@as(u64, 7) << 32) | slot)));
@@ -296,24 +300,23 @@ test "udp lease: final release returns slot to shared free stack" {
     const memory = try std.posix.mmap(null, std.heap.page_size_min, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
     defer std.posix.munmap(memory);
     const table = try ownership.Table.initialize(memory[0..try ownership.Table.requiredBytes(4)], 4, [_]u8{3} ** 16);
-    var saved = shm.ShmContext{};
-    saved.syncFromGlobals();
-    defer saved.syncToGlobals();
+    const saved = shm.default_context;
+    defer shm.default_context = saved;
     var header = std.mem.zeroes(shm.ShmPoolHeader);
     header.buffer_count = 4;
     var refs = [_]std.atomic.Value(u32){.init(0)} ** 4;
     refs[1].store(1, .release);
     var free_stack = [_]u32{0} ** 4;
-    shm.g_pool_header = &header;
-    shm.g_ref_counts = &refs;
-    shm.g_free_stack = &free_stack;
-    shm.g_udp_ownership_table = table;
+    shm.default_context.pool_header = &header;
+    shm.default_context.ref_counts = &refs;
+    shm.default_context.free_stack = &free_stack;
+    shm.default_context.udp_ownership_table = table;
     const slot: u32 = 1;
-    const old_state = slots[slot].swap(0, .acq_rel);
-    const old_generation = ownership_generations[slot].swap(0, .acq_rel);
+    const old_state = default_lease_context.slots[slot].swap(0, .acq_rel);
+    const old_generation = default_lease_context.ownership_generations[slot].swap(0, .acq_rel);
     defer {
-        slots[slot].store(old_state, .release);
-        ownership_generations[slot].store(old_generation, .release);
+        default_lease_context.slots[slot].store(old_state, .release);
+        default_lease_context.ownership_generations[slot].store(old_generation, .release);
     }
     const cell = try table.cell(slot);
     const generation = try cell.begin();
@@ -328,13 +331,32 @@ test "udp lease: final release returns slot to shared free stack" {
 
 test "udp lease: failed release after dequeue retains the slot" {
     const slot = count - 2;
-    const old = slots[slot].swap(0, .acq_rel);
-    defer slots[slot].store(old, .release);
-    const old_header = shm.g_pool_header;
-    defer shm.g_pool_header = old_header;
-    shm.g_pool_header = null;
+    const old = default_lease_context.slots[slot].swap(0, .acq_rel);
+    defer default_lease_context.slots[slot].store(old, .release);
+    const old_header = shm.default_context.pool_header;
+    defer shm.default_context.pool_header = old_header;
+    shm.default_context.pool_header = null;
     try reserve(slot);
     try std.testing.expectError(error.MissingSharedBufferPool, releaseReserved(slot));
     try std.testing.expectError(error.UdpLeaseBusy, reserve(slot));
     if (@bitSizeOf(usize) >= 64) try std.testing.expectError(error.UdpLeaseBusy, claim(slot));
+}
+
+test "udp lease: independent UdpLeaseContext instances isolate state" {
+    const alloc = std.testing.allocator;
+    const ctx_a = try alloc.create(UdpLeaseContext);
+    defer alloc.destroy(ctx_a);
+    ctx_a.* = .{};
+
+    const ctx_b = try alloc.create(UdpLeaseContext);
+    defer alloc.destroy(ctx_b);
+    ctx_b.* = .{};
+
+    const before_default = default_lease_context.slots[3].load(.acquire);
+    ctx_a.slots[3].store((5 << 2) | active, .release);
+    ctx_a.ownership_generations[3].store(9, .release);
+
+    try std.testing.expectEqual(@as(u64, 0), ctx_b.slots[3].load(.acquire));
+    try std.testing.expectEqual(@as(u64, 0), ctx_b.ownership_generations[3].load(.acquire));
+    try std.testing.expectEqual(before_default, default_lease_context.slots[3].load(.acquire));
 }

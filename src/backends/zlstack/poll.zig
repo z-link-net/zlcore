@@ -21,8 +21,8 @@ var v6_last_log_ms: i64 = 0;
 
 /// busy-poll 跳过配额的前置门控：存在任何控制面/环上待办时不得跳过系统调用。
 inline fn hasControlPlaneWork() bool {
-    if (close_queue.g_pending_close_count.load(.acquire) > 0) return true;
-    if (pending_rx.g_pending_rx_count.load(.acquire) > 0) return true;
+    if (close_queue.default_close_queue.pending_close_count.load(.acquire) > 0) return true;
+    if (pending_rx.default_pending_rx.pending_rx_count.load(.acquire) > 0) return true;
     if (ipc_client.hasPendingAccepts()) return true;
     if (shm.rxRingHasPending()) return true;
     if (shm.udpAnySubRingHasPending()) return true;
@@ -85,7 +85,7 @@ fn waitOnImpl(worker_id: u16, timeout_ms: i32, kernel_ready: bool) !usize {
     // 在建连活跃期（最近 2 秒有新连接），100% 执行真实 epoll_wait(0)，保证 8,000 并发长连接瞬时 0 延迟建立。
     var is_steady_state = false;
     if (timeout_ms == 0) {
-        const last_act = runtime.g_last_accept_ms.load(.acquire);
+        const last_act = runtime.default_runtime.last_accept_ms.load(.acquire);
         if (last_act == 0) {
             is_steady_state = true;
         } else {
@@ -148,7 +148,7 @@ fn waitOnImpl(worker_id: u16, timeout_ms: i32, kernel_ready: bool) !usize {
     }
 
     // P1-PERF: 使用每 worker 独立 epoll（未初始化时回退共享 backend epoll）。
-    const epoll_fd = if (ws.epoll_fd >= 0) ws.epoll_fd else ipc.backend_epoll_fd;
+    const epoll_fd = if (ws.epoll_fd >= 0) ws.epoll_fd else ipc.default_ipc.backend_epoll_fd;
     if (epoll_fd < 0) return error.EpollWaitFailed;
 
     var ev_count: usize = 0;
@@ -230,12 +230,12 @@ fn waitOnImpl(worker_id: u16, timeout_ms: i32, kernel_ready: bool) !usize {
             continue;
         }
         const fd = event.data.fd;
-        if (fd == (if (ws.queue_eventfd >= 0) ws.queue_eventfd else ipc.queue_eventfd)) {
+        if (fd == (if (ws.queue_eventfd >= 0) ws.queue_eventfd else ipc.default_ipc.queue_eventfd)) {
             _ = stats.g_poll_wake_eventfd.fetchAdd(1, .monotonic);
             ipc.drainEventfd(fd);
         } else if (ipc_client.isUdsFd(fd)) {
             _ = stats.g_poll_wake_uds.fetchAdd(1, .monotonic);
-            // P0-PERF: 移除 control_mutex — pumpIpc 只在 ipc.uds_fd 上做非阻塞
+            // P0-PERF: 移除 control_mutex — pumpIpc 只在 ipc.default_ipc.uds_fd 上做非阻塞
             // recvmsg；在途命令槽位是 std.atomic.Value + CAS 占用，这里的
             // acquire-load 窥视不需要 mutex 保护。
             // 原 double-checked locking 导致 avg=604us max=2.97s 的 mutex 争用。
@@ -249,7 +249,7 @@ fn waitOnImpl(worker_id: u16, timeout_ms: i32, kernel_ready: bool) !usize {
                     return err;
                 };
             }
-        } else if (fd == ipc.app_rx_eventfd) {
+        } else if (fd == ipc.default_ipc.app_rx_eventfd) {
             _ = stats.g_poll_wake_rx.fetchAdd(1, .monotonic);
             ipc.drainEventfd(fd);
             if (ipc_client.hasPendingAccepts()) {
@@ -261,7 +261,7 @@ fn waitOnImpl(worker_id: u16, timeout_ms: i32, kernel_ready: bool) !usize {
                 };
             }
             // P0-UDP: 唤醒持有就绪 UDP 数据包的目标 Shard Worker
-            const w_count = if (shm.tl_worker_count > 0) shm.tl_worker_count else (if (runtime.g_worker_count > 0) @as(u16, @intCast(runtime.g_worker_count)) else 1);
+            const w_count = if (shm.tl_worker_count > 0) shm.tl_worker_count else (if (runtime.default_runtime.worker_count > 0) @as(u16, @intCast(runtime.default_runtime.worker_count)) else 1);
             for (0..zabi.shm_pool.MAX_SHM_SHARDS) |s| {
                 if (shm.udpSubRingHasPending(s)) {
                     const target_w: u16 = if (w_count >= zabi.shm_pool.MAX_SHM_SHARDS)
@@ -296,7 +296,7 @@ fn waitOnImpl(worker_id: u16, timeout_ms: i32, kernel_ready: bool) !usize {
     ws.mutex.unlock();
 
     close_queue.flushPendingCloses();
-    if (pending_rx.g_pending_rx_count.load(.acquire) > 0) {
+    if (pending_rx.default_pending_rx.pending_rx_count.load(.acquire) > 0) {
         pending_rx.cleanupPendingRx();
     }
 
@@ -313,7 +313,7 @@ fn waitOnImpl(worker_id: u16, timeout_ms: i32, kernel_ready: bool) !usize {
 
 pub fn driveOnce() !usize {
     close_queue.flushPendingCloses();
-    if (pending_rx.g_pending_rx_count.load(.acquire) > 0) {
+    if (pending_rx.default_pending_rx.pending_rx_count.load(.acquire) > 0) {
         pending_rx.cleanupPendingRx();
     }
     if (runtime.isReady()) return 0;
@@ -408,30 +408,30 @@ test "poll: poll public entry points keep their signatures" { // 仅做类型层
 test "poll: hasControlPlaneWork blocks busy-skip for every pending source" {
     const testing = std.testing;
     // 干净基线：可计数源清零、环引用摘除（其他测试的 global 保存/恢复机制保证无残留）。
-    const saved_ctrl = shm.g_control_shm;
-    const saved_header = shm.g_pool_header;
-    shm.g_control_shm = null;
-    shm.g_pool_header = null; // rxRingHasPending / udpAnySubRingHasPending 均为 false
-    const saved_close = close_queue.g_pending_close_count.swap(0, .acq_rel);
-    const saved_prx = pending_rx.g_pending_rx_count.swap(0, .acq_rel);
+    const saved_ctrl = shm.default_context.control_shm;
+    const saved_header = shm.default_context.pool_header;
+    shm.default_context.control_shm = null;
+    shm.default_context.pool_header = null; // rxRingHasPending / udpAnySubRingHasPending 均为 false
+    const saved_close = close_queue.default_close_queue.pending_close_count.swap(0, .acq_rel);
+    const saved_prx = pending_rx.default_pending_rx.pending_rx_count.swap(0, .acq_rel);
     defer {
-        _ = close_queue.g_pending_close_count.swap(saved_close, .release);
-        _ = pending_rx.g_pending_rx_count.swap(saved_prx, .release);
-        shm.g_control_shm = saved_ctrl;
-        shm.g_pool_header = saved_header;
+        _ = close_queue.default_close_queue.pending_close_count.swap(saved_close, .release);
+        _ = pending_rx.default_pending_rx.pending_rx_count.swap(saved_prx, .release);
+        shm.default_context.control_shm = saved_ctrl;
+        shm.default_context.pool_header = saved_header;
     }
 
     try testing.expect(!hasControlPlaneWork());
 
     // 单调性：任意一个 pending 源非空都必须解除跳过配额。
-    _ = close_queue.g_pending_close_count.swap(1, .release);
+    _ = close_queue.default_close_queue.pending_close_count.swap(1, .release);
     try testing.expect(hasControlPlaneWork());
-    _ = close_queue.g_pending_close_count.swap(0, .release);
+    _ = close_queue.default_close_queue.pending_close_count.swap(0, .release);
     try testing.expect(!hasControlPlaneWork());
 
-    _ = pending_rx.g_pending_rx_count.swap(1, .release);
+    _ = pending_rx.default_pending_rx.pending_rx_count.swap(1, .release);
     try testing.expect(hasControlPlaneWork());
-    _ = pending_rx.g_pending_rx_count.swap(0, .release);
+    _ = pending_rx.default_pending_rx.pending_rx_count.swap(0, .release);
     try testing.expect(!hasControlPlaneWork());
 
     // accept 深度（hasPendingAccepts → AppControlShm.getAcceptDepth）
@@ -440,8 +440,8 @@ test "poll: hasControlPlaneWork blocks busy-skip for every pending source" {
     var entry = std.mem.zeroes(zabi.AppAcceptEntry);
     entry.conn_id = 96001;
     _ = ctrl.pushAcceptBatch(&[_]zabi.AppAcceptEntry{entry});
-    shm.g_control_shm = &ctrl;
+    shm.default_context.control_shm = &ctrl;
     try testing.expect(hasControlPlaneWork());
-    shm.g_control_shm = null;
+    shm.default_context.control_shm = null;
     try testing.expect(!hasControlPlaneWork());
 }

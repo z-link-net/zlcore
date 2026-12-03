@@ -18,7 +18,7 @@ const PendingRxQueue = struct {
 /// P2-perf: 分片降低锁竞争。原实现为单全局 mutex + 单 map，所有 IO worker 的
 /// append/replay/cleanup 在同一把锁上串行。改为 8 个 shard：conn_id 经 fmix64
 /// 混合后取低位（避免 fd/queue 派生 id 的低位偏斜），mutex 按 cache line 对齐
-/// 防 false sharing。跨 shard 聚合走 g_pending_rx_count 原子计数；不变量为
+/// 防 false sharing。跨 shard 聚合走 default_pending_rx.pending_rx_count 原子计数；不变量为
 /// 各 shard map 条目之和（更新在锁内完成，跨线程读取为弱一致）。entries_full
 /// 上限判断因此是软边界（并发 append 可能短暂超限 1 个条目）——强一致需要
 /// 退回全局锁，与分片目标矛盾，可接受。
@@ -36,11 +36,25 @@ fn pendingRxShardIndex(conn_id: u64) usize {
     return @intCast(x & (PENDING_RX_SHARDS - 1));
 }
 
-fn pendingRxShard(conn_id: u64) *PendingRxShard {
-    return &pending_rx_shards[pendingRxShardIndex(conn_id)];
-}
+/// 显式待接收暂存队列上下文（支持多实例隔离与可重入测试）。
+pub const PendingRxContext = struct {
+    shards: [PENDING_RX_SHARDS]PendingRxShard = initPendingRxShards(std.heap.c_allocator),
+    last_cleanup_ms: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
+    pending_rx_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    descriptor_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    backpressure_count: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    terminal_count: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 
-var pending_rx_shards = initPendingRxShards(std.heap.c_allocator);
+    pub fn init(allocator: std.mem.Allocator) PendingRxContext {
+        return .{ .shards = initPendingRxShards(allocator) };
+    }
+};
+
+pub var default_pending_rx: PendingRxContext = .{};
+
+fn pendingRxShard(conn_id: u64) *PendingRxShard {
+    return &default_pending_rx.shards[pendingRxShardIndex(conn_id)];
+}
 
 fn initPendingRxShards(allocator: std.mem.Allocator) [PENDING_RX_SHARDS]PendingRxShard {
     var shards: [PENDING_RX_SHARDS]PendingRxShard = undefined;
@@ -49,11 +63,6 @@ fn initPendingRxShards(allocator: std.mem.Allocator) [PENDING_RX_SHARDS]PendingR
     };
     return shards;
 }
-var last_pending_rx_cleanup_ms = std.atomic.Value(i64).init(0);
-pub var g_pending_rx_count = std.atomic.Value(usize).init(0);
-pub var g_pending_rx_descriptor_count = std.atomic.Value(usize).init(0);
-pub var g_pending_rx_backpressure_count = std.atomic.Value(u64).init(0);
-pub var g_pending_rx_terminal_count = std.atomic.Value(u64).init(0);
 
 /// 热路径时钟统一走 runtime.monotonicNowMs（全仓单一时钟源），避免各模块
 /// 各自 clock_gettime 造成口径漂移。
@@ -76,25 +85,25 @@ pub fn tryAppendPendingRx(conn_id: u64, desc: ShmDescriptor) AppendResult {
             return .queued;
         }
     }
-    const header = shm.g_pool_header orelse return .blocked;
+    const header = shm.default_context.pool_header orelse return .blocked;
     // Bound both tombstones and zero-length records using negotiated geometry.
     // At the bound the ring retains ownership until accept frees a queue slot.
-    const entries_full = !shard.map.contains(conn_id) and g_pending_rx_count.load(.acquire) >= header.ring_capacity;
+    const entries_full = !shard.map.contains(conn_id) and default_pending_rx.pending_rx_count.load(.acquire) >= header.ring_capacity;
     const descriptor_limit = @as(usize, header.buffer_count) + header.ring_capacity;
-    if (entries_full or g_pending_rx_descriptor_count.load(.monotonic) >= descriptor_limit) return blocked();
+    if (entries_full or default_pending_rx.descriptor_count.load(.monotonic) >= descriptor_limit) return blocked();
     const gop = shard.map.getOrPut(conn_id) catch return blocked();
     if (!gop.found_existing) gop.value_ptr.* = .{ .created_at_ms = nowMs() };
     gop.value_ptr.descs.append(shard.map.allocator, desc) catch {
         if (!gop.found_existing) _ = shard.map.remove(conn_id);
         return blocked();
     };
-    if (!gop.found_existing) _ = g_pending_rx_count.fetchAdd(1, .release);
-    _ = g_pending_rx_descriptor_count.fetchAdd(1, .monotonic);
+    if (!gop.found_existing) _ = default_pending_rx.pending_rx_count.fetchAdd(1, .release);
+    _ = default_pending_rx.descriptor_count.fetchAdd(1, .monotonic);
     return .queued;
 }
 
 fn blocked() AppendResult {
-    _ = g_pending_rx_backpressure_count.fetchAdd(1, .monotonic);
+    _ = default_pending_rx.backpressure_count.fetchAdd(1, .monotonic);
     return .blocked;
 }
 
@@ -110,7 +119,7 @@ pub fn replayPendingRxForConn(conn_id: u64) void {
 }
 
 fn replayPendingRxForConnWithAllocators(conn_id: u64, rx_allocator: std.mem.Allocator, event_allocator: std.mem.Allocator) void {
-    if (g_pending_rx_count.load(.acquire) == 0) return;
+    if (default_pending_rx.pending_rx_count.load(.acquire) == 0) return;
     const shard = pendingRxShard(conn_id);
     shard.mutex.lock();
     const entry = shard.map.fetchRemove(conn_id) orelse {
@@ -120,8 +129,8 @@ fn replayPendingRxForConnWithAllocators(conn_id: u64, rx_allocator: std.mem.Allo
     var val = entry.value;
     const allocator = shard.map.allocator;
     const c = conn.getConn(conn_id) orelse {
-        _ = g_pending_rx_count.fetchSub(1, .release);
-        _ = g_pending_rx_descriptor_count.fetchSub(val.descs.items.len, .monotonic);
+        _ = default_pending_rx.pending_rx_count.fetchSub(1, .release);
+        _ = default_pending_rx.descriptor_count.fetchSub(val.descs.items.len, .monotonic);
         shard.mutex.unlock();
         releaseDescriptors(val.descs.items);
         val.descs.deinit(allocator);
@@ -138,7 +147,7 @@ fn replayPendingRxForConnWithAllocators(conn_id: u64, rx_allocator: std.mem.Allo
         c.rx_failed = true;
         c.setState(.closed);
         close_evt = .err;
-        _ = g_pending_rx_terminal_count.fetchAdd(1, .monotonic);
+        _ = default_pending_rx.terminal_count.fetchAdd(1, .monotonic);
     } else {
         for (val.descs.items) |desc| {
             c.rx_descs.appendAssumeCapacity(desc);
@@ -160,8 +169,8 @@ fn replayPendingRxForConnWithAllocators(conn_id: u64, rx_allocator: std.mem.Allo
     c.mutex.unlock();
     // Keep the count nonzero and hold the pending shard lock until transfer completes:
     // a second reader must not append new data ahead of this prefix.
-    _ = g_pending_rx_count.fetchSub(1, .release);
-    _ = g_pending_rx_descriptor_count.fetchSub(val.descs.items.len, .monotonic);
+    _ = default_pending_rx.pending_rx_count.fetchSub(1, .release);
+    _ = default_pending_rx.descriptor_count.fetchSub(val.descs.items.len, .monotonic);
     shard.mutex.unlock();
     if (failed) releaseDescriptors(val.descs.items);
     val.descs.deinit(allocator);
@@ -182,10 +191,10 @@ pub fn cleanupPendingRx() void {
 }
 
 fn cleanupPendingRxAt(now_ms: i64) void {
-    if (g_pending_rx_count.load(.acquire) == 0) return;
-    if (now_ms - last_pending_rx_cleanup_ms.load(.acquire) < 1000) return;
-    last_pending_rx_cleanup_ms.store(now_ms, .release);
-    for (&pending_rx_shards) |*shard| cleanupShardPendingRx(shard, now_ms);
+    if (default_pending_rx.pending_rx_count.load(.acquire) == 0) return;
+    if (now_ms - default_pending_rx.last_cleanup_ms.load(.acquire) < 1000) return;
+    default_pending_rx.last_cleanup_ms.store(now_ms, .release);
+    for (&default_pending_rx.shards) |*shard| cleanupShardPendingRx(shard, now_ms);
 }
 
 fn cleanupShardPendingRx(shard: *PendingRxShard, now_ms: i64) void {
@@ -197,7 +206,7 @@ fn cleanupShardPendingRx(shard: *PendingRxShard, now_ms: i64) void {
         // Never forget a discarded TCP prefix: retain a bounded tombstone until
         // accept consumes it and reports ERR instead of a successful short stream.
         queue.failed = true;
-        _ = g_pending_rx_descriptor_count.fetchSub(queue.descs.items.len, .monotonic);
+        _ = default_pending_rx.descriptor_count.fetchSub(queue.descs.items.len, .monotonic);
         releaseDescriptors(queue.descs.items);
         queue.descs.deinit(shard.map.allocator);
         queue.descs = .empty;
@@ -207,7 +216,7 @@ fn cleanupShardPendingRx(shard: *PendingRxShard, now_ms: i64) void {
 /// 测试/诊断辅助：跨 shard 汇总待回队条目数。
 pub fn pendingRxEntryCount() usize {
     var total: usize = 0;
-    for (&pending_rx_shards) |*shard| {
+    for (&default_pending_rx.shards) |*shard| {
         shard.mutex.lock();
         total += shard.map.count();
         shard.mutex.unlock();
@@ -239,11 +248,11 @@ pub fn testPeekPendingRx(conn_id: u64) ?PendingRxSnapshot {
 const PendingRxTestFixture = struct {
     pool: zabi.shm_pool.ShmPool,
     saved_shards: [PENDING_RX_SHARDS]PendingRxShard,
-    saved_header: @TypeOf(shm.g_pool_header),
-    saved_ring: @TypeOf(shm.g_rx_ring),
-    saved_refs: @TypeOf(shm.g_ref_counts),
-    saved_free: @TypeOf(shm.g_free_stack),
-    saved_buffers: @TypeOf(shm.g_buffers),
+    saved_header: @TypeOf(shm.default_context.pool_header),
+    saved_ring: @TypeOf(shm.default_context.rx_ring),
+    saved_refs: @TypeOf(shm.default_context.ref_counts),
+    saved_free: @TypeOf(shm.default_context.free_stack),
+    saved_buffers: @TypeOf(shm.default_context.buffers),
     saved_size: u32,
     saved_buffer_count: u32,
     saved_count: usize,
@@ -254,37 +263,37 @@ const PendingRxTestFixture = struct {
     fn init(allocator: std.mem.Allocator) !@This() {
         const self = @This(){
             .pool = try zabi.shm_pool.ShmPool.createOrOpen("/dev/shm/zlcore_pending_rx_test", 64, 64, 16, true),
-            .saved_shards = pending_rx_shards,
-            .saved_header = shm.g_pool_header,
-            .saved_ring = shm.g_rx_ring,
-            .saved_refs = shm.g_ref_counts,
-            .saved_free = shm.g_free_stack,
-            .saved_buffers = shm.g_buffers,
-            .saved_size = shm.g_buffer_size,
-            .saved_buffer_count = shm.g_buffer_count,
-            .saved_count = g_pending_rx_count.load(.acquire),
-            .saved_descriptors = g_pending_rx_descriptor_count.load(.monotonic),
-            .saved_cleanup = last_pending_rx_cleanup_ms.load(.acquire),
-            .saved_init = runtime.init_state.load(.acquire),
+            .saved_shards = default_pending_rx.shards,
+            .saved_header = shm.default_context.pool_header,
+            .saved_ring = shm.default_context.rx_ring,
+            .saved_refs = shm.default_context.ref_counts,
+            .saved_free = shm.default_context.free_stack,
+            .saved_buffers = shm.default_context.buffers,
+            .saved_size = shm.default_context.buffer_size,
+            .saved_buffer_count = shm.default_context.buffer_count,
+            .saved_count = default_pending_rx.pending_rx_count.load(.acquire),
+            .saved_descriptors = default_pending_rx.descriptor_count.load(.monotonic),
+            .saved_cleanup = default_pending_rx.last_cleanup_ms.load(.acquire),
+            .saved_init = runtime.default_runtime.init_state.load(.acquire),
         };
-        pending_rx_shards = initPendingRxShards(allocator);
-        g_pending_rx_count.store(0, .release);
-        g_pending_rx_descriptor_count.store(0, .monotonic);
-        last_pending_rx_cleanup_ms.store(0, .release);
-        shm.g_pool_header = self.pool.header;
-        shm.g_rx_ring = self.pool.rx_ring.ptr;
-        shm.g_ref_counts = self.pool.ref_counts.ptr;
-        shm.g_free_stack = self.pool.free_stack.ptr;
-        shm.g_buffers = self.pool.buffers.ptr;
-        shm.g_buffer_size = 64;
-        shm.g_buffer_count = 64;
-        runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
+        default_pending_rx.shards = initPendingRxShards(allocator);
+        default_pending_rx.pending_rx_count.store(0, .release);
+        default_pending_rx.descriptor_count.store(0, .monotonic);
+        default_pending_rx.last_cleanup_ms.store(0, .release);
+        shm.default_context.pool_header = self.pool.header;
+        shm.default_context.rx_ring = self.pool.rx_ring.ptr;
+        shm.default_context.ref_counts = self.pool.ref_counts.ptr;
+        shm.default_context.free_stack = self.pool.free_stack.ptr;
+        shm.default_context.buffers = self.pool.buffers.ptr;
+        shm.default_context.buffer_size = 64;
+        shm.default_context.buffer_count = 64;
+        runtime.default_runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
         @import("worker_epoll.zig").initTestWorkers();
         return self;
     }
 
     fn deinit(self: *@This()) void {
-        for (&pending_rx_shards) |*shard| {
+        for (&default_pending_rx.shards) |*shard| {
             var it = shard.map.valueIterator();
             while (it.next()) |q| {
                 releaseDescriptors(q.descs.items);
@@ -292,18 +301,18 @@ const PendingRxTestFixture = struct {
             }
             shard.map.deinit();
         }
-        pending_rx_shards = self.saved_shards;
-        g_pending_rx_count.store(self.saved_count, .release);
-        g_pending_rx_descriptor_count.store(self.saved_descriptors, .monotonic);
-        last_pending_rx_cleanup_ms.store(self.saved_cleanup, .release);
-        shm.g_pool_header = self.saved_header;
-        shm.g_rx_ring = self.saved_ring;
-        shm.g_ref_counts = self.saved_refs;
-        shm.g_free_stack = self.saved_free;
-        shm.g_buffers = self.saved_buffers;
-        shm.g_buffer_size = self.saved_size;
-        shm.g_buffer_count = self.saved_buffer_count;
-        runtime.init_state.store(self.saved_init, .release);
+        default_pending_rx.shards = self.saved_shards;
+        default_pending_rx.pending_rx_count.store(self.saved_count, .release);
+        default_pending_rx.descriptor_count.store(self.saved_descriptors, .monotonic);
+        default_pending_rx.last_cleanup_ms.store(self.saved_cleanup, .release);
+        shm.default_context.pool_header = self.saved_header;
+        shm.default_context.rx_ring = self.saved_ring;
+        shm.default_context.ref_counts = self.saved_refs;
+        shm.default_context.free_stack = self.saved_free;
+        shm.default_context.buffers = self.saved_buffers;
+        shm.default_context.buffer_size = self.saved_size;
+        shm.default_context.buffer_count = self.saved_buffer_count;
+        runtime.default_runtime.init_state.store(self.saved_init, .release);
         for (&@import("worker_epoll.zig").g_worker_states) |*ws| ws.event_queue.deinit(std.heap.c_allocator);
         self.pool.unlink();
         self.pool.close();
@@ -345,7 +354,7 @@ test "pending_rx: pending RX map and list OOM keep ring ownership and retry with
         for (1..4) |i| try testing.expectEqual(@as(u32, 2), fixture.pool.ref_counts[i].load(.acquire));
         try testing.expect(!healthy.rx_failed);
         try testing.expectEqual(@as(usize, 1), healthy.rx_descs.items.len);
-        try testing.expectEqual(@as(usize, 0), g_pending_rx_count.load(.acquire));
+        try testing.expectEqual(@as(usize, 0), default_pending_rx.pending_rx_count.load(.acquire));
         failing.fail_index = std.math.maxInt(usize);
         failing.resize_fail_index = std.math.maxInt(usize);
         try testing.expectEqual(@as(usize, 2), event_queue.drainRxRingForWorker(0));
@@ -364,7 +373,7 @@ test "pending_rx: pending RX map and list OOM keep ring ownership and retry with
         }
         try testing.expectError(error.WouldBlock, @import("transfer.zig").recv(id, &byte));
         try testing.expectEqual(@as(usize, 0), event_queue.drainRxRingForWorker(0));
-        try testing.expectEqual(@as(usize, 0), g_pending_rx_count.load(.acquire));
+        try testing.expectEqual(@as(usize, 0), default_pending_rx.pending_rx_count.load(.acquire));
     }
 }
 
@@ -413,7 +422,7 @@ test "pending_rx: pending RX timeout retains terminal identity and bounds unknow
     try testing.expectEqual(@as(u32, 1), fixture.pool.ref_counts[1].load(.acquire));
     try testing.expectEqual(AppendResult.queued, tryAppendPendingRx(id, fixture.descriptor(id, 2)));
     try testing.expectEqual(@as(u32, 1), fixture.pool.ref_counts[2].load(.acquire));
-    try testing.expectEqual(@as(usize, 0), g_pending_rx_descriptor_count.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), default_pending_rx.descriptor_count.load(.monotonic));
     const terminal = ShmDescriptor{ .conn_id = 0, .buf_index = 0, .offset = 0, .len = 0, .flags = ShmDescriptor.FLAG_FIN };
     for (1..fixture.pool.header.ring_capacity) |i| {
         var desc = terminal;
@@ -455,7 +464,7 @@ test "pending_rx: pending RX registration handoff replays older data before newl
     try testing.expectEqual(@as(usize, 2), accepted.rx_descs.items.len);
     try testing.expectEqual(@as(u32, 1), accepted.rx_descs.items[0].buf_index);
     try testing.expectEqual(@as(u32, 2), accepted.rx_descs.items[1].buf_index);
-    try testing.expectEqual(@as(usize, 0), g_pending_rx_count.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), default_pending_rx.pending_rx_count.load(.acquire));
     replayPendingRxForConn(id);
     try testing.expectEqual(@as(usize, 2), accepted.rx_descs.items.len);
 }
@@ -522,7 +531,7 @@ test "pending_rx: pending RX descriptor budget also bounds repeated zero-length 
     const limit = @as(usize, fixture.pool.header.buffer_count) + fixture.pool.header.ring_capacity;
     for (0..limit) |_| try testing.expectEqual(AppendResult.queued, tryAppendPendingRx(id, desc));
     try testing.expectEqual(AppendResult.blocked, tryAppendPendingRx(id, desc));
-    try testing.expectEqual(limit, g_pending_rx_descriptor_count.load(.monotonic));
+    try testing.expectEqual(limit, default_pending_rx.descriptor_count.load(.monotonic));
     try testing.expect(fixture.pool.rxPushShard(0, desc));
     try testing.expectEqual(@as(usize, 0), event_queue.drainRxRingForWorker(0));
     var accepted = testConnection(id);
@@ -530,7 +539,7 @@ test "pending_rx: pending RX descriptor budget also bounds repeated zero-length 
     defer cleanTestConnection(&accepted);
     try testing.expectEqual(@as(usize, 1), event_queue.drainRxRingForWorker(0));
     try testing.expectEqual(limit, accepted.rx_descs.items.len);
-    try testing.expectEqual(@as(usize, 0), g_pending_rx_descriptor_count.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), default_pending_rx.descriptor_count.load(.monotonic));
 }
 
 test "pending_rx: pending RX ring transaction excludes a competing consumer until commit" {
@@ -583,7 +592,7 @@ test "pending_rx: pending RX list growth OOM keeps its queued prefix and retries
     try testing.expect(fixture.pool.rxPushShard(0, fixture.descriptor(id, @intCast(capacity + 1))));
     try testing.expectEqual(@as(usize, 0), event_queue.drainRxRingForWorker(0));
     try testing.expectEqual(capacity, testPeekPendingRx(id).?.len);
-    try testing.expectEqual(capacity, g_pending_rx_descriptor_count.load(.monotonic));
+    try testing.expectEqual(capacity, default_pending_rx.descriptor_count.load(.monotonic));
     try testing.expectEqual(@as(u64, 0), fixture.pool.header.rx_sub_rings[0].read_index.load(.acquire));
     for (1..capacity + 2) |i| try testing.expectEqual(@as(u32, 2), fixture.pool.ref_counts[i].load(.acquire));
     failing.fail_index = std.math.maxInt(usize);
@@ -601,4 +610,14 @@ test "pending_rx: pending RX list growth OOM keeps its queued prefix and retries
         try testing.expectEqual(@as(u32, 1), fixture.pool.ref_counts[i].load(.acquire));
     }
     try testing.expectError(error.WouldBlock, @import("transfer.zig").recv(id, &byte));
+}
+
+test "pending_rx: independent PendingRxContext instances isolate state" {
+    const ctx_a = PendingRxContext.init(std.testing.allocator);
+    var ctx_b = PendingRxContext.init(std.testing.allocator);
+
+    _ = ctx_b.pending_rx_count.fetchAdd(1, .release);
+    try std.testing.expectEqual(@as(usize, 0), ctx_a.pending_rx_count.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), ctx_b.pending_rx_count.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), default_pending_rx.pending_rx_count.load(.acquire));
 }

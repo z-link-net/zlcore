@@ -83,7 +83,7 @@ fn flushPendingTxNotifyWith(comptime writeFn: anytype) void {
     if (tl_pending_tx_notifies > 0) {
         for (tl_unique_fds[0..tl_fd_count]) |ufd| {
             if (ufd == tl_retained_app_fd and
-                (ufd != ipc.app_tx_eventfd or runtime.init_state.load(.acquire) != @intFromEnum(runtime.InitState.ready)))
+                (ufd != ipc.default_ipc.app_tx_eventfd or runtime.default_runtime.init_state.load(.acquire) != @intFromEnum(runtime.InitState.ready)))
             {
                 // A deferred shared wake must never target a replacement fd
                 // after its IPC session has ended.
@@ -92,14 +92,14 @@ fn flushPendingTxNotifyWith(comptime writeFn: anytype) void {
             }
             const err = writeTxEventfd(ufd, writeFn);
             _ = stats.ipc_tx_eventfd_write.fetchAdd(1, .monotonic);
-            if (err == .INTR and ufd == ipc.app_tx_eventfd and ufd >= 0) {
+            if (err == .INTR and ufd == ipc.default_ipc.app_tx_eventfd and ufd >= 0) {
                 tl_unique_fds[retained] = ufd;
                 retained += 1;
                 continue;
             }
             if (err != .SUCCESS) {
                 const previous = swallowed.notePrev(.tx_eventfd_notify);
-                if (previous & 1023 == 0) std.log.warn("TX eventfd wake failed fd={} errno={} (sampled 1/1024)", .{ ufd, @intFromEnum(err) });
+                if (previous & 1023 == 0 and !@import("builtin").is_test) std.log.warn("TX eventfd wake failed fd={} errno={} (sampled 1/1024)", .{ ufd, @intFromEnum(err) });
             }
         }
     }
@@ -117,19 +117,19 @@ test "transfer: interrupted shared wake stays pending until later success" {
         }
     };
     flushPendingTxNotify();
-    const saved_fd = ipc.app_tx_eventfd;
-    defer ipc.app_tx_eventfd = saved_fd;
-    const saved_state = runtime.init_state.swap(@intFromEnum(runtime.InitState.ready), .acq_rel);
-    defer runtime.init_state.store(saved_state, .release);
-    ipc.app_tx_eventfd = 123456;
+    const saved_fd = ipc.default_ipc.app_tx_eventfd;
+    defer ipc.default_ipc.app_tx_eventfd = saved_fd;
+    const saved_state = runtime.default_runtime.init_state.swap(@intFromEnum(runtime.InitState.ready), .acq_rel);
+    defer runtime.default_runtime.init_state.store(saved_state, .release);
+    ipc.default_ipc.app_tx_eventfd = 123456;
     Fake.interrupted = true;
-    notifyTxFd(ipc.app_tx_eventfd);
+    notifyTxFd(ipc.default_ipc.app_tx_eventfd);
     notifyTxFd(123457); // private fd must not survive a close/reuse boundary
     const dropped_before = swallowed.count(.tx_eventfd_notify);
     flushPendingTxNotifyWith(Fake.write);
     try std.testing.expect(hasPendingTxNotify());
     try std.testing.expectEqual(@as(usize, 1), tl_fd_count);
-    try std.testing.expectEqual(ipc.app_tx_eventfd, tl_unique_fds[0]);
+    try std.testing.expectEqual(ipc.default_ipc.app_tx_eventfd, tl_unique_fds[0]);
     try std.testing.expectEqual(dropped_before + 1, swallowed.count(.tx_eventfd_notify));
     Fake.interrupted = false;
     flushPendingTxNotifyWith(Fake.write);
@@ -146,17 +146,17 @@ test "transfer: deferred shared wake is discarded after session ends" {
         }
     };
     flushPendingTxNotify();
-    const saved_fd = ipc.app_tx_eventfd;
-    defer ipc.app_tx_eventfd = saved_fd;
-    const saved_state = runtime.init_state.swap(@intFromEnum(runtime.InitState.ready), .acq_rel);
-    defer runtime.init_state.store(saved_state, .release);
-    ipc.app_tx_eventfd = 123456;
+    const saved_fd = ipc.default_ipc.app_tx_eventfd;
+    defer ipc.default_ipc.app_tx_eventfd = saved_fd;
+    const saved_state = runtime.default_runtime.init_state.swap(@intFromEnum(runtime.InitState.ready), .acq_rel);
+    defer runtime.default_runtime.init_state.store(saved_state, .release);
+    ipc.default_ipc.app_tx_eventfd = 123456;
     Fake.attempts = 0;
-    notifyTxFd(ipc.app_tx_eventfd);
+    notifyTxFd(ipc.default_ipc.app_tx_eventfd);
     flushPendingTxNotifyWith(Fake.interrupt);
     try std.testing.expect(hasPendingTxNotify());
     const before = Fake.attempts;
-    runtime.init_state.store(@intFromEnum(runtime.InitState.closed), .release);
+    runtime.default_runtime.init_state.store(@intFromEnum(runtime.InitState.closed), .release);
     flushPendingTxNotifyWith(Fake.interrupt);
     try std.testing.expect(!hasPendingTxNotify());
     try std.testing.expectEqual(before, Fake.attempts);
@@ -169,14 +169,14 @@ test "transfer: deferred wake cannot hit a reused eventfd after session close" {
         }
     };
     flushPendingTxNotify();
-    const saved_fd = ipc.app_tx_eventfd;
-    defer ipc.app_tx_eventfd = saved_fd;
-    const saved_state = runtime.init_state.swap(@intFromEnum(runtime.InitState.ready), .acq_rel);
-    defer runtime.init_state.store(saved_state, .release);
+    const saved_fd = ipc.default_ipc.app_tx_eventfd;
+    defer ipc.default_ipc.app_tx_eventfd = saved_fd;
+    const saved_state = runtime.default_runtime.init_state.swap(@intFromEnum(runtime.InitState.ready), .acq_rel);
+    defer runtime.default_runtime.init_state.store(saved_state, .release);
     const first = std.os.linux.eventfd(0, std.os.linux.EFD.NONBLOCK | std.os.linux.EFD.CLOEXEC);
     try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(first));
     const fd: i32 = @intCast(first);
-    ipc.app_tx_eventfd = fd;
+    ipc.default_ipc.app_tx_eventfd = fd;
     notifyTxFd(fd);
     flushPendingTxNotifyWith(Fake.interrupt);
     try std.testing.expect(hasPendingTxNotify());
@@ -186,7 +186,7 @@ test "transfer: deferred wake cannot hit a reused eventfd after session close" {
     const new_fd: i32 = @intCast(replacement);
     defer _ = std.os.linux.close(new_fd);
     try std.testing.expectEqual(fd, new_fd);
-    runtime.init_state.store(@intFromEnum(runtime.InitState.closed), .release);
+    runtime.default_runtime.init_state.store(@intFromEnum(runtime.InitState.closed), .release);
     flushPendingTxNotify();
     try std.testing.expect(!hasPendingTxNotify());
     var value: u64 = 0;
@@ -273,11 +273,11 @@ pub fn send(conn_id: u64, buf: []const u8) !usize {
     // buf 超过单个 SHM buffer 时只写前缀并返回实际写入量，调用方按
     // `sent += n` 续发剩余（pipeline / tls_engine / decouple_adapter 均如此）。
     // 这里若 fail-closed，>2048B 的普通响应与 16KB TLS 握手会被直接中断。
-    if (shm.g_buffer_size == 0) return error.WouldBlock;
+    if (shm.default_context.buffer_size == 0) return error.WouldBlock;
     if (buf.len == 0) return 0;
-    const buffer_size = @as(usize, shm.g_buffer_size);
+    const buffer_size = @as(usize, shm.default_context.buffer_size);
 
-    const buffers = shm.g_buffers orelse return error.WouldBlock;
+    const buffers = shm.default_context.buffers orelse return error.WouldBlock;
     const buf_idx = shm.shmAllocBufferWithWatermark(false) orelse return error.WouldBlock;
 
     const write_len = sendChunkLen(buf.len, buffer_size);
@@ -331,7 +331,7 @@ pub fn sendLent(conn_id: u64, buf: []const u8) !usize {
         if (!ipc_client.enableZeroCopyTxThrottled()) return send(conn_id, buf);
     }
     // 借出池不可用（未启用/耗尽）→ 回退拷贝路径
-    if (shm.g_pool_header == null) return send(conn_id, buf);
+    if (shm.default_context.pool_header == null) return send(conn_id, buf);
     const queue_id = c.queue_id;
     const token = shm.lendAcquireTokenForQueue(queue_id) orelse return send(conn_id, buf);
     const chunk = token.chunk_idx;
@@ -425,7 +425,7 @@ fn recvWithDrain(conn_id: u64, out: []u8, comptime Drain: type) !usize {
             continue;
         }
 
-        const slice = if (shm.g_buffers) |buffers| buffers[desc.buf_index * shm.g_buffer_size .. desc.buf_index * shm.g_buffer_size + shm.g_buffer_size] else return error.WouldBlock;
+        const slice = if (shm.default_context.buffers) |buffers| buffers[desc.buf_index * shm.default_context.buffer_size .. desc.buf_index * shm.default_context.buffer_size + shm.default_context.buffer_size] else return error.WouldBlock;
         const read_len = @min(desc.len, out.len, slice.len);
         @memcpy(out[0..read_len], slice[desc.offset .. desc.offset + read_len]);
 
@@ -499,8 +499,8 @@ fn recvZcWithDrain(conn_id: u64, comptime Drain: type) !conn.ZcBuffer {
             continue;
         }
 
-        const base_idx = desc.buf_index * shm.g_buffer_size + desc.offset;
-        const slice = if (shm.g_buffers) |buffers| buffers[base_idx .. base_idx + desc.len] else return error.WouldBlock;
+        const base_idx = desc.buf_index * shm.default_context.buffer_size + desc.offset;
+        const slice = if (shm.default_context.buffers) |buffers| buffers[base_idx .. base_idx + desc.len] else return error.WouldBlock;
 
         return conn.ZcBuffer{
             .data = slice,
@@ -559,7 +559,7 @@ pub fn close(conn_id: u64) !void {
         worker_epoll.connEpollDelOwner(owner, rx_fd);
         _ = std.os.linux.close(rx_fd);
     }
-    if (tx_fd >= 0 and tx_fd != ipc.app_tx_eventfd) _ = std.os.linux.close(tx_fd);
+    if (tx_fd >= 0 and tx_fd != ipc.default_ipc.app_tx_eventfd) _ = std.os.linux.close(tx_fd);
 
     // P0-TASK9: 连接对象回收到池并完整释放未消费与局部描述符（partial_desc + rx_descs）
     conn.releaseConn(c);
@@ -605,14 +605,14 @@ test "transfer: unsubmitted lent chunk returns to its original queue after conne
     @memset(stack, 0);
     stack[0] = zabi.shm_pool.packActiveNode(.app_borrowed, 1, 0, 0);
     stack[shm.MAX_LEND_STACK_PER_QUEUE] = zabi.shm_pool.packActiveNode(.app_borrowed, 1, 0, 0);
-    const old_header = shm.g_pool_header;
-    const old_stack = shm.g_lend_stack;
+    const old_header = shm.default_context.pool_header;
+    const old_stack = shm.default_context.lend_stack;
     defer {
-        shm.g_pool_header = old_header;
-        shm.g_lend_stack = old_stack;
+        shm.default_context.pool_header = old_header;
+        shm.default_context.lend_stack = old_stack;
     }
-    shm.g_pool_header = header;
-    shm.g_lend_stack = stack;
+    shm.default_context.pool_header = header;
+    shm.default_context.lend_stack = stack;
     const desc = ShmDescriptor{ .conn_id = std.math.maxInt(u64), .buf_index = 100, .offset = 0, .len = 1, .flags = zabi.ipc.ShmDescriptor.packLendFlags(1) };
     reclaimUnsubmitted(desc, 1);
     try std.testing.expectEqual(@as(u32, 0), header.lend_queues[0].free_count.load(.acquire));
@@ -621,7 +621,7 @@ test "transfer: unsubmitted lent chunk returns to its original queue after conne
 
 pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
     if (reqs.len == 0) return 0;
-    const buffers = shm.g_buffers orelse return error.WouldBlock;
+    const buffers = shm.default_context.buffers orelse return error.WouldBlock;
 
     // P2-8: 同 conn 批量锁优化——如果连续多个请求属于同一连接，
     // 可以复用已持有的锁避免重复 lock/unlock 开销。
@@ -694,8 +694,8 @@ pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
                 return error.WouldBlock;
             };
             buf_idx = shm_idx;
-            const buf_offset = @as(usize, shm_idx) * @as(usize, shm.g_buffer_size);
-            write_slice = buffers[buf_offset .. buf_offset + shm.g_buffer_size];
+            const buf_offset = @as(usize, shm_idx) * @as(usize, shm.default_context.buffer_size);
+            write_slice = buffers[buf_offset .. buf_offset + shm.default_context.buffer_size];
         }
 
         if (req.buf.len > write_slice.len) {

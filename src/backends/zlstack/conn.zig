@@ -83,8 +83,15 @@ const ConnShard = struct {
     pending_rx_errors: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 };
 
-var conn_shards = [_]ConnShard{.{}} ** CONN_SHARD_COUNT;
-pub var pending_rx_errors = std.atomic.Value(usize).init(0);
+/// 显式连接表与空闲对象池上下文（支持多实例隔离与可重入测试）。
+pub const ConnTableContext = struct {
+    shards: [CONN_SHARD_COUNT]ConnShard = [_]ConnShard{.{}} ** CONN_SHARD_COUNT,
+    pending_rx_errors: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    conn_pool_head: ?*Connection = null,
+    conn_pool_mutex: Mutex = .{},
+};
+
+pub var default_conn_table: ConnTableContext = .{};
 
 /// 递减分片 pending RX 错误计数
 inline fn releaseShardPendingRxError(shard: *ConnShard) void {
@@ -97,8 +104,8 @@ inline fn releaseShardPendingRxError(shard: *ConnShard) void {
 /// （重复清理或漏加），直接 fetchSub 会无符号下溢到 ~2^64，导致
 /// takePendingRxError 的快速返回永远失效、每次调用全量扫描分片。
 inline fn releasePendingRxError() void {
-    if (pending_rx_errors.fetchSub(1, .monotonic) == 0) {
-        _ = pending_rx_errors.fetchAdd(1, .monotonic);
+    if (default_conn_table.pending_rx_errors.fetchSub(1, .monotonic) == 0) {
+        _ = default_conn_table.pending_rx_errors.fetchAdd(1, .monotonic);
         _ = stats.g_pending_rx_mismatch.fetchAdd(1, .monotonic);
     }
 }
@@ -134,43 +141,38 @@ const LocalCacheEntry = struct {
 
 threadlocal var g_local_cache: [LOCAL_CACHE_SIZE]LocalCacheEntry = [_]LocalCacheEntry{.{}} ** LOCAL_CACHE_SIZE;
 
-/// 连接对象空闲池。close 释放时回收，新建时优先复用，避免每次 accept/destroy
-/// 的 c_allocator.create/destroy（TASK9 池化）。
-var g_conn_pool_head: ?*Connection = null;
-var g_conn_pool_mutex: Mutex = .{};
-
 fn connPoolGet() ?*Connection {
-    g_conn_pool_mutex.lock();
-    defer g_conn_pool_mutex.unlock();
-    const c = g_conn_pool_head;
+    default_conn_table.conn_pool_mutex.lock();
+    defer default_conn_table.conn_pool_mutex.unlock();
+    const c = default_conn_table.conn_pool_head;
     if (c) |conn_ptr| {
-        g_conn_pool_head = conn_ptr.free_next;
+        default_conn_table.conn_pool_head = conn_ptr.free_next;
         conn_ptr.free_next = null;
     }
     return c;
 }
 
 fn connPoolPut(c: *Connection) void {
-    g_conn_pool_mutex.lock();
-    defer g_conn_pool_mutex.unlock();
+    default_conn_table.conn_pool_mutex.lock();
+    defer default_conn_table.conn_pool_mutex.unlock();
     // 其他线程的 Local Conn Cache 仍可能双检该字段（对象指针 never freed），
     // 必须原子清零，否则是 data race 且可能让旧 conn_id 命中复用对象。
     @atomicStore(u64, &c.conn_id, 0, .release);
-    c.free_next = g_conn_pool_head;
-    g_conn_pool_head = c;
+    c.free_next = default_conn_table.conn_pool_head;
+    default_conn_table.conn_pool_head = c;
 }
 
 /// The peer is responsible for reclaiming the SHM pool after IPC detaches.
 /// Retain the connection objects because other threads may hold cache pointers.
 pub fn closeQuiescedSockets() void {
-    for (&conn_shards) |*shard| {
+    for (&default_conn_table.shards) |*shard| {
         var entries = shard.map.valueIterator();
         while (entries.next()) |entry| {
             const c = entry.*;
             const rx = c.rx_eventfd;
             const tx = c.tx_eventfd;
-            if (rx >= 0 and rx != ipc.app_rx_eventfd and rx != ipc.app_tx_eventfd) _ = std.os.linux.close(rx);
-            if (tx >= 0 and tx != rx and tx != ipc.app_rx_eventfd and tx != ipc.app_tx_eventfd) _ = std.os.linux.close(tx);
+            if (rx >= 0 and rx != ipc.default_ipc.app_rx_eventfd and rx != ipc.default_ipc.app_tx_eventfd) _ = std.os.linux.close(rx);
+            if (tx >= 0 and tx != rx and tx != ipc.default_ipc.app_rx_eventfd and tx != ipc.default_ipc.app_tx_eventfd) _ = std.os.linux.close(tx);
             c.rx_eventfd = -1;
             c.tx_eventfd = -1;
             c.setState(.closed);
@@ -183,7 +185,7 @@ pub fn closeQuiescedSockets() void {
         shard.map.clearAndFree();
         shard.pending_rx_errors.store(0, .monotonic);
     }
-    pending_rx_errors.store(0, .monotonic);
+    default_conn_table.pending_rx_errors.store(0, .monotonic);
 }
 
 /// 分配连接对象：优先从池取（保留 rx_descs 容量零 malloc），池空则堆分配。
@@ -303,7 +305,7 @@ inline fn connShardIdx(conn_id: u64) usize {
 
 /// 获取连接（线程安全）。返回时 shard mutex 已释放，调用方需自行管理 conn.mutex。
 pub inline fn getConn(conn_id: u64) ?*Connection {
-    const shard = &conn_shards[connShardIdx(conn_id)];
+    const shard = &default_conn_table.shards[connShardIdx(conn_id)];
     shard.mutex.lock();
     defer shard.mutex.unlock();
     return shard.map.get(conn_id);
@@ -311,7 +313,7 @@ pub inline fn getConn(conn_id: u64) ?*Connection {
 
 /// 插入连接（线程安全）。
 pub inline fn putConn(conn_id: u64, conn: *Connection) !void {
-    const shard = &conn_shards[connShardIdx(conn_id)];
+    const shard = &default_conn_table.shards[connShardIdx(conn_id)];
     shard.mutex.lock();
     defer shard.mutex.unlock();
     const previous = shard.map.get(conn_id);
@@ -327,7 +329,7 @@ pub inline fn putConn(conn_id: u64, conn: *Connection) !void {
 
 /// 移除连接（线程安全）。返回被移除的连接指针，不存在则返回 null。
 pub inline fn removeConn(conn_id: u64) ?*Connection {
-    const shard = &conn_shards[connShardIdx(conn_id)];
+    const shard = &default_conn_table.shards[connShardIdx(conn_id)];
     shard.mutex.lock();
     defer shard.mutex.unlock();
     if (shard.map.fetchRemove(conn_id)) |kv| {
@@ -343,7 +345,7 @@ pub inline fn removeConn(conn_id: u64) ?*Connection {
 
 /// Mark under the map lock so removal cannot leave a marker on a pooled object.
 pub fn markPendingRxError(conn_id: u64, worker_id: u16) bool {
-    const shard = &conn_shards[connShardIdx(conn_id)];
+    const shard = &default_conn_table.shards[connShardIdx(conn_id)];
     shard.mutex.lock();
     defer shard.mutex.unlock();
     const c = shard.map.get(conn_id) orelse return false;
@@ -351,13 +353,13 @@ pub fn markPendingRxError(conn_id: u64, worker_id: u16) bool {
     c.rx_error_worker_id = worker_id;
     c.rx_error_pending = true;
     _ = shard.pending_rx_errors.fetchAdd(1, .monotonic);
-    _ = pending_rx_errors.fetchAdd(1, .monotonic);
+    _ = default_conn_table.pending_rx_errors.fetchAdd(1, .monotonic);
     return true;
 }
 
 pub fn takePendingRxError(actual_worker: u16) ?u64 {
-    if (pending_rx_errors.load(.monotonic) == 0) return null;
-    for (&conn_shards) |*shard| {
+    if (default_conn_table.pending_rx_errors.load(.monotonic) == 0) return null;
+    for (&default_conn_table.shards) |*shard| {
         // P0-PERF: 快速跳过无 pending 错误的分片，避免在无错误分片上争用 shard.mutex 与全表扫描
         if (shard.pending_rx_errors.load(.monotonic) == 0) continue;
         shard.mutex.lock();
@@ -403,7 +405,7 @@ pub fn eventQueueProjection(handle: u64) u16 {
         defer conn.mutex.unlock();
         return conn.owner_worker_id;
     }
-    const total_workers = @max(runtime.registered_worker_count.load(.acquire), @max(runtime.g_worker_count, 1));
+    const total_workers = @max(runtime.default_runtime.registered_worker_count.load(.acquire), @max(runtime.default_runtime.worker_count, 1));
     if ((handle & 0xFFFF_0000_0000_0000) == 0xFFFF_0000_0000_0000) {
         // AppRuntime tokens are registry keys, not physical shard IDs. Use a
         // queue projection only for local event scheduling.
@@ -515,9 +517,9 @@ test "P1-3: pending rx error mark/take ownership and overwrite release" {
 
 test "P1-3: eventQueueProjection app-token hashing stays in worker range" {
     const testing = std.testing;
-    const saved = runtime.g_worker_count;
-    runtime.g_worker_count = 4;
-    defer runtime.g_worker_count = saved;
+    const saved = runtime.default_runtime.worker_count;
+    runtime.default_runtime.worker_count = 4;
+    defer runtime.default_runtime.worker_count = saved;
 
     // 0xFFFF 前缀 AppRuntime token：注册表键而非物理 shard，走混合哈希投影。
     const token: u64 = 0xFFFF_0000_0000_0001;
@@ -553,4 +555,14 @@ test "conn: pooled connection resets ownership and worker state" {
     try std.testing.expectEqual(@as(u16, 0), reused.rx_error_worker_id);
     try std.testing.expectEqual(@as(i32, -1), reused.rx_eventfd);
     try std.testing.expectEqual(@as(i32, -1), reused.tx_eventfd);
+}
+
+test "conn: independent ConnTableContext instances isolate state" {
+    var ctx_a: ConnTableContext = .{};
+    const ctx_b: ConnTableContext = .{};
+
+    _ = ctx_a.pending_rx_errors.fetchAdd(1, .monotonic);
+    try std.testing.expectEqual(@as(usize, 1), ctx_a.pending_rx_errors.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), ctx_b.pending_rx_errors.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), default_conn_table.pending_rx_errors.load(.monotonic));
 }

@@ -23,11 +23,11 @@ pub fn connectIp(ip: u32, port: u16) !u64 {
     try parent.initRuntime();
 
     runtime.lockControlMutex("connect");
-    defer runtime.control_mutex.unlock();
+    defer runtime.default_runtime.control_mutex.unlock();
     const req = ConnectReq{ .remote_ip = ip, .remote_port = port };
     var rx_fd: i32 = -1;
     var tx_fd: i32 = -1;
-    const resp = try parent.issueIpcCommand(ipc.uds_fd, ConnectResp, .connect_req, req, &rx_fd, &tx_fd);
+    const resp = try parent.issueIpcCommand(ipc.default_ipc.uds_fd, ConnectResp, .connect_req, req, &rx_fd, &tx_fd);
 
     if (resp.status != 0) {
         if (rx_fd >= 0) _ = std.os.linux.close(rx_fd);
@@ -35,11 +35,11 @@ pub fn connectIp(ip: u32, port: u16) !u64 {
         return mapIpcError(resp.status);
     }
 
-    if (ipc.app_tx_eventfd >= 0) {
-        if (tx_fd >= 0 and tx_fd != ipc.app_tx_eventfd) {
+    if (ipc.default_ipc.app_tx_eventfd >= 0) {
+        if (tx_fd >= 0 and tx_fd != ipc.default_ipc.app_tx_eventfd) {
             _ = std.os.linux.close(tx_fd);
         }
-        tx_fd = ipc.app_tx_eventfd;
+        tx_fd = ipc.default_ipc.app_tx_eventfd;
     }
 
     // 本地资源失败：daemon 侧连接已建立（eventfds 已送达），必须异步回收，
@@ -51,7 +51,7 @@ pub fn connectIp(ip: u32, port: u16) !u64 {
                 worker_epoll.connEpollDelOwner(0, rfd);
                 _ = std.os.linux.close(rfd);
             }
-            if (tfd >= 0 and tfd != ipc.app_tx_eventfd) _ = std.os.linux.close(tfd);
+            if (tfd >= 0 and tfd != ipc.default_ipc.app_tx_eventfd) _ = std.os.linux.close(tfd);
         }
     };
 
@@ -120,7 +120,9 @@ pub fn mapIpcError(status: i32) anyerror {
     const err = std.enums.fromInt(zabi.Error, status) orelse {
         unknown_status_value.store(status, .monotonic);
         unknown_status_seen.store(true, .release);
+        if (!@import("builtin").is_test) {
         std.log.warn("mapIpcError: unknown IPC status {d}（daemon 与 zlcore 版本不一致？）→ IpcUnknownStatus", .{status});
+    }
         return error.IpcUnknownStatus;
     };
     return switch (err) {

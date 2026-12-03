@@ -54,7 +54,7 @@ fn enqueueLocalEventNoWakeWithAllocator(worker_id: u16, event: SocketEvent, allo
 pub fn wakeWorkerDirect(worker_id: u16) void {
     const actual_id = runtime.getActualWorkerId(worker_id);
     const ws = &worker_epoll.g_worker_states[actual_id % worker_epoll.g_worker_states.len];
-    const target_efd = if (ws.queue_eventfd >= 0) ws.queue_eventfd else ipc.queue_eventfd;
+    const target_efd = if (ws.queue_eventfd >= 0) ws.queue_eventfd else ipc.default_ipc.queue_eventfd;
     if (target_efd >= 0) {
         const one: u64 = 1;
         _ = std.os.linux.write(target_efd, @ptrCast(&one), @sizeOf(u64));
@@ -78,7 +78,7 @@ pub fn dequeueLocalEventBatch(worker_id: u16, out: []SocketEvent) usize {
 
     // Fast path: 无锁探测队列是否为空，且无 pending rx errors 时直接返回 0，消除空转互斥锁开销
     if (@as(*const volatile usize, &ws.event_head).* >= @as(*const volatile usize, &ws.event_queue.items.len).*) {
-        if (conn.pending_rx_errors.load(.monotonic) == 0) return 0;
+        if (conn.default_conn_table.pending_rx_errors.load(.monotonic) == 0) return 0;
     }
 
     ws.mutex.lock();
@@ -128,7 +128,7 @@ pub fn queueAsyncEvent(record: *const ipc.IpcRecord) !void {
     // 彻底消除错位丢失。accept_ready 事件本身极轻量（listener_id 布尔信号），
     // 广播成本可忽略。
     var worker_id: usize = 0;
-    while (worker_id < @min(worker_epoll.g_worker_states.len, @max(runtime.g_worker_count, 16))) : (worker_id += 1) {
+    while (worker_id < @min(worker_epoll.g_worker_states.len, @max(runtime.default_runtime.worker_count, 16))) : (worker_id += 1) {
         enqueueLocalEvent(@intCast(worker_id), .{
             .typ = .accept_ready,
             .listener_id = event.handle,
@@ -241,7 +241,9 @@ const RxConsumer = struct {
         if (!is_close_event and !appendRxDescriptor(current, desc, self.rx_allocator)) {
             event_type = .err;
             release_desc = desc.len > 0;
-            std.log.warn("RX descriptor queue OOM; terminating conn_id={} and preserving queued prefix", .{desc.conn_id});
+            if (!@import("builtin").is_test) {
+                std.log.warn("RX descriptor queue OOM; terminating conn_id={} and preserving queued prefix", .{desc.conn_id});
+            }
         }
         const owner_worker = current.owner_worker_id;
         current.mutex.unlock();
@@ -285,7 +287,7 @@ pub fn drainRxForWait(worker_id: u16) RxDrain {
 }
 
 fn drainRxRingDetailed(caller_worker_id: ?u16, rx_allocator: std.mem.Allocator, event_allocator: std.mem.Allocator) RxDrain {
-    if (@as(runtime.InitState, @enumFromInt(runtime.init_state.load(.acquire))) != .ready) return .{};
+    if (@as(runtime.InitState, @enumFromInt(runtime.default_runtime.init_state.load(.acquire))) != .ready) return .{};
     var consumer = RxConsumer{ .caller_worker_id = caller_worker_id, .rx_allocator = rx_allocator, .event_allocator = event_allocator };
     var count: usize = 0;
     while (true) {
@@ -385,20 +387,20 @@ test "event_queue: real SHM ring drain returns rejected OOM descriptors exactly 
         pool.unlink();
         pool.close();
     }
-    const saved = .{ shm.g_pool_header, shm.g_rx_ring, shm.g_ref_counts, shm.g_free_stack };
-    const saved_state = runtime.init_state.load(.acquire);
+    const saved = .{ shm.default_context.pool_header, shm.default_context.rx_ring, shm.default_context.ref_counts, shm.default_context.free_stack };
+    const saved_state = runtime.default_runtime.init_state.load(.acquire);
     defer {
-        shm.g_pool_header = saved[0];
-        shm.g_rx_ring = saved[1];
-        shm.g_ref_counts = saved[2];
-        shm.g_free_stack = saved[3];
-        runtime.init_state.store(saved_state, .release);
+        shm.default_context.pool_header = saved[0];
+        shm.default_context.rx_ring = saved[1];
+        shm.default_context.ref_counts = saved[2];
+        shm.default_context.free_stack = saved[3];
+        runtime.default_runtime.init_state.store(saved_state, .release);
     }
-    shm.g_pool_header = pool.header;
-    shm.g_rx_ring = pool.rx_ring.ptr;
-    shm.g_ref_counts = pool.ref_counts.ptr;
-    shm.g_free_stack = pool.free_stack.ptr;
-    runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
+    shm.default_context.pool_header = pool.header;
+    shm.default_context.rx_ring = pool.rx_ring.ptr;
+    shm.default_context.ref_counts = pool.ref_counts.ptr;
+    shm.default_context.free_stack = pool.free_stack.ptr;
+    runtime.default_runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
     worker_epoll.initTestWorkers();
     const id: u64 = 0xAABB;
     var c = conn.Connection{ .conn_id = id, .state = .connected, .rx_eventfd = -1, .tx_eventfd = -1, .rx_descs = .empty, .mutex = .{} };
@@ -482,17 +484,17 @@ test "event_queue: SHM control edges retain the ring suffix and retry in order" 
         pool.unlink();
         pool.close();
     }
-    const saved_header = shm.g_pool_header;
-    const saved_ring = shm.g_rx_ring;
-    const saved_state = runtime.init_state.load(.acquire);
+    const saved_header = shm.default_context.pool_header;
+    const saved_ring = shm.default_context.rx_ring;
+    const saved_state = runtime.default_runtime.init_state.load(.acquire);
     defer {
-        shm.g_pool_header = saved_header;
-        shm.g_rx_ring = saved_ring;
-        runtime.init_state.store(saved_state, .release);
+        shm.default_context.pool_header = saved_header;
+        shm.default_context.rx_ring = saved_ring;
+        runtime.default_runtime.init_state.store(saved_state, .release);
     }
-    shm.g_pool_header = pool.header;
-    shm.g_rx_ring = pool.rx_ring.ptr;
-    runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
+    shm.default_context.pool_header = pool.header;
+    shm.default_context.rx_ring = pool.rx_ring.ptr;
+    runtime.default_runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
     worker_epoll.initTestWorkers();
 
     const id: u64 = 0xAABB;

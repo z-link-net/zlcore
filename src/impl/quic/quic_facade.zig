@@ -53,7 +53,9 @@ pub fn createEngine(
     // 运行时选择 + 编译期能力门控（集中在这一处，不在下游分叉）。
     const use_native = (want == .native) or blk: {
         if (!zlquic.has_ngtcp2_engine and want == .hybrid) {
-            std.log.warn("[quic.facade] 本构建未链接 ngtcp2（engine=native），hybrid 请求回退自研引擎", .{});
+            if (!@import("builtin").is_test) {
+                std.log.warn("[quic.facade] 本构建未链接 ngtcp2（engine=native），hybrid 请求回退自研引擎", .{});
+            }
             break :blk true;
         }
         break :blk false;

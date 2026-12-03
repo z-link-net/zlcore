@@ -1,4 +1,5 @@
 const std = @import("std");
+const swallowed = @import("../../utils/swallowed.zig");
 
 pub const StageStats = struct {
     rx_pkts: u64 = 0,
@@ -192,4 +193,14 @@ pub fn getXdpDebugInfo() ?*anyopaque {
         .poll_sys_time_max_ns = g_poll_sys_time_max_ns.load(.monotonic),
     };
     return @ptrCast(&g_xdp_debug_info);
+}
+
+/// Return cumulative swallowed error count across all zlcore sites.
+pub fn swallowedTotal() u64 {
+    return swallowed.total();
+}
+
+/// Format non-zero swallowed error counters into `buf` for diagnostics.
+pub fn swallowedSummary(buf: []u8) []const u8 {
+    return swallowed.formatNonZero(buf);
 }

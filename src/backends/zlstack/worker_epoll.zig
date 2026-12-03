@@ -17,13 +17,13 @@ pub const WorkerState = struct {
     mutex: Mutex,
     wait_mutex: Mutex,
     /// P1-PERF 2026-09-01: 每 worker 独立 epoll 实例。原实现全部 worker 共享
-    /// ipc.backend_epoll_fd，level-triggered 下任意连接就绪事件会唤醒所有
+    /// ipc.default_ipc.backend_epoll_fd，level-triggered 下任意连接就绪事件会唤醒所有
     /// worker（V6_POLL 实测 8 个 worker 的 wake_rx 完全相同），导致 8x 重复
     /// drainEventfd + drainRxRing。改为每 worker 自己的 epoll fd，且连接
     /// rx/tx eventfd 只注册到 owner worker 的 epoll，惊群消除。
     epoll_fd: i32 = -1,
     /// 每 worker 独立 queue eventfd：enqueueLocalEvent 定向唤醒目标 worker，
-    /// 替代共享 ipc.queue_eventfd 唤醒全部 worker。
+    /// 替代共享 ipc.default_ipc.queue_eventfd 唤醒全部 worker。
     queue_eventfd: i32 = -1,
     /// 标记当前 worker 是否阻塞在 epoll_wait (内核睡眠)。
     /// 醒着时为 false，enqueueLocalEvent/wakeWorker 跳过 write(queue_eventfd)。
@@ -53,7 +53,7 @@ pub fn initTestWorkers() void {
 /// 每个 worker epoll 注册：自己的 queue_eventfd + 共享 uds_fd（控制面，
 /// pumpIpc 有 in_flight_command 原子保护多 worker 并发，保持行为与现状一致）。
 pub fn ensureWorkerEpolls() void {
-    const needed = @min(g_worker_states.len, @max(runtime.g_queue_count + runtime.g_worker_count, 32));
+    const needed = @min(g_worker_states.len, @max(runtime.default_runtime.queue_count + runtime.default_runtime.worker_count, 32));
     for (0..needed) |i| {
         const ws = &g_worker_states[i];
         const epoll_raw = std.os.linux.syscall1(std.os.linux.SYS.epoll_create1, 0);
@@ -77,13 +77,13 @@ pub fn ensureWorkerEpolls() void {
             @intCast(ws.queue_eventfd),
             @intFromPtr(&event),
         );
-        if (ipc.uds_fd >= 0) {
-            var uevent = std.os.linux.epoll_event{ .events = std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP, .data = .{ .fd = ipc.uds_fd } };
+        if (ipc.default_ipc.uds_fd >= 0) {
+            var uevent = std.os.linux.epoll_event{ .events = std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP, .data = .{ .fd = ipc.default_ipc.uds_fd } };
             _ = std.os.linux.syscall4(
                 std.os.linux.SYS.epoll_ctl,
                 @intCast(ws.epoll_fd),
                 std.os.linux.EPOLL.CTL_ADD,
-                @intCast(ipc.uds_fd),
+                @intCast(ipc.default_ipc.uds_fd),
                 @intFromPtr(&uevent),
             );
         }
@@ -100,8 +100,8 @@ pub fn ensureWorkerEpolls() void {
 const EPOLL_EXCLUSIVE_FREE_WORKERS: usize = 4;
 
 pub fn registerAppRxEventfdInWorkerEpolls() void {
-    if (ipc.app_rx_eventfd < 0) return;
-    const needed = @min(g_worker_states.len, @max(runtime.g_queue_count + runtime.g_worker_count, 32));
+    if (ipc.default_ipc.app_rx_eventfd < 0) return;
+    const needed = @min(g_worker_states.len, @max(runtime.default_runtime.queue_count + runtime.default_runtime.worker_count, 32));
     const EPOLLEXCLUSIVE: u32 = 1 << 28;
     for (0..needed) |i| {
         const ws = &g_worker_states[i];
@@ -109,30 +109,30 @@ pub fn registerAppRxEventfdInWorkerEpolls() void {
         const flags: u32 = if (i < EPOLL_EXCLUSIVE_FREE_WORKERS) 0 else EPOLLEXCLUSIVE;
         var event = std.os.linux.epoll_event{
             .events = std.os.linux.EPOLL.IN | flags,
-            .data = .{ .fd = ipc.app_rx_eventfd },
+            .data = .{ .fd = ipc.default_ipc.app_rx_eventfd },
         };
         _ = std.os.linux.syscall4(
             std.os.linux.SYS.epoll_ctl,
             @intCast(ws.epoll_fd),
             std.os.linux.EPOLL.CTL_ADD,
-            @intCast(ipc.app_rx_eventfd),
+            @intCast(ipc.default_ipc.app_rx_eventfd),
             @intFromPtr(&event),
         );
     }
-    if (ipc.backend_epoll_fd >= 0) {
+    if (ipc.default_ipc.backend_epoll_fd >= 0) {
         var event = std.os.linux.epoll_event{
             .events = std.os.linux.EPOLL.IN,
-            .data = .{ .fd = ipc.app_rx_eventfd },
+            .data = .{ .fd = ipc.default_ipc.app_rx_eventfd },
         };
         _ = std.os.linux.syscall4(
             std.os.linux.SYS.epoll_ctl,
-            @intCast(ipc.backend_epoll_fd),
+            @intCast(ipc.default_ipc.backend_epoll_fd),
             std.os.linux.EPOLL.CTL_ADD,
-            @intCast(ipc.app_rx_eventfd),
+            @intCast(ipc.default_ipc.app_rx_eventfd),
             @intFromPtr(&event),
         );
     }
-    std.log.info("registerAppRxEventfdInWorkerEpolls: registered app_rx_eventfd={} into {} worker epolls", .{ ipc.app_rx_eventfd, needed });
+    std.log.info("registerAppRxEventfdInWorkerEpolls: registered app_rx_eventfd={} into {} worker epolls", .{ ipc.default_ipc.app_rx_eventfd, needed });
 }
 
 /// 目标 worker 的 epoll fd；未初始化（测试环境）时回退共享 backend_epoll_fd。
@@ -140,7 +140,7 @@ pub inline fn epollFdForWorker(worker_id: u16) i32 {
     const actual_id = runtime.getActualWorkerId(worker_id);
     const ws = &g_worker_states[actual_id % g_worker_states.len];
     if (ws.epoll_fd >= 0) return ws.epoll_fd;
-    return ipc.backend_epoll_fd;
+    return ipc.default_ipc.backend_epoll_fd;
 }
 
 /// 将连接 eventfd 注册到 owner worker 的 epoll（惊群消除）。

@@ -72,6 +72,20 @@ pub fn total() u64 {
     return sum;
 }
 
+/// Format non-zero swallowed error counters into `buf` as `site=count ...`.
+pub fn formatNonZero(buf: []u8) []const u8 {
+    var pos: usize = 0;
+    inline for (@typeInfo(Site).@"enum".fields) |f| {
+        const c = counters[f.value].load(.monotonic);
+        if (c > 0) {
+            const prefix = if (pos > 0) " " else "";
+            const part = std.fmt.bufPrint(buf[pos..], "{s}{s}={d}", .{ prefix, f.name, c }) catch return buf[0..pos];
+            pos += part.len;
+        }
+    }
+    return buf[0..pos];
+}
+
 test "swallowed: swallowed counters accumulate per site" {
     const before = count(.sockopt);
     try std.testing.expectEqual(before, notePrev(.sockopt));
@@ -82,4 +96,6 @@ test "swallowed: swallowed counters accumulate per site" {
     const other = count(.event_enqueue);
     try std.testing.expectEqual(other, count(.event_enqueue));
     try std.testing.expect(total() >= 2);
+    var buf: [256]u8 = undefined;
+    try std.testing.expect(std.mem.indexOf(u8, formatNonZero(&buf), "sockopt=") != null);
 }

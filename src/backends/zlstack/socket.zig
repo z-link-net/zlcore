@@ -106,7 +106,7 @@ pub fn send(conn_id: u64, buf: []const u8) anyerror!usize {
 
 /// 单条 send 的最大载荷；批量接口调用方可据此切片，保证每条不超过 SHM buffer。
 pub inline fn maxSendPayload() usize {
-    return shm.g_buffer_size;
+    return shm.default_context.buffer_size;
 }
 pub const flushPendingTxNotify = transfer.flushPendingTxNotify;
 /// P0-TASK15: 直接 UMEM 借出零拷贝发送（借出池不可用时回退 send）
