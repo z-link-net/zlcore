@@ -39,11 +39,11 @@ const Instance = struct {
         shm_ctx.* = .{};
         ipc_ctx.* = .{};
         rt_ctx.* = .{};
-        worker_ctx.* = .{};
-        conn_ctx.* = .{};
-        close_ctx.* = .{};
-        pending_ctx.* = .{};
-        udp_ctx.* = .{};
+        worker_ctx.* = .{ .ipc_ctx = ipc_ctx, .runtime_ctx = rt_ctx };
+        conn_ctx.* = .{ .ipc_ctx = ipc_ctx, .shm_ctx = shm_ctx, .runtime_ctx = rt_ctx, .worker_ctx = worker_ctx };
+        close_ctx.* = .{ .shm_ctx = shm_ctx, .ipc_ctx = ipc_ctx };
+        pending_ctx.* = .{ .shm_ctx = shm_ctx, .conn_ctx = conn_ctx };
+        udp_ctx.* = .{ .shm_ctx = shm_ctx, .ipc_ctx = ipc_ctx, .runtime_ctx = rt_ctx, .conn_ctx = conn_ctx };
         return .{
             .ctx = .{
                 .shm_ctx = shm_ctx,
@@ -92,9 +92,7 @@ fn acceptOne(inst: *Instance, listener_id: u64) !u64 {
     for (0..150) |_| {
         const n = try socket.acceptBatchLocalWithContext(&inst.ctx, listener_id, out.len, &out);
         if (n > 0) return out[0];
-        _ = socket.waitOnWithContext(&inst.ctx, 0, 100) catch |err| {
-            _ = err;
-        };
+        _ = socket.waitOnWithContext(&inst.ctx, 0, 100) catch 0;
     }
     return error.AcceptTimeout;
 }
@@ -104,9 +102,7 @@ fn sendOne(inst: *Instance, conn_id: u64, byte: u8) !void {
     for (0..250) |_| {
         const n = socket.sendWithContext(&inst.ctx, conn_id, &payload) catch |err| switch (err) {
             error.WouldBlock => {
-                _ = socket.waitOnWithContext(&inst.ctx, 0, 20) catch |err| {
-                    _ = err;
-                };
+                _ = socket.waitOnWithContext(&inst.ctx, 0, 20) catch 0;
                 continue;
             },
             else => return err,
@@ -119,21 +115,26 @@ fn sendOne(inst: *Instance, conn_id: u64, byte: u8) !void {
     return error.SendTimeout;
 }
 
+fn sleepMs(ms: u64) void {
+    var ts = std.os.linux.timespec{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * 1_000_000) };
+    _ = std.os.linux.nanosleep(&ts, null);
+}
+
 fn recvOne(inst: *Instance, conn_id: u64) !u8 {
     var out: [1]u8 = undefined;
-    for (0..250) |_| {
-        _ = socket.waitOnWithContext(&inst.ctx, 0, 20) catch |err| {
-            _ = err;
-        };
+    for (0..2000) |i| {
+        sleepMs(1);
+        if (i < 5) std.log.info("probe: before waitOn i={}", .{i});
+        const woken = socket.waitOnWithContext(&inst.ctx, 0, 20) catch 0;
+        if (i < 5) std.log.info("probe: after waitOn i={} woken={}", .{ i, woken });
         const n = socket.recvWithContext(&inst.ctx, conn_id, &out) catch |err| switch (err) {
             error.WouldBlock => {
-                _ = socket.waitOnWithContext(&inst.ctx, 0, 20) catch |err| {
-                    _ = err;
-                };
+                _ = socket.waitOnWithContext(&inst.ctx, 0, 20) catch 0;
                 continue;
             },
             else => return err,
         };
+        if (i < 5) std.log.info("probe: recv try={} woken={} n={}", .{ i, woken, n });
         if (n == 1) return out[0];
     }
     return error.RecvTimeout;
@@ -168,6 +169,18 @@ fn runProbe() !void {
     std.log.info("probe: accepted A conn={}\n", .{conn_a});
     const conn_b = try acceptOne(&b, listener_b);
     std.log.info("probe: accepted B conn={}\n", .{conn_b});
+
+    const metrics_a = context.snapshotMetrics(&a.ctx);
+    std.log.info("probe: metrics A conns={} pending={} shm_used={}/{}\n", .{ metrics_a.conn_count, metrics_a.pending_rx, metrics_a.shm_used_buffers, metrics_a.shm_total_buffers });
+    try std.testing.expect(metrics_a.ready);
+    try std.testing.expect(metrics_a.conn_count >= 1);
+    try std.testing.expect(metrics_a.shm_total_buffers > 0);
+
+    const contexts = [_]*const ZlstackContext{ &a.ctx, &b.ctx };
+    const agg = context.aggregateMetrics(&contexts);
+    std.log.info("probe: aggregate instances={} ready={} conns={} used={}\n", .{ agg.instances, agg.ready_instances, agg.conn_count, agg.shm_used_buffers });
+    try std.testing.expectEqual(@as(usize, 2), agg.instances);
+    try std.testing.expect(agg.conn_count >= 2);
 
     try sendOne(&a, conn_a, 'A');
     try sendOne(&b, conn_b, 'B');

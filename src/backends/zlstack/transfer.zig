@@ -11,6 +11,9 @@ const close_queue = @import("close_queue.zig");
 const socket_traits = @import("../../traits/socket.zig");
 const ipc_client = @import("ipc_client.zig");
 const event_queue = @import("event_queue.zig");
+const context = @import("context.zig");
+const ZlstackContext = context.ZlstackContext;
+const default_zlstack_context = &context.default_zlstack_context;
 
 const ShmDescriptor = zabi.ipc.ShmDescriptor;
 const SendRequest = socket_traits.SendRequest;
@@ -324,7 +327,7 @@ pub fn sendIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, conn_i
     // 消除逐 send() 一次 eventfd write syscall 的开销。
     // 活跃度保障: 事件循环每次回到 waitOn 时无条件 flushPendingTxNotify，
     // 故批处理不会造成 TX 数据滞留。
-    if (c.tx_eventfd >= 0) notifyTxFd(c.tx_eventfd);
+    if (c.tx_eventfd >= 0) notifyTxFdIn(conn_ctx, c.tx_eventfd);
 
     return write_len;
 }
@@ -365,21 +368,23 @@ pub fn sendLentIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, co
     // P0-TASK14/15 修复: FLAG_LENT 描述符已入 TX 环，必须通知 daemon 消费，
     // 否则 daemon 阻塞在 app_tx_eventfd 上时零拷贝包将滞留。走 notifyTxFd
     // 批量聚合（阈值 64 或 waitOn 循环边界 flush），消除逐包 eventfd write。
-    if (c.tx_eventfd >= 0) notifyTxFd(c.tx_eventfd);
+    if (c.tx_eventfd >= 0) notifyTxFdIn(conn_ctx, c.tx_eventfd);
     return buf.len;
 }
 
 const RingDrain = struct {
-    fn run(_: *conn.Connection) usize {
-        return event_queue.drainRxRingForWorker(null);
+    fn run(_: *conn.Connection, zlctx: *ZlstackContext) usize {
+        return event_queue.drainRxRingForWorkerIn(zlctx, null);
     }
 };
 
-pub fn recvIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, conn_id: u64, out: []u8) !usize {
-    return recvWithDrain(shm_ctx, conn_ctx, conn_id, out, RingDrain);
+pub fn recvIn(zlctx: *ZlstackContext, conn_id: u64, out: []u8) !usize {
+    return recvWithDrain(zlctx, conn_id, out, RingDrain);
 }
 
-fn recvWithDrain(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, conn_id: u64, out: []u8, comptime Drain: type) !usize {
+fn recvWithDrain(zlctx: *ZlstackContext, conn_id: u64, out: []u8, comptime Drain: type) !usize {
+    const shm_ctx = zlctx.shm_ctx;
+    const conn_ctx = zlctx.conn_ctx;
     const c = conn.getConnCachedIn(conn_ctx, conn_id) orelse return error.BadFd;
 
     c.mutex.lock();
@@ -416,7 +421,7 @@ fn recvWithDrain(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, con
                 if (!tried_drain) {
                     tried_drain = true;
                     c.mutex.unlock();
-                    _ = Drain.run(c);
+                    _ = Drain.run(c, zlctx);
                     c.mutex.lock();
                     if (c.rx_head < c.rx_descs.items.len) {
                         continue;
@@ -459,11 +464,13 @@ fn recvWithDrain(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, con
     }
 }
 
-pub fn recvZcTcpIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, conn_id: u64) !conn.ZcBuffer {
-    return recvZcWithDrain(shm_ctx, conn_ctx, conn_id, RingDrain);
+pub fn recvZcTcpIn(zlctx: *ZlstackContext, conn_id: u64) !conn.ZcBuffer {
+    return recvZcWithDrain(zlctx, conn_id, RingDrain);
 }
 
-fn recvZcWithDrain(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, conn_id: u64, comptime Drain: type) !conn.ZcBuffer {
+fn recvZcWithDrain(zlctx: *ZlstackContext, conn_id: u64, comptime Drain: type) !conn.ZcBuffer {
+    const shm_ctx = zlctx.shm_ctx;
+    const conn_ctx = zlctx.conn_ctx;
     const c = conn.getConnCachedIn(conn_ctx, conn_id) orelse return error.BadFd;
 
     c.mutex.lock();
@@ -482,7 +489,7 @@ fn recvZcWithDrain(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, c
             if (!tried_drain) {
                 tried_drain = true;
                 c.mutex.unlock();
-                _ = Drain.run(c);
+                _ = Drain.run(c, zlctx);
                 c.mutex.lock();
                 if (c.rx_head < c.rx_descs.items.len) {
                     continue;
@@ -535,11 +542,11 @@ pub fn sendLent(conn_id: u64, buf: []const u8) !usize {
 }
 
 pub fn recv(conn_id: u64, out: []u8) !usize {
-    return recvIn(&shm.default_context, &conn.default_conn_table, conn_id, out);
+    return recvIn(default_zlstack_context, conn_id, out);
 }
 
 pub fn recvZcTcp(conn_id: u64) !conn.ZcBuffer {
-    return recvZcTcpIn(&shm.default_context, &conn.default_conn_table, conn_id);
+    return recvZcTcpIn(default_zlstack_context, conn_id);
 }
 
 pub fn sendBatchMulti(reqs: []const SendRequest) anyerror!usize {
@@ -809,7 +816,7 @@ pub fn sendBatchMultiIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableConte
 
 test "transfer: recv reports terminal RX failure raised by its own drain immediately" {
     const OomDrain = struct {
-        fn run(c: *conn.Connection) usize {
+        fn run(c: *conn.Connection, _: *ZlstackContext) usize {
             c.rx_failed = true;
             c.setState(.closed);
             return 1;
@@ -825,8 +832,8 @@ test "transfer: recv reports terminal RX failure raised by its own drain immedia
         conn.releaseConn(c);
     }
     var out: [1]u8 = undefined;
-    try std.testing.expectError(error.ConnectionResetByPeer, recvWithDrain(&shm.default_context, &conn.default_conn_table, id, &out, OomDrain));
+    try std.testing.expectError(error.ConnectionResetByPeer, recvWithDrain(default_zlstack_context, id, &out, OomDrain));
     c.rx_failed = false;
     c.setState(.connected);
-    try std.testing.expectError(error.ConnectionResetByPeer, recvZcWithDrain(&shm.default_context, &conn.default_conn_table, id, OomDrain));
+    try std.testing.expectError(error.ConnectionResetByPeer, recvZcWithDrain(default_zlstack_context, id, OomDrain));
 }

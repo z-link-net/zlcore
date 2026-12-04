@@ -61,7 +61,8 @@ zlcore.impl.socket.destroyWithContext(&ctx, true);
 约束：
 
 - 新增的**实例相关状态**（如能力位、session 状态、close 原因）必须放入对应 Context，不得再新增进程级可变量。
-- 若未来确实需要按实例出指标，应新增独立的 `ContextMetrics` 快照结构并在采集时聚合，而不是在热路径维护两套原子计数器。
+- 按实例观测通过 `ContextMetrics` 快照实现：`socket.snapshotContextMetrics(&ctx)` 读取已有状态，`socket.aggregateContextMetrics(&contexts)` 在采集侧聚合。
+- 快照只读取 per-context gauge/状态（SHM 用量、pending RX、连接数、worker/queue、能力位、session），不为同一事件维护两套热路径原子计数。
 - `stats.*` 的语义保持“进程累计”，文档和指标命名不得暗示单实例。
 
 ## 5. 端到端验证

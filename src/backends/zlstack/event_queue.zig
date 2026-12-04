@@ -229,6 +229,7 @@ pub fn enqueueRxEventNoWake(worker_id: u16, event: SocketEvent, allocator: std.m
 }
 
 const RxConsumer = struct {
+    zlctx: *ZlstackContext,
     caller_worker_id: ?u16,
     rx_allocator: std.mem.Allocator,
     event_allocator: std.mem.Allocator,
@@ -243,7 +244,7 @@ const RxConsumer = struct {
         if (desc.len == 0 and (desc.flags & (ShmDescriptor.FLAG_CONNECTED | ShmDescriptor.FLAG_SEND_READY) != 0)) {
             const event_type: EventType = if (desc.flags & ShmDescriptor.FLAG_CONNECTED != 0) .connected else .send_ready;
             const target_worker = conn.eventQueueProjectionIn(self.conn_ctx, desc.conn_id);
-            enqueueLocalEventNoWakeWithAllocator(target_worker, .{ .typ = event_type, .conn_id = desc.conn_id }, self.event_allocator) catch {
+            enqueueLocalEventNoWakeWithAllocatorIn(self.zlctx, target_worker, .{ .typ = event_type, .conn_id = desc.conn_id }, self.event_allocator) catch {
                 // Leave the descriptor at the head of this shard until the
                 // event owns it. Later events cannot overtake it.
                 self.control_retry = true;
@@ -317,7 +318,7 @@ const RxConsumer = struct {
         }
 
         if (!already_enqueued) {
-            _ = enqueueRxEventNoWake(owner_worker, .{ .typ = event_type, .conn_id = desc.conn_id }, self.event_allocator);
+            _ = enqueueRxEventNoWakeIn(self.zlctx, owner_worker, .{ .typ = event_type, .conn_id = desc.conn_id }, self.event_allocator);
             self.noteWake(owner_worker);
         }
         return true;
@@ -349,7 +350,7 @@ pub fn drainRxForWait(worker_id: u16) RxDrain {
 
 fn drainRxRingDetailedIn(zlctx: *ZlstackContext, caller_worker_id: ?u16, rx_allocator: std.mem.Allocator, event_allocator: std.mem.Allocator) RxDrain {
     if (@as(runtime.InitState, @enumFromInt(zlctx.runtime_ctx.init_state.load(.acquire))) != .ready) return .{};
-    var consumer = RxConsumer{ .caller_worker_id = caller_worker_id, .rx_allocator = rx_allocator, .event_allocator = event_allocator, .conn_ctx = zlctx.conn_ctx, .pending_rx_ctx = zlctx.pending_rx_ctx };
+    var consumer = RxConsumer{ .zlctx = zlctx, .caller_worker_id = caller_worker_id, .rx_allocator = rx_allocator, .event_allocator = event_allocator, .conn_ctx = zlctx.conn_ctx, .pending_rx_ctx = zlctx.pending_rx_ctx };
     var count: usize = 0;
     while (true) {
         const consumed = shm.poolRxConsumeForWorkerIn(zlctx.shm_ctx, caller_worker_id, &consumer, RxConsumer.consume);

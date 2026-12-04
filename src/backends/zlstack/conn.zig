@@ -184,6 +184,20 @@ pub fn closeQuiescedSockets() void {
     closeQuiescedSocketsIn(&default_conn_table);
 }
 
+pub fn countIn(table: *ConnTableContext) usize {
+    var total: usize = 0;
+    for (&table.shards) |*shard| {
+        shard.mutex.lock();
+        total += shard.map.count();
+        shard.mutex.unlock();
+    }
+    return total;
+}
+
+pub fn count() usize {
+    return countIn(&default_conn_table);
+}
+
 /// The peer is responsible for reclaiming the SHM pool after IPC detaches.
 /// Retain the connection objects because other threads may hold cache pointers.
 pub fn closeQuiescedSocketsIn(table: *ConnTableContext) void {

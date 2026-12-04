@@ -44,8 +44,9 @@ pub const PendingRxContext = struct {
     descriptor_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     backpressure_count: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     terminal_count: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    /// SHM dependency handle; isolated contexts can point at their own pool.
+    /// SHM/connection dependency handles for isolated contexts.
     shm_ctx: *shm.ShmContext = &shm.default_context,
+    conn_ctx: *conn.ConnTableContext = &conn.default_conn_table,
 
     pub fn init(allocator: std.mem.Allocator) PendingRxContext {
         return .{ .shards = initPendingRxShards(allocator) };
@@ -80,7 +81,7 @@ pub fn tryAppendPendingRxIn(ctx: *PendingRxContext, conn_id: u64, desc: ShmDescr
     const shard = pendingRxShard(ctx, conn_id);
     shard.mutex.lock();
     defer shard.mutex.unlock();
-    if (conn.getConn(conn_id) != null) return .registered;
+    if (conn.getConnIn(ctx.conn_ctx, conn_id) != null) return .registered;
     if (shard.map.getPtr(conn_id)) |queue| {
         if (queue.failed) {
             if (desc.len > 0) ctx.shm_ctx.releaseBuffer(desc.buf_index);
@@ -130,7 +131,7 @@ fn replayPendingRxForConnWithAllocatorsIn(ctx: *PendingRxContext, conn_id: u64, 
     };
     var val = entry.value;
     const allocator = shard.map.allocator;
-    const c = conn.getConn(conn_id) orelse {
+    const c = conn.getConnIn(ctx.conn_ctx, conn_id) orelse {
         _ = ctx.pending_rx_count.fetchSub(1, .release);
         _ = ctx.descriptor_count.fetchSub(val.descs.items.len, .monotonic);
         shard.mutex.unlock();

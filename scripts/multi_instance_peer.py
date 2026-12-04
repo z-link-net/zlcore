@@ -15,9 +15,13 @@ while time.time() < deadline:
 if s is None:
     raise SystemExit("connect timeout")
 
+print(f"peer {ip}:{port} connected", flush=True)
 s.settimeout(10.0)
 data = s.recv(1)
+print(f"peer {ip}:{port} received {data!r}", flush=True)
 if data != expected:
     raise SystemExit(f"expected {expected!r}, got {data!r}")
 s.sendall(data)
+print(f"peer {ip}:{port} echoed", flush=True)
+time.sleep(10.0)
 s.close()

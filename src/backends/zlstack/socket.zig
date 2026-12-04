@@ -19,6 +19,10 @@ pub const dns_query = @import("dns_query.zig");
 pub const shm = @import("shm.zig");
 pub const context = @import("context.zig");
 pub const ZlstackContext = context.ZlstackContext;
+pub const ContextMetrics = context.ContextMetrics;
+pub const AggregateMetrics = context.AggregateMetrics;
+pub const snapshotContextMetrics = context.snapshotMetrics;
+pub const aggregateContextMetrics = context.aggregateMetrics;
 pub const posix = @import("../../impl/posix/socket.zig");
 
 // Re-export ABI types and stats used externally
@@ -234,11 +238,11 @@ pub fn sendLentWithContext(zlctx: *ZlstackContext, conn_id: u64, buf: []const u8
 }
 
 pub fn recvWithContext(zlctx: *ZlstackContext, conn_id: u64, buf: []u8) !usize {
-    return transfer.recvIn(zlctx.shm_ctx, zlctx.conn_ctx, conn_id, buf);
+    return transfer.recvIn(zlctx, conn_id, buf);
 }
 
 pub fn recvZcTcpWithContext(zlctx: *ZlstackContext, conn_id: u64) !conn.ZcBuffer {
-    return transfer.recvZcTcpIn(zlctx.shm_ctx, zlctx.conn_ctx, conn_id);
+    return transfer.recvZcTcpIn(zlctx, conn_id);
 }
 
 pub fn sendBatchMultiWithContext(zlctx: *ZlstackContext, reqs: []const transfer.SendRequest) anyerror!usize {
