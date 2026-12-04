@@ -74,3 +74,20 @@ zlcore.impl.socket.destroyWithContext(&ctx, true);
 - 一个使用两个 `ZlstackContext` 的探针程序
 
 脚本默认不进入 `zig build test`，因为它依赖特权网络环境。
+
+## 6. 性能基线（真实双 daemon）
+
+测量方式：`zlcore/scripts/multi_instance_e2e.sh`，两个独立 zlstackd + 两个 `ZlstackContext`，1 字节应用层 ping-pong，客户端与 daemon 均使用 ReleaseFast。
+
+| 场景 | ops | round trips/s | 平均 RTT |
+| :--- | ---: | ---: | ---: |
+| 串行 A/B 交替 | 2,000 | ~3.2k | ~309 us |
+| 流水线（先发后收） | 2,000 | ~84.7k | ~11.8 us |
+| 流水线（先发后收） | 10,000 | ~24.4k | ~40.9 us |
+
+结论与边界：
+
+- 串行数字主要反映应用层一次 `waitOn → send → recv` 的往返成本。
+- 流水线 2k 深度可获得约 169k 消息/s（A+B 合计），是当前 harness 下的稳定吞吐点。
+- 流水线 5k 资源下曾出现 `RecvTimeout`，说明深度超过约 2k 时需要额外流控/窗口调优，不能直接当作容量结论。
+- 这些是端到端联调基线，不是 zlbench 正式容量报告；正式报告应固定 CPU、NUMA、NIC 与 daemon 参数。

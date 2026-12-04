@@ -115,15 +115,9 @@ fn sendOne(inst: *Instance, conn_id: u64, byte: u8) !void {
     return error.SendTimeout;
 }
 
-fn sleepMs(ms: u64) void {
-    var ts = std.os.linux.timespec{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * 1_000_000) };
-    _ = std.os.linux.nanosleep(&ts, null);
-}
-
 fn recvOne(inst: *Instance, conn_id: u64) !u8 {
     var out: [1]u8 = undefined;
-    for (0..2000) |i| {
-        sleepMs(1);
+    for (0..100_000) |i| {
         if (i < 5) std.log.info("probe: before waitOn i={}", .{i});
         const woken = socket.waitOnWithContext(&inst.ctx, 0, 20) catch 0;
         if (i < 5) std.log.info("probe: after waitOn i={} woken={}", .{ i, woken });
@@ -182,12 +176,37 @@ fn runProbe() !void {
     try std.testing.expectEqual(@as(usize, 2), agg.instances);
     try std.testing.expect(agg.conn_count >= 2);
 
-    try sendOne(&a, conn_a, 'A');
-    try sendOne(&b, conn_b, 'B');
-    std.log.info("probe: sent A/B\n", .{});
-    try std.testing.expectEqual(@as(u8, 'A'), try recvOne(&a, conn_a));
-    try std.testing.expectEqual(@as(u8, 'B'), try recvOne(&b, conn_b));
-    std.log.info("probe: echoed A/B\n", .{});
+    const ops = blk: {
+        const raw = std.c.getenv("ZLSTACK_E2E_OPS") orelse break :blk @as(usize, 1);
+        break :blk std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 1;
+    };
+    const pipeline = std.c.getenv("ZLSTACK_E2E_PIPELINE") != null;
+    var ts_start: std.os.linux.timespec = undefined;
+    var ts_end: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts_start);
+    if (pipeline) {
+        for (0..ops) |_| {
+            try sendOne(&a, conn_a, 'A');
+            try sendOne(&b, conn_b, 'B');
+        }
+        for (0..ops) |_| {
+            try std.testing.expectEqual(@as(u8, 'A'), try recvOne(&a, conn_a));
+            try std.testing.expectEqual(@as(u8, 'B'), try recvOne(&b, conn_b));
+        }
+    } else {
+        for (0..ops) |_| {
+            try sendOne(&a, conn_a, 'A');
+            try std.testing.expectEqual(@as(u8, 'A'), try recvOne(&a, conn_a));
+            try sendOne(&b, conn_b, 'B');
+            try std.testing.expectEqual(@as(u8, 'B'), try recvOne(&b, conn_b));
+        }
+    }
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts_end);
+    const elapsed_ns = (@as(u64, @intCast(ts_end.sec)) * 1_000_000_000 + @as(u64, @intCast(ts_end.nsec))) - (@as(u64, @intCast(ts_start.sec)) * 1_000_000_000 + @as(u64, @intCast(ts_start.nsec)));
+    const round_trips = ops * 2;
+    const avg_ns = if (round_trips > 0) elapsed_ns / round_trips else 0;
+    const ops_per_sec = if (elapsed_ns > 0) (@as(u64, @intCast(round_trips)) * 1_000_000_000) / elapsed_ns else 0;
+    std.log.info("probe: perf ops={} round_trips={} elapsed_ns={} avg_rtt_ns={} round_trips_per_sec={}\n", .{ ops, round_trips, elapsed_ns, avg_ns, ops_per_sec });
 
     a.destroy();
     std.log.info("probe: destroyed A\n", .{});

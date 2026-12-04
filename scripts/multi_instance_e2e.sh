@@ -125,14 +125,17 @@ done
 ready="$run_dir/ready"
 script_dir=$(cd "$(dirname "$0")" && pwd)
 peer_a=18080 peer_b=18081
+ops=${ZLSTACK_E2E_OPS:-1}
+optimize=${OPTIMIZE:-Debug}
 
-(cd "$script_dir/.." && zig build multi-instance-probe) >"$evidence/probe-build.log" 2>&1 || { cat "$evidence/probe-build.log" >&2; exit 1; }
+(cd "$script_dir/.." && zig build multi-instance-probe -Doptimize="$optimize") >"$evidence/probe-build.log" 2>&1 || { cat "$evidence/probe-build.log" >&2; exit 1; }
 (
     ZLSTACK_E2E_IPC_A="$run_dir/a/ipc.sock" \
     ZLSTACK_E2E_IPC_B="$run_dir/b/ipc.sock" \
     ZLSTACK_E2E_READY="$ready" \
     ZLSTACK_E2E_PORT_A="$peer_a" \
     ZLSTACK_E2E_PORT_B="$peer_b" \
+    ZLSTACK_E2E_OPS="$ops" \
     timeout 90 "$script_dir/../zig-out/bin/multi_instance_probe"
 ) >"$evidence/probe.log" 2>&1 & probe_pid=$!
 
@@ -143,8 +146,8 @@ for _ in $(seq 1 200); do
 done
 [[ -f $ready ]]
 
-python3 -u "$script_dir/multi_instance_peer.py" 10.71.0.1 "$peer_a" A >"$evidence/peer-a.log" 2>&1 & peer_a_pid=$!
-python3 -u "$script_dir/multi_instance_peer.py" 10.72.0.1 "$peer_b" B >"$evidence/peer-b.log" 2>&1 & peer_b_pid=$!
+python3 -u "$script_dir/multi_instance_peer.py" 10.71.0.1 "$peer_a" A "$ops" >"$evidence/peer-a.log" 2>&1 & peer_a_pid=$!
+python3 -u "$script_dir/multi_instance_peer.py" 10.72.0.1 "$peer_b" B "$ops" >"$evidence/peer-b.log" 2>&1 & peer_b_pid=$!
 
 wait "$peer_a_pid"; peer_a_pid=
 wait "$peer_b_pid"; peer_b_pid=
