@@ -26,6 +26,7 @@ const tp = zlquic.tls_provider;
 pub const QuicTlsHandshakeProvider = struct {
     allocator: std.mem.Allocator,
     creds: ?tls_handshake.CertificateCredentials = null,
+    alpn: tls_handshake.AlpnProtocol = .h3,
     /// Encoded TLS CertificateEntry list, owned by the provider.
     cert_entries: ?[]u8 = null,
 
@@ -249,7 +250,12 @@ pub const QuicTlsHandshakeProvider = struct {
 
         // extensions list length = ALPN ext(2+2+2+1+proto_len) + transport_params ext(2+2+len)
         const tp_len: u16 = @intCast(transport_params.len);
-        const alpn_proto: []const u8 = "h3";
+        const alpn_proto: []const u8 = switch (state.keys.negotiated_alpn) {
+            .h3 => "h3",
+            .dot => "dot",
+            .doq => "doq",
+            else => "h3",
+        };
         const alpn_total: u16 = @intCast(@as(u16, 2 + 2 + 2 + 1) + alpn_proto.len);
         std.mem.writeInt(u16, flight_buf[fp..][0..2], alpn_total + @as(u16, 2 + 2) + tp_len, .big);
         fp += 2;
@@ -453,9 +459,15 @@ pub const QuicTlsHandshakeProvider = struct {
         errdefer allocator.destroy(state);
         state.* = .{};
         try tls_handshake.processClientHello(&state.keys, ch_data);
-        if (!state.keys.client_offers_h3) return error.NoApplicationProtocol;
+        const offered = switch (self_provider.alpn) {
+            .h3 => state.keys.client_offers_h3,
+            .dot => state.keys.client_offers_dot,
+            .doq => state.keys.client_offers_doq,
+            else => false,
+        };
+        if (!offered) return error.NoApplicationProtocol;
         if (!clientOffersP256(ch_data)) return error.NoSupportedSignatureAlgorithm;
-        state.keys.negotiated_alpn = .h3;
+        state.keys.negotiated_alpn = self_provider.alpn;
         // P1-4: 支持全部 5 种密码套件——按协商结果选择 SHA-256 或 SHA-384 KDF 路径。
         state.hash_kind = tls_handshake.hashKindFor(state.keys.cipher_suite);
         const hlen = tls_handshake.hashLenOf(state.hash_kind);

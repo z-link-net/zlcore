@@ -215,6 +215,8 @@ pub const AlpnProtocol = enum {
     h2,
     h3,
     http_1_1,
+    dot,
+    doq,
 };
 
 /// 握手密钥材料与状态
@@ -222,6 +224,8 @@ pub const HandshakeKeys = struct {
     cipher_suite: CipherSuite = .aes_128_gcm_sha256,
     negotiated_alpn: AlpnProtocol = .none,
     client_offers_h3: bool = false,
+    client_offers_dot: bool = false,
+    client_offers_doq: bool = false,
 
     // 协商选择的密钥交换 NamedGroup (例如 0x001d = X25519, 0x11ec = X25519MLKEM768, 0x6399 = X25519Kyber768Draft00)
     negotiated_group: u16 = 0x001d,
@@ -444,6 +448,8 @@ fn extractKeyShare(keys: *HandshakeKeys, extensions: []const u8) void {
                 var found_h2 = false;
                 var found_h3 = false;
                 var found_http11 = false;
+                var found_dot = false;
+                var found_doq = false;
                 var malformed = false;
                 while (alpn_list_len != 0 and 2 + alpn_list_len == limit and a_pos < limit) {
                     const proto_len = ext_data[a_pos];
@@ -459,15 +465,25 @@ fn extractKeyShare(keys: *HandshakeKeys, extensions: []const u8) void {
                         found_h3 = true;
                     } else if (std.mem.eql(u8, proto, "http/1.1")) {
                         found_http11 = true;
+                    } else if (std.mem.eql(u8, proto, "dot")) {
+                        found_dot = true;
+                    } else if (std.mem.eql(u8, proto, "doq")) {
+                        found_doq = true;
                     }
                     a_pos += proto_len;
                 }
                 if (!malformed and a_pos == limit and alpn_list_len != 0 and 2 + alpn_list_len == limit) {
                     keys.client_offers_h3 = found_h3;
+                    keys.client_offers_dot = found_dot;
+                    keys.client_offers_doq = found_doq;
                 } else {
+                    keys.client_offers_dot = false;
+                    keys.client_offers_doq = false;
                     found_h2 = false;
                     found_h3 = false;
                     found_http11 = false;
+                    found_dot = false;
+                    found_doq = false;
                 }
                 if (found_h2) {
                     keys.negotiated_alpn = .h2;
@@ -475,6 +491,10 @@ fn extractKeyShare(keys: *HandshakeKeys, extensions: []const u8) void {
                     keys.negotiated_alpn = .h3;
                 } else if (found_http11) {
                     keys.negotiated_alpn = .http_1_1;
+                } else if (found_dot) {
+                    keys.negotiated_alpn = .dot;
+                } else if (found_doq) {
+                    keys.negotiated_alpn = .doq;
                 } else {
                     keys.negotiated_alpn = .none;
                 }
@@ -732,6 +752,23 @@ fn appendEncryptedExtensions(keys: *HandshakeKeys, enc_plain: []u8) usize {
             enc_plain[ep + 12] = 0x08; // Protocol Length = 8
             @memcpy(enc_plain[ep + 13 .. ep + 21], "http/1.1");
             ep += 21;
+        },
+        .dot, .doq => {
+            const proto: []const u8 = if (keys.negotiated_alpn == .dot) "dot" else "doq";
+            enc_plain[ep + 1] = 0x00;
+            enc_plain[ep + 2] = 0x00;
+            enc_plain[ep + 3] = 0x0c; // EE body length = 12
+            enc_plain[ep + 4] = 0x00;
+            enc_plain[ep + 5] = 0x0a; // extensions length = 10
+            enc_plain[ep + 6] = 0x00;
+            enc_plain[ep + 7] = 0x10; // ALPN (0x0010)
+            enc_plain[ep + 8] = 0x00;
+            enc_plain[ep + 9] = 0x06; // Extension Length = 6
+            enc_plain[ep + 10] = 0x00;
+            enc_plain[ep + 11] = 0x04; // ProtocolList Length = 4
+            enc_plain[ep + 12] = 0x03; // Protocol Length = 3
+            @memcpy(enc_plain[ep + 13 .. ep + 16], proto);
+            ep += 16;
         },
         .none => {
             enc_plain[ep + 1] = 0x00;

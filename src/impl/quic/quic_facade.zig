@@ -28,6 +28,7 @@ pub const Http3Dispatcher = zlquic.engine.trait.Http3Dispatcher;
 pub const TransmitDatagram = zlquic.engine.trait.TransmitDatagram;
 pub const QuicConfig = zlquic.config.QuicConfig;
 pub const TlsHandshakeProvider = zlquic.tls_provider.TlsHandshakeProvider;
+pub const RawStreamSink = zlquic.engine.connection.RawStreamSink;
 
 /// 期望引擎种类。由上层配置 / 环境变量映射而来；本工厂据此并结合编译期能力
 /// 标志做最终选择，未编入 ngtcp2 的构建下 hybrid 请求回退 native 并告警。
@@ -77,6 +78,19 @@ pub fn createEngine(
         // 防御性兜底：正常不可达——上方 use_native 已把 hybrid 请求回退 native。
         return error.NotSupported;
     }
+}
+
+/// 构造纯 QUIC raw-stream 引擎：服务端双向流按原样交付给 `sink`，不解析 HTTP/3。
+pub fn createRawEngine(
+    alloc: std.mem.Allocator,
+    cfg: QuicConfig,
+    hs_provider: TlsHandshakeProvider,
+    sink: RawStreamSink,
+) !QuicEngineV2 {
+    const eng = try zlquic.engine.native.NativeQuicEngine.init(alloc, cfg);
+    eng.setTlsHandshakeProvider(hs_provider);
+    eng.setRawStreamSink(sink);
+    return eng.quicEngineV2();
 }
 
 // ============================================================================
