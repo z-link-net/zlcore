@@ -88,6 +88,12 @@ pub fn GenericGlobalState(comptime WorkerType: type) type {
         timeout_scan_closed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
         timeout_scan_ns_total: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
         timeout_scan_ns_max: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+        // 超时扫描快照 seqlock：写侧串行化并维护奇偶序号，读侧校验前后序号一致，
+        // 避免 5 个独立原子分读时出现 calls/conns/closed/ns 互不匹配的撕裂快照。
+        timeout_write_lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        timeout_seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+        /// 有限重试后仍拿不到一致快照的次数（best-effort 兜底计数）。
+        timeout_snapshot_fallbacks: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 
         // 运行时快照，汇总当前活跃连接数、总请求数、收发字节数等关键指标
         pub const Snapshot = struct {
@@ -173,15 +179,64 @@ pub fn GenericGlobalState(comptime WorkerType: type) type {
             scan_ns_max: u64,
         };
 
-        // 获取超时扫描快照
-        pub fn timeoutSnapshot(self: *Self) TimeoutSnapshot {
+        const timeout_snapshot_max_retries: usize = 16;
+
+        fn beginTimeoutWrite(self: *Self) void {
+            while (self.timeout_write_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+                std.atomic.spinLoopHint();
+            }
+            _ = self.timeout_seq.fetchAdd(1, .seq_cst); // 奇数：写入进行中
+        }
+
+        fn endTimeoutWrite(self: *Self) void {
+            _ = self.timeout_seq.fetchAdd(1, .release); // 偶数：写入完成
+            self.timeout_write_lock.store(false, .release);
+        }
+
+        /// 记录一次超时扫描统计（seqlock 保护，保证 5 个字段成组可见）。
+        /// 仅在确实发生扫描（scanned > 0 或 closed > 0）时由清理线程调用。
+        pub fn recordTimeoutScan(self: *Self, scanned: u64, closed: u64, elapsed_ns: u64) void {
+            self.beginTimeoutWrite();
+            defer self.endTimeoutWrite();
+            _ = self.timeout_scan_calls.fetchAdd(1, .monotonic);
+            _ = self.timeout_scan_conns.fetchAdd(scanned, .monotonic);
+            _ = self.timeout_scan_closed.fetchAdd(closed, .monotonic);
+            _ = self.timeout_scan_ns_total.fetchAdd(elapsed_ns, .monotonic);
+            var old = self.timeout_scan_ns_max.load(.monotonic);
+            while (elapsed_ns > old) {
+                if (self.timeout_scan_ns_max.cmpxchgWeak(old, elapsed_ns, .monotonic, .monotonic)) |curr| {
+                    old = curr;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        fn readTimeoutFields(self: *Self) TimeoutSnapshot {
+            // seq_cst 加载：与前后序号读取构成全序，字段读取不会被重排到第二次
+            // 序号读取之后（x86 上仍是普通 mov）。
             return .{
-                .scan_calls = self.timeout_scan_calls.load(.monotonic),
-                .scan_conns = self.timeout_scan_conns.load(.monotonic),
-                .scan_closed = self.timeout_scan_closed.load(.monotonic),
-                .scan_ns_total = self.timeout_scan_ns_total.load(.monotonic),
-                .scan_ns_max = self.timeout_scan_ns_max.load(.monotonic),
+                .scan_calls = self.timeout_scan_calls.load(.seq_cst),
+                .scan_conns = self.timeout_scan_conns.load(.seq_cst),
+                .scan_closed = self.timeout_scan_closed.load(.seq_cst),
+                .scan_ns_total = self.timeout_scan_ns_total.load(.seq_cst),
+                .scan_ns_max = self.timeout_scan_ns_max.load(.seq_cst),
             };
+        }
+
+        /// 获取超时扫描一致性快照（seqlock 序号校验）。
+        /// 有限重试避免导出线程在高并发写入下无限自旋；耗尽后返回 best-effort 快照。
+        pub fn timeoutSnapshot(self: *Self) TimeoutSnapshot {
+            var attempt: usize = 0;
+            while (attempt < timeout_snapshot_max_retries) : (attempt += 1) {
+                const s1 = self.timeout_seq.load(.seq_cst);
+                if (s1 & 1 != 0) continue; // 写入进行中
+                const snap = self.readTimeoutFields();
+                const s2 = self.timeout_seq.load(.seq_cst);
+                if (s1 == s2) return snap;
+            }
+            _ = self.timeout_snapshot_fallbacks.fetchAdd(1, .monotonic);
+            return self.readTimeoutFields();
         }
     };
 }
