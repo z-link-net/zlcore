@@ -5,6 +5,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const EcdsaP256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
+const MLDSA65 = std.crypto.sign.mldsa.MLDSA65;
+const zlquic = @import("zlquic");
 
 /// 内置测试用自签证书（明文注明仅供测试/mock 夹具，严禁用于生产）
 pub const DEFAULT_CERT_PEM: []const u8 =
@@ -96,11 +98,59 @@ pub const DEFAULT_CERT_DER: [385]u8 = .{
 /// 换证时必须同步更新 DEFAULT_KEY_SCALAR / DEFAULT_CERT_DER / 本常量。
 pub const DEFAULT_CERT_EXPIRY_TS: i64 = 1822912725;
 
-/// 服务端 X.509 证书与 ECDSA 签名密钥对
+pub const KeyPair = union(enum) {
+    p256: EcdsaP256.KeyPair,
+    mldsa65: MLDSA65.KeyPair,
+
+    pub fn scheme(self: KeyPair) u16 {
+        return switch (self) {
+            .p256 => 0x0403,
+            .mldsa65 => 0x0905,
+        };
+    }
+};
+
+pub const Signature = struct {
+    scheme: u16,
+    bytes: [MLDSA65.Signature.encoded_length]u8 = undefined,
+    len: usize = 0,
+
+    pub fn slice(self: *const Signature) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
+/// 服务端 X.509 证书与签名密钥对（P-256 或实验性 ML-DSA-65）
 pub const CertificateCredentials = struct {
     cert_der: []const u8,
-    keypair: EcdsaP256.KeyPair,
+    keypair: KeyPair,
     allocator: ?std.mem.Allocator = null,
+
+    pub fn scheme(self: CertificateCredentials) u16 {
+        return self.keypair.scheme();
+    }
+
+    pub fn sign(self: CertificateCredentials, msg: []const u8) !Signature {
+        switch (self.keypair) {
+            .p256 => |kp| {
+                const sig = try kp.sign(msg, null);
+                var der_buf: [EcdsaP256.Signature.der_encoded_length_max]u8 = undefined;
+                const der = sig.toDer(&der_buf);
+                var out: Signature = .{ .scheme = 0x0403 };
+                @memcpy(out.bytes[0..der.len], der);
+                out.len = der.len;
+                return out;
+            },
+            .mldsa65 => |kp| {
+                const sig = try kp.sign(msg, null);
+                const raw = sig.toBytes();
+                var out: Signature = .{ .scheme = 0x0905 };
+                @memcpy(out.bytes[0..raw.len], &raw);
+                out.len = raw.len;
+                return out;
+            },
+        }
+    }
 
     /// 获取内置测试凭据。
     /// 生产模式下（非 test 编译分支且非 Debug/mock 模式）严禁回退使用内置硬编码私钥，
@@ -133,7 +183,7 @@ pub const CertificateCredentials = struct {
         const kp = try EcdsaP256.KeyPair.fromSecretKey(sk);
         return .{
             .cert_der = &DEFAULT_CERT_DER,
-            .keypair = kp,
+            .keypair = .{ .p256 = kp },
             .allocator = null,
         };
     }
@@ -150,7 +200,10 @@ pub const CertificateCredentials = struct {
 
         const key_der = decodeBase64Pem(allocator, key_pem, "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----") catch |err| blk: {
             if (err == error.MarkerNotFound) {
-                break :blk try decodeBase64Pem(allocator, key_pem, "-----BEGIN EC PRIVATE KEY-----", "-----END EC PRIVATE KEY-----");
+                break :blk decodeBase64Pem(allocator, key_pem, "-----BEGIN EC PRIVATE KEY-----", "-----END EC PRIVATE KEY-----") catch |ec_err| {
+                    if (ec_err == error.MarkerNotFound) return loadMlDsa(allocator, cert_pem, key_pem, cert_der);
+                    return ec_err;
+                };
             }
             return err;
         };
@@ -176,14 +229,39 @@ pub const CertificateCredentials = struct {
                 break;
             }
         }
-        if (priv_key == null) return error.InvalidPrivateKey;
+        if (priv_key == null) {
+            return loadMlDsa(allocator, cert_pem, key_pem, cert_der);
+        }
 
         const sk = try EcdsaP256.SecretKey.fromBytes(priv_key.?);
         const kp = try EcdsaP256.KeyPair.fromSecretKey(sk);
 
         return .{
             .cert_der = cert_der,
-            .keypair = kp,
+            .keypair = .{ .p256 = kp },
+            .allocator = allocator,
+        };
+    }
+
+    fn loadMlDsa(
+        allocator: std.mem.Allocator,
+        cert_pem: []const u8,
+        key_pem: []const u8,
+        cert_der: []u8,
+    ) !CertificateCredentials {
+        const seed_bytes = try zlquic.mldsa_cert.decodePem(allocator, "ML-DSA PRIVATE KEY", key_pem);
+        defer allocator.free(seed_bytes);
+        if (seed_bytes.len != MLDSA65.KeyPair.seed_length) return error.InvalidPrivateKey;
+        const seed: [32]u8 = seed_bytes[0..32].*;
+        const kp = try MLDSA65.KeyPair.generateDeterministic(seed);
+        const parsed = zlquic.mldsa_cert.parse(cert_der) catch return error.InvalidCertificate;
+        try zlquic.mldsa_cert.verifySelfSigned(parsed);
+        const expected = kp.public_key.toBytes();
+        if (!std.mem.eql(u8, &expected, parsed.public_key)) return error.CertificateKeyMismatch;
+        _ = cert_pem;
+        return .{
+            .cert_der = cert_der,
+            .keypair = .{ .mldsa65 = kp },
             .allocator = allocator,
         };
     }

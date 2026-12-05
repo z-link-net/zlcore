@@ -16,6 +16,7 @@ const crypto = std.crypto;
 const EcdsaP256 = crypto.sign.ecdsa.EcdsaP256Sha256;
 
 const tls_handshake = @import("../tls/tls_handshake.zig");
+const sm = @import("../tls/sm_crypto.zig");
 const secure_random = @import("../../utils/secure_random.zig");
 
 // 导入 zlquic 的 TlsHandshakeProvider 接口定义
@@ -64,7 +65,20 @@ pub const QuicTlsHandshakeProvider = struct {
             pos += 2;
         }
         const self = try allocator.create(QuicTlsHandshakeProvider);
-        self.* = .{ .allocator = allocator, .creds = .{ .cert_der = cert, .keypair = keypair, .allocator = allocator }, .cert_entries = entries };
+        self.* = .{ .allocator = allocator, .creds = .{ .cert_der = cert, .keypair = .{ .p256 = keypair }, .allocator = allocator }, .cert_entries = entries };
+        return self;
+    }
+
+    /// Create a provider from already-loaded credentials (P-256 or experimental ML-DSA-65).
+    pub fn createFromCredentials(allocator: std.mem.Allocator, source: *const tls_handshake.CertificateCredentials) !*QuicTlsHandshakeProvider {
+        const cert = try allocator.dupe(u8, source.cert_der);
+        errdefer allocator.free(cert);
+        const self = try allocator.create(QuicTlsHandshakeProvider);
+        self.* = .{
+            .allocator = allocator,
+            .creds = .{ .cert_der = cert, .keypair = source.keypair, .allocator = allocator },
+            .cert_entries = null,
+        };
         return self;
     }
 
@@ -89,7 +103,7 @@ pub const QuicTlsHandshakeProvider = struct {
     };
 
     /// TLS 1.3 CertificateVerify must use a scheme offered in ClientHello.
-    pub fn clientOffersP256(ch: []const u8) bool {
+    pub fn clientOffersScheme(ch: []const u8, scheme: u16) bool {
         if (ch.len < 39 or ch[0] != 1) return false;
         const body_len = (@as(usize, ch[1]) << 16) | (@as(usize, ch[2]) << 8) | ch[3];
         if (body_len != ch.len - 4) return false;
@@ -127,12 +141,16 @@ pub const QuicTlsHandshakeProvider = struct {
                 if (list_len != len - 2 or list_len % 2 != 0) return false;
                 var i: usize = pos + 2;
                 while (i < pos + len) : (i += 2) {
-                    if (std.mem.readInt(u16, ch[i..][0..2], .big) == 0x0403) found = true;
+                    if (std.mem.readInt(u16, ch[i..][0..2], .big) == scheme) found = true;
                 }
             }
             pos += len;
         }
         return seen and found;
+    }
+
+    pub fn clientOffersP256(ch: []const u8) bool {
+        return clientOffersScheme(ch, 0x0403);
     }
 
     fn toQuicCipherSuite(cs: tls_handshake.CipherSuite) tp.CipherSuite {
@@ -215,15 +233,22 @@ pub const QuicTlsHandshakeProvider = struct {
         std.mem.writeInt(u16, sh_buf[tx_p..][0..2], 0x0304, .big);
         tx_p += 2;
 
-        // key_share (0x0033) -> X25519 (0x001d), 32 bytes
+        // key_share (0x0033): X25519MLKEM768 when requested, else X25519
+        const hybrid = state.keys.is_pqc_hybrid;
+        const group: u16 = if (hybrid) 0x11ec else 0x001d;
+        const share_len: u16 = if (hybrid) sm.MlKem768.ciphertext_length + 32 else 32;
         std.mem.writeInt(u16, sh_buf[tx_p..][0..2], 0x0033, .big);
         tx_p += 2;
-        std.mem.writeInt(u16, sh_buf[tx_p..][0..2], 4 + 32, .big);
+        std.mem.writeInt(u16, sh_buf[tx_p..][0..2], 4 + share_len, .big);
         tx_p += 2;
-        std.mem.writeInt(u16, sh_buf[tx_p..][0..2], 0x001d, .big);
+        std.mem.writeInt(u16, sh_buf[tx_p..][0..2], group, .big);
         tx_p += 2;
-        std.mem.writeInt(u16, sh_buf[tx_p..][0..2], 32, .big);
+        std.mem.writeInt(u16, sh_buf[tx_p..][0..2], share_len, .big);
         tx_p += 2;
+        if (hybrid) {
+            @memcpy(sh_buf[tx_p..][0..sm.MlKem768.ciphertext_length], &state.keys.server_mlkem_ciphertext);
+            tx_p += sm.MlKem768.ciphertext_length;
+        }
         @memcpy(sh_buf[tx_p..][0..32], &state.keys.server_x25519_public);
         tx_p += 32;
 
@@ -349,20 +374,18 @@ pub const QuicTlsHandshakeProvider = struct {
         to_sign[97] = 0x00;
         @memcpy(to_sign[98 .. 98 + hlen], cv_hash[0..hlen]);
 
-        const sig = try creds.keypair.sign(to_sign[0 .. 98 + hlen], null);
-        var sig_der_buf: [EcdsaP256.Signature.der_encoded_length_max]u8 = undefined;
-        const sig_der = sig.toDer(&sig_der_buf);
+        const signature = try creds.sign(to_sign[0 .. 98 + hlen]);
 
         const cv_start = fp;
         flight_buf[fp] = 0x0f;
         fp += 4;
 
-        std.mem.writeInt(u16, flight_buf[fp..][0..2], 0x0403, .big); // ecdsa_secp256r1_sha256
+        std.mem.writeInt(u16, flight_buf[fp..][0..2], signature.scheme, .big);
         fp += 2;
-        std.mem.writeInt(u16, flight_buf[fp..][0..2], @intCast(sig_der.len), .big);
+        std.mem.writeInt(u16, flight_buf[fp..][0..2], @intCast(signature.len), .big);
         fp += 2;
-        @memcpy(flight_buf[fp..][0..sig_der.len], sig_der);
-        fp += sig_der.len;
+        @memcpy(flight_buf[fp..][0..signature.len], signature.slice());
+        fp += signature.len;
 
         const cv_body_len = fp - cv_start - 4;
         flight_buf[cv_start + 1] = @intCast((cv_body_len >> 16) & 0xff);
@@ -466,11 +489,6 @@ pub const QuicTlsHandshakeProvider = struct {
             else => false,
         };
         if (!offered) return error.NoApplicationProtocol;
-        if (!clientOffersP256(ch_data)) return error.NoSupportedSignatureAlgorithm;
-        state.keys.negotiated_alpn = self_provider.alpn;
-        // P1-4: 支持全部 5 种密码套件——按协商结果选择 SHA-256 或 SHA-384 KDF 路径。
-        state.hash_kind = tls_handshake.hashKindFor(state.keys.cipher_suite);
-        const hlen = tls_handshake.hashLenOf(state.hash_kind);
 
         var fallback_creds: ?tls_handshake.CertificateCredentials = null;
         defer if (fallback_creds) |*fc| fc.deinit();
@@ -478,8 +496,13 @@ pub const QuicTlsHandshakeProvider = struct {
             fallback_creds = try tls_handshake.getDefaultCredentials();
             break :blk &fallback_creds.?;
         };
+        if (!clientOffersScheme(ch_data, creds.scheme())) return error.NoSupportedSignatureAlgorithm;
+        state.keys.negotiated_alpn = self_provider.alpn;
+        // P1-4: 支持全部 5 种密码套件——按协商结果选择 SHA-256 或 SHA-384 KDF 路径。
+        state.hash_kind = tls_handshake.hashKindFor(state.keys.cipher_suite);
+        const hlen = tls_handshake.hashLenOf(state.hash_kind);
 
-        var sh_buf: [512]u8 = undefined;
+        var sh_buf: [4096]u8 = undefined;
         const sh_len = try writeQuicServerHelloMessage(state, &sh_buf);
         const server_hello = try allocator.dupe(u8, sh_buf[0..sh_len]);
         errdefer allocator.free(server_hello);
@@ -509,7 +532,7 @@ pub const QuicTlsHandshakeProvider = struct {
         if (transport_params.len > 4096) return error.HandshakeBufferTooSmall;
         const entries_len = if (self_provider.cert_entries) |entries| entries.len else creds.cert_der.len + 5;
         if (entries_len > 65536) return error.CertificateChainTooLarge;
-        const flight_buf = try allocator.alloc(u8, entries_len + transport_params.len + 512);
+        const flight_buf = try allocator.alloc(u8, entries_len + transport_params.len + 8192);
         defer allocator.free(flight_buf);
 
         // fp 由以下 helper 链式推进

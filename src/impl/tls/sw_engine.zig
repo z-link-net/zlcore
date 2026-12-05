@@ -16,6 +16,9 @@ const tls_record = @import("tls_record.zig");
 const tls_handshake = @import("tls_handshake.zig");
 const secure_random = @import("../../utils/secure_random.zig");
 
+/// 与 tls_handshake 的加密飞行上限对齐：ML-DSA-65 单证书飞行超过 4 KiB。
+const MAX_SERVER_FLIGHT: usize = 16384;
+
 /// 握手状态机
 pub const HandshakeState = enum {
     initial,
@@ -160,7 +163,7 @@ pub const SoftwareServerConn = struct {
             if (maybe_ch) |ch_data| {
                 var hs_keys: tls_handshake.HandshakeKeys = .{};
                 if (tls_handshake.processClientHello(&hs_keys, ch_data)) |_| {
-                    var temp_resp: [4096]u8 = undefined;
+                    var temp_resp: [MAX_SERVER_FLIGHT]u8 = undefined;
                     // 配置了 cert_file/key_file 时必须使用该证书，不允许静默回退内置自签证书
                     // GM 定性：这里 fallback 的是 ECDSA P-256 内置证书（非 SM2 证书），
                     // tls_sm4_gcm_sm3 套件仅 SM4 记录层符合国密，签名侧不满足 GB/T 38636。

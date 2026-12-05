@@ -25,6 +25,9 @@ const secure_random = @import("../../utils/secure_random.zig");
 
 pub const CipherSuite = record.CipherSuite;
 
+/// 服务端加密握手飞行上限：ML-DSA-65 单证书约 5.5 KiB、签名约 3.3 KiB，8 KiB 不足。
+const MAX_ENCRYPTED_FLIGHT: usize = 16384;
+
 // ============================================================================
 // RFC 8446 §7.1：HKDF / Transcript Hash 的哈希算法由密码套件决定。
 // 0x1302 (TLS_AES_256_GCM_SHA384) 必须使用 SHA-384（48 字节 PRK/摘要/Finished），
@@ -521,6 +524,7 @@ pub fn buildServerHelloResponse(keys: *HandshakeKeys, out: []u8) !usize {
 
 /// Record 1: ServerHello 明文记录（含扩展与三级长度回填），并累积 Transcript。
 fn writeServerHelloRecord(keys: *HandshakeKeys, out: []u8) !usize {
+    if (out.len < 2048) return error.HandshakeBufferTooSmall;
     var tx_p: usize = 0;
 
     // === Record 1: ServerHello ===
@@ -845,21 +849,20 @@ fn appendCertificateVerify(keys: *HandshakeKeys, creds: *const CertificateCreden
     to_sign[97] = 0x00;
     @memcpy(to_sign[98..][0..hlen], cv_hash[0..hlen]);
 
-    const sig = try creds.keypair.sign(to_sign[0 .. 98 + hlen], null);
-    var sig_der_buf: [EcdsaP256.Signature.der_encoded_length_max]u8 = undefined;
-    const sig_der = sig.toDer(&sig_der_buf);
+    const signature = try creds.sign(to_sign[0 .. 98 + hlen]);
+    if (ep + 4 + 2 + 2 + signature.len > enc_plain.len) return error.HandshakeBufferTooSmall;
 
     const cv_start = ep;
     enc_plain[ep] = 0x0f;
     ep += 4; // reserve 3 bytes len
 
-    std.mem.writeInt(u16, enc_plain[ep..][0..2], 0x0403, .big); // ecdsa_secp256r1_sha256
+    std.mem.writeInt(u16, enc_plain[ep..][0..2], signature.scheme, .big);
     ep += 2;
 
-    std.mem.writeInt(u16, enc_plain[ep..][0..2], @intCast(sig_der.len), .big);
+    std.mem.writeInt(u16, enc_plain[ep..][0..2], @intCast(signature.len), .big);
     ep += 2;
-    @memcpy(enc_plain[ep..][0..sig_der.len], sig_der);
-    ep += sig_der.len;
+    @memcpy(enc_plain[ep..][0..signature.len], signature.slice());
+    ep += signature.len;
 
     const cv_body_len = ep - cv_start - 4;
     enc_plain[cv_start + 1] = @intCast((cv_body_len >> 16) & 0xff);
@@ -989,10 +992,11 @@ pub fn buildServerHelloResponseWithChain(keys: *HandshakeKeys, creds: *const Cer
     const flight = deriveHandshakeCrypto(keys);
 
     // === 构建 Encrypted Handshake Payload (EE + Cert + CV + Finished) ===
-    var enc_plain: [8192]u8 = undefined;
+    var enc_plain: [MAX_ENCRYPTED_FLIGHT]u8 = undefined;
     var ep: usize = appendEncryptedExtensions(keys, &enc_plain);
     ep = try appendCertificateMessage(keys, creds, entries, &enc_plain, ep);
     ep = try appendCertificateVerify(keys, creds, &enc_plain, ep, flight.hlen);
+    if (ep + 4 + flight.hlen + 1 > enc_plain.len) return error.HandshakeBufferTooSmall;
     ep = appendServerFinished(keys, &enc_plain, ep, flight.kind, flight.hlen, flight.s_finished_key[0..flight.hlen]);
 
     deriveApplicationCrypto(keys, &flight);
@@ -1004,6 +1008,7 @@ pub fn buildServerHelloResponseWithChain(keys: *HandshakeKeys, creds: *const Cer
     const key_len = flight.key_len;
 
     // === Record 3: Encrypted Handshake Record (0x17) ===
+    if (out.len < tx_p + 5 + total_plain + 16) return error.HandshakeBufferTooSmall;
     out[tx_p] = 0x17;
     out[tx_p + 1] = 0x03;
     out[tx_p + 2] = 0x03;
