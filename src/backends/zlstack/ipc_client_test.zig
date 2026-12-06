@@ -214,7 +214,7 @@ test "ipc_client: ipc_client.acceptBatch SHM fast path installs connections and 
     const cb = conn.getConnCached(id_b) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u8, 4), cb.queue_id);
 
-    // 环已排空：不得返回幽灵计数。无 control shm / 旧 accept ring 时只能落
+    // 环已排空：不得返回幽灵计数。无 control shm 时只能落到 UDS 命令路径。
     // UDS 路径，而 fd 0 非 socket → 必须硬失败而非假成功。
     shm.default_context.control_shm = null;
     if (ipc_client.acceptBatch(0, 4, &out)) |_| {
@@ -340,7 +340,7 @@ test "ipc_client: registered v1 and v2 files map creator regions without publish
             try std.testing.expectEqual(before.mappings + 1, after.mappings);
             // 期望来自 creator 的实际指针，不用被测 helper 的偏移自证。
             const base = @intFromPtr(pool.header);
-            inline for (.{ "rx_ring", "tx_ring", "ref_counts", "free_stack", "lend_stack", "accept_ring", "close_ring", "udp_rx_ring", "buffers" }) |field| {
+            inline for (.{ "rx_ring", "tx_ring", "ref_counts", "free_stack", "lend_stack", "close_ring", "udp_rx_ring", "buffers" }) |field| {
                 try std.testing.expectEqual(@intFromPtr(@field(pool, field).ptr) - base, @field(mapped.regions, field));
             }
             try std.testing.expectEqual(@intFromPtr(pool.control_shm) - base, mapped.regions.control_shm);

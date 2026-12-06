@@ -66,7 +66,6 @@ pub const MAX_AF_XDP_QUEUES = zabi.shm_pool.MAX_AF_XDP_QUEUES;
 pub const MAX_LEND_STACK_PER_QUEUE = zabi.shm_pool.MAX_LEND_STACK_PER_QUEUE;
 pub const LendQueueGeometry = zabi.shm_pool.LendQueueGeometry;
 pub const LIFECYCLE_RING_CAPACITY = zabi.shm_pool.LIFECYCLE_RING_CAPACITY;
-pub const ShmAcceptSlot = zabi.shm_pool.ShmAcceptSlot;
 pub const ShmCloseSlot = zabi.shm_pool.ShmCloseSlot;
 pub const control_ring = @import("control_ring.zig");
 
@@ -91,7 +90,6 @@ pub const ShmContext = struct {
     lend_stack: []u64 = &.{},
 
     control_shm: ?*zabi.AppControlShm = null,
-    accept_ring: ?[*]ShmAcceptSlot = null,
     close_ring: ?[*]ShmCloseSlot = null,
     udp_rx_ring: ?[*]zabi.shm_pool.ShmUdpDesc = null,
     udp_ownership_mapping: ?zabi.udp_ownership.Mapping = null,
@@ -1125,44 +1123,6 @@ pub fn poolUdpRxPop(out_desc: *zabi.shm_pool.ShmUdpDesc) bool {
         return true;
     }
     return false;
-}
-
-pub fn poolAcceptPopBatch(out_slots: []ShmAcceptSlot) usize {
-    if (out_slots.len == 0 or default_context.accept_ring == null or default_context.pool_header == null) return 0;
-    const ring = default_context.accept_ring.?;
-    const header = default_context.pool_header.?;
-    const mask = header.lifecycle_ring_mask;
-    const cap = header.lifecycle_ring_capacity;
-    if (cap == 0) return 0;
-
-    while (true) {
-        const r = header.accept_read_index.load(.monotonic);
-        const w = header.accept_write_index.load(.monotonic);
-        if (r == w) return 0;
-
-        const available = w -% r;
-        const to_pop_max = @min(out_slots.len, available);
-
-        var ready_count: u32 = 0;
-        while (ready_count < to_pop_max) : (ready_count += 1) {
-            const pos = r + ready_count;
-            const slot = &ring[pos & mask];
-            if (slot.sequence.load(.acquire) != pos + 1) break;
-        }
-
-        if (ready_count == 0) return 0;
-
-        if (header.accept_read_index.cmpxchgWeak(r, r + ready_count, .acq_rel, .acquire) == null) {
-            var i: u32 = 0;
-            while (i < ready_count) : (i += 1) {
-                const pos = r + i;
-                const slot = &ring[pos & mask];
-                out_slots[i] = slot.*;
-                slot.sequence.store(pos + cap, .release);
-            }
-            return ready_count;
-        }
-    }
 }
 
 pub fn poolClosePushBatch(conn_ids: []const u64) usize {

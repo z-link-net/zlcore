@@ -30,6 +30,6 @@ test "cross-process entry sizes frozen: AppCloseEntry / ShmDescriptor / AsyncEve
     try testing.expectEqual(@as(usize, 32), @sizeOf(zabi.SocketAddr));
 }
 
-// 注：shm_pool.zig 的类型（ShmPoolHeader/ShmAcceptSlot 等）不在此冻结——
-// 另一会话正在为其增加 layout_hash/版本协商（在途变更）；待其落地后
-// 另行补 baseline。跨仓契约的稳定性由上面的 control/ipc/event/addr 类型覆盖。
+// 注：shm_pool.zig 的类型（ShmPoolHeader/ShmCloseSlot/ShmSlot 等）已由
+// zlstack-abi/src/shm_layout_test.zig 冻结 size/offset/layout_hash；本文件
+// 继续覆盖 control/ipc/event/addr 的跨仓 witness。

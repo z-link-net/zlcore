@@ -288,27 +288,6 @@ fn acceptBatchImplIn(zlctx: *ZlstackContext, listener_id: u64, max_count: usize,
         }
     }
 
-    // P0-PERF: 其次尝试从旧版 SHM Accept Ring 无锁弹出就绪连接
-    if (zlctx.ipc_ctx.app_rx_eventfd >= 0 and zlctx.shm_ctx.accept_ring != null) {
-        var slots: [zabi.ipc.ACCEPT_BATCH_MAX]shm.ShmAcceptSlot = undefined;
-        const popped = shm.poolAcceptPopBatch(slots[0..want]);
-        if (popped > 0) {
-            var installed: usize = 0;
-            for (slots[0..popped]) |s| {
-                if (installShmAcceptedConnIn(zlctx, s.conn_id, s.queue_id)) {
-                    out_conns[installed] = s.conn_id;
-                    installed += 1;
-                }
-            }
-            if (installed > 0) {
-                _ = stats.g_accept_from_shm_ring.fetchAdd(installed, .monotonic);
-                runtime.recordAcceptActivityIn(zlctx.runtime_ctx);
-                return installed;
-            }
-            // 全部安装失败：继续走 UDS 命令路径。
-        }
-    }
-
     if (!allow_ipc) return 0;
     const req = AcceptBatchReq{ .listener_id = listener_id, .max_count = want };
     var record = try issueAcceptBatchIn(zlctx, req);
