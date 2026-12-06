@@ -57,14 +57,14 @@ zlcore 是基座层，方向永远**向下**：它为上层协议引擎（zlink�
 但不反向依赖协议引擎。`scripts/ci_gate.sh` Step 2 静态审计强制执行此边界——
 发现 `@import("zlink")` 即门禁失败。
 
-### Q6: 为什么 TLS 软引擎只有服务端？没有客户端实现？
+### Q6: zlcore 的 TLS 客户端是什么形态？
 
-这是**刻意设计**的边界，不是遗漏：
+`newClient` 现由 `impl.tls_client` 提供阻塞式客户端：
 
-- zlcore 的定位是**服务端运行时基座**，客户端 TLS 场景不在核心路径。
-- `newClient` 恒返回 `error.TlsClientUnsupported`，明确 fail-closed。
-- 无 PSK 票据缓存、无 0-RTT、无对端证书解析。
-- 需要客户端 TLS 时由上层（如 zlquic 通过 Provider 注入）或外部库实现。
+- `connect(host, port, out)` 内部完成 TCP 连接与完整 TLS 1.3 握手，返回 `completed`；
+- 支持 `ca_file`、`verify_tls`、ALPN 与 `allow_mldsa` 证书策略；
+- 无 PSK 票据缓存、无 0-RTT、无 mTLS，`getSession` 恒 `null`；
+- 上层如 DoT/DoH 客户端可直接复用，不需要各自实现 TLS 记录层。
 
 ### Q7: 零拷贝视图（ZcBuffer / UdpDatagramView）的生命周期是怎样的？
 

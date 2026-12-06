@@ -73,11 +73,20 @@ pub const QuicTlsHandshakeProvider = struct {
     pub fn createFromCredentials(allocator: std.mem.Allocator, source: *const tls_handshake.CertificateCredentials) !*QuicTlsHandshakeProvider {
         const cert = try allocator.dupe(u8, source.cert_der);
         errdefer allocator.free(cert);
+        const entries = if (source.cert_entries) |encoded| try allocator.dupe(u8, encoded) else null;
+        errdefer if (entries) |encoded| allocator.free(encoded);
+        const ocsp = if (source.ocsp_response) |response| try allocator.dupe(u8, response) else null;
+        errdefer if (ocsp) |response| allocator.free(response);
         const self = try allocator.create(QuicTlsHandshakeProvider);
         self.* = .{
             .allocator = allocator,
-            .creds = .{ .cert_der = cert, .keypair = source.keypair, .allocator = allocator },
-            .cert_entries = null,
+            .creds = .{
+                .cert_der = cert,
+                .keypair = source.keypair,
+                .allocator = allocator,
+                .ocsp_response = ocsp,
+            },
+            .cert_entries = entries,
         };
         return self;
     }
@@ -329,6 +338,21 @@ pub const QuicTlsHandshakeProvider = struct {
         fp += 3;
         const cert_list_start = fp;
 
+        var ext_buf: [8192]u8 = undefined;
+        var ext_len: usize = 0;
+        if (creds.ocsp_response) |der| {
+            const value_len = 1 + 3 + der.len;
+            if (value_len > 0xffff or 4 + value_len > ext_buf.len) return fp;
+            std.mem.writeInt(u16, ext_buf[0..2], 0x0005, .big);
+            std.mem.writeInt(u16, ext_buf[2..4], @intCast(value_len), .big);
+            ext_buf[4] = 1;
+            ext_buf[5] = @intCast((der.len >> 16) & 0xff);
+            ext_buf[6] = @intCast((der.len >> 8) & 0xff);
+            ext_buf[7] = @intCast(der.len & 0xff);
+            @memcpy(ext_buf[8..][0..der.len], der);
+            ext_len = 4 + value_len;
+        }
+
         if (entries) |chain| {
             @memcpy(flight_buf[fp..][0..chain.len], chain);
             fp += chain.len;
@@ -342,9 +366,12 @@ pub const QuicTlsHandshakeProvider = struct {
             flight_buf[cert_entry_len_pos + 1] = @intCast((creds.cert_der.len >> 8) & 0xff);
             flight_buf[cert_entry_len_pos + 2] = @intCast(creds.cert_der.len & 0xff);
 
-            // cert entry extensions length = 0
-            std.mem.writeInt(u16, flight_buf[fp..][0..2], 0, .big);
+            std.mem.writeInt(u16, flight_buf[fp..][0..2], @intCast(ext_len), .big);
             fp += 2;
+            if (ext_len > 0) {
+                @memcpy(flight_buf[fp..][0..ext_len], ext_buf[0..ext_len]);
+                fp += ext_len;
+            }
         }
 
         const cert_list_len = fp - cert_list_start;
@@ -532,7 +559,8 @@ pub const QuicTlsHandshakeProvider = struct {
         if (transport_params.len > 4096) return error.HandshakeBufferTooSmall;
         const entries_len = if (self_provider.cert_entries) |entries| entries.len else creds.cert_der.len + 5;
         if (entries_len > 65536) return error.CertificateChainTooLarge;
-        const flight_buf = try allocator.alloc(u8, entries_len + transport_params.len + 8192);
+        const ocsp_len = if (creds.ocsp_response) |response| 4 + 1 + 3 + response.len else 0;
+        const flight_buf = try allocator.alloc(u8, entries_len + ocsp_len + transport_params.len + 8192);
         defer allocator.free(flight_buf);
 
         // fp 由以下 helper 链式推进

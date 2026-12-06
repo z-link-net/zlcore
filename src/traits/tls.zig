@@ -59,6 +59,16 @@ pub const TlsConfig = struct {
     key_file: ?[]const u8 = null, // 私钥文件路径
     ca_file: ?[]const u8 = null, // CA 证书文件路径
 
+    // 客户端证书策略；ML-DSA 为实验能力，默认关闭。
+    verify_tls: bool = true,
+    allow_mldsa: bool = false,
+    require_ocsp: bool = false,
+    crl_file: ?[]const u8 = null,
+    min_rsa_bits: u16 = 2048,
+    allow_rsa: bool = true,
+    allow_ecdsa: bool = true,
+    allow_ed25519: bool = true,
+
     min_version: TlsVersion = .tls_1_3, // 最低 TLS 版本
     max_version: TlsVersion = .tls_1_3, // 最高 TLS 版本
 

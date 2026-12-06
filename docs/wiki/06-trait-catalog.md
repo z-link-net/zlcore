@@ -143,9 +143,9 @@ pub const CipherSuite = enum {
 };
 ```
 
-**实现现状**（`impl/tls/sw_engine.zig`）：只有 `newServer` 是完整实现；
-`newClient` 恒 `error.TlsClientUnsupported`；`getSession` 恒 `null`、
-`saveSession`/`clearSessions` 显式 no-op；`enable_0rtt`/`max_early_data` 未实现；
+**实现现状**（`impl/tls/sw_engine.zig`）：`newServer` 与 `newClient` 均已实现；
+`newClient` 由 `impl.tls_client` 提供阻塞式客户端（`connect` 完成 TCP 连接与完整握手）；
+`getSession` 恒 `null`、`saveSession`/`clearSessions` 显式 no-op；`enable_0rtt`/`max_early_data` 未实现；
 `TlsVersion.tls_1_2` 仅为枚举占位（引擎只走 1.3）。全套契约细节见 [10 页](10-tls-crypto.md)。
 
 ## 11. traits.metrics — 指标采集

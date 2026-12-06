@@ -470,3 +470,21 @@ test "tls record fuzz: random inputs do not panic" {
     }
     try testing.expect(true);
 }
+
+test "tls: software tls newClient wires impl client and rejects empty host" {
+    const allocator = testing.allocator;
+    const default_crypto = try @import("../default/default_crypto.zig").DefaultCrypto.create(allocator);
+    defer default_crypto.destroy();
+
+    const engine = try sw_engine.SoftwareTls.create(allocator);
+    defer engine.destroy();
+    var tls = engine.tls();
+    try tls.init(.{ .crypto = default_crypto.crypto(), .allow_mldsa = true });
+
+    var client = try tls.newClient();
+    defer client.close();
+    try testing.expect(client.getSession() == null);
+    try testing.expectEqual(traits.CipherSuite.tls_aes_128_gcm_sha256, client.getNegotiatedCipherSuite());
+    var out: [64]u8 = undefined;
+    try testing.expectError(error.InvalidPeerName, client.connect("", 443, &out));
+}

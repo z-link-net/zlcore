@@ -34,7 +34,8 @@ zabi.Error (v1 ABI, enum(c_int))  ──mapIpcError──▶  Zig error set
 
 | 错误 | 含义 | 排查方向 |
 |------|------|----------|
-| `TlsClientUnsupported` | TLS 客户端不支持 | 设计如此，见 [10 页](10-tls-crypto.md) §3 |
+| `TlsConfigRequired` | `newClient` 前未初始化 `TlsConfig` | 先调用 `tls.init(config)` |
+| `NotConnected` | 客户端未 connect 或服务端握手未完成 | 先完成 connect/handshake |
 | `MissingCertFile` / `MissingKeyFile` | 证书/密钥缺失 | 两者必须成对配置 |
 | `InvalidHandshake` | 握手消息非法 | 非 ClientHello 入口 / 测试桩未开启 |
 | `HandshakeTimeout` | 握手超时（30s） | 客户端未发 Finished / 网络中断 |

@@ -25,8 +25,10 @@ const secure_random = @import("../../utils/secure_random.zig");
 
 pub const CipherSuite = record.CipherSuite;
 
-/// 服务端加密握手飞行上限：ML-DSA-65 单证书约 5.5 KiB、签名约 3.3 KiB，8 KiB 不足。
-const MAX_ENCRYPTED_FLIGHT: usize = 16384;
+/// 服务端加密握手飞行上限：ML-DSA-65 叶+CA 链 + OCSP staple 约 18 KiB。
+const MAX_ENCRYPTED_FLIGHT: usize = 32768;
+/// 单条 TLS 记录可承载的最大明文（RFC 8446 §5.2）。
+const MAX_RECORD_PLAIN: usize = 16000;
 
 // ============================================================================
 // RFC 8446 §7.1：HKDF / Transcript Hash 的哈希算法由密码套件决定。
@@ -801,6 +803,21 @@ fn appendCertificateMessage(keys: *HandshakeKeys, creds: *const CertificateCrede
     ep += 3;
     const cert_list_start = ep;
 
+    var ext_buf: [8192]u8 = undefined;
+    var ext_len: usize = 0;
+    if (creds.ocsp_response) |der| {
+        const value_len = 1 + 3 + der.len;
+        if (value_len > 0xffff or 4 + value_len > ext_buf.len) return error.HandshakeBufferTooSmall;
+        std.mem.writeInt(u16, ext_buf[0..2], 0x0005, .big);
+        std.mem.writeInt(u16, ext_buf[2..4], @intCast(value_len), .big);
+        ext_buf[4] = 1;
+        ext_buf[5] = @intCast((der.len >> 16) & 0xff);
+        ext_buf[6] = @intCast((der.len >> 8) & 0xff);
+        ext_buf[7] = @intCast(der.len & 0xff);
+        @memcpy(ext_buf[8..][0..der.len], der);
+        ext_len = 4 + value_len;
+    }
+
     if (entries) |chain| {
         if (ep + chain.len + 256 > enc_plain.len) return error.HandshakeBufferTooSmall;
         @memcpy(enc_plain[ep..][0..chain.len], chain);
@@ -809,8 +826,8 @@ fn appendCertificateMessage(keys: *HandshakeKeys, creds: *const CertificateCrede
         // Certificate entry
         const cert_entry_len_pos = ep;
         ep += 3;
-        // 缓冲区溢出检查：cert_der + 后续 CV/Finished 需要约 200+ 字节余量
-        if (ep + creds.cert_der.len + 256 > enc_plain.len) return error.HandshakeBufferTooSmall;
+        // 缓冲区溢出检查：cert_der + OCSP 扩展 + 后续 CV/Finished 需要约 200+ 字节余量
+        if (ep + creds.cert_der.len + 2 + ext_len + 256 > enc_plain.len) return error.HandshakeBufferTooSmall;
         @memcpy(enc_plain[ep..][0..creds.cert_der.len], creds.cert_der);
         ep += creds.cert_der.len;
 
@@ -818,9 +835,12 @@ fn appendCertificateMessage(keys: *HandshakeKeys, creds: *const CertificateCrede
         enc_plain[cert_entry_len_pos + 1] = @intCast((creds.cert_der.len >> 8) & 0xff);
         enc_plain[cert_entry_len_pos + 2] = @intCast(creds.cert_der.len & 0xff);
 
-        // extensions length = 0
-        std.mem.writeInt(u16, enc_plain[ep..][0..2], 0, .big);
+        std.mem.writeInt(u16, enc_plain[ep..][0..2], @intCast(ext_len), .big);
         ep += 2;
+        if (ext_len > 0) {
+            @memcpy(enc_plain[ep..][0..ext_len], ext_buf[0..ext_len]);
+            ep += ext_len;
+        }
     }
 
     const cert_list_len = ep - cert_list_start;
@@ -1001,33 +1021,41 @@ pub fn buildServerHelloResponseWithChain(keys: *HandshakeKeys, creds: *const Cer
 
     deriveApplicationCrypto(keys, &flight);
 
-    // 追加 1 字节真实 inner ContentType: 0x16 (handshake)
-    enc_plain[ep] = 0x16;
-    const total_plain = ep + 1;
-
     const key_len = flight.key_len;
 
-    // === Record 3: Encrypted Handshake Record (0x17) ===
-    if (out.len < tx_p + 5 + total_plain + 16) return error.HandshakeBufferTooSmall;
-    out[tx_p] = 0x17;
-    out[tx_p + 1] = 0x03;
-    out[tx_p + 2] = 0x03;
-    const ct_len = total_plain + 16;
-    std.mem.writeInt(u16, out[tx_p + 3 .. tx_p + 5][0..2], @intCast(ct_len), .big);
-    const rec_aad = out[tx_p .. tx_p + 5];
-    tx_p += 5;
+    // === Record 3+: Encrypted Handshake Records (0x17) ===
+    // 大证书链 + OCSP staple 可能超过单条 TLS record 的 16 KiB 限制，按 16000B 分片；
+    // 每片追加 inner ContentType 0x16，接收端按顺序拼接握手消息。
+    var offset: usize = 0;
+    var seq: u64 = 0;
+    while (offset < ep) : (seq += 1) {
+        const chunk_len = @min(ep - offset, MAX_RECORD_PLAIN);
+        const total_plain = chunk_len + 1;
+        if (out.len < tx_p + 5 + total_plain + 16) return error.HandshakeBufferTooSmall;
+        out[tx_p] = 0x17;
+        out[tx_p + 1] = 0x03;
+        out[tx_p + 2] = 0x03;
+        const ct_len = total_plain + 16;
+        std.mem.writeInt(u16, out[tx_p + 3 .. tx_p + 5][0..2], @intCast(ct_len), .big);
+        const rec_aad = out[tx_p .. tx_p + 5];
+        tx_p += 5;
 
-    _ = try record.encryptRecordWithAad(
-        keys.cipher_suite,
-        keys.handshake_tx_key[0..key_len],
-        &keys.handshake_tx_iv,
-        0,
-        enc_plain[0..total_plain],
-        rec_aad,
-        out,
-        tx_p,
-    );
-    tx_p += ct_len;
+        var plain_buf: [MAX_RECORD_PLAIN + 1]u8 = undefined;
+        @memcpy(plain_buf[0..chunk_len], enc_plain[offset..][0..chunk_len]);
+        plain_buf[chunk_len] = 0x16;
+        _ = try record.encryptRecordWithAad(
+            keys.cipher_suite,
+            keys.handshake_tx_key[0..key_len],
+            &keys.handshake_tx_iv,
+            seq,
+            plain_buf[0..total_plain],
+            rec_aad,
+            out,
+            tx_p,
+        );
+        tx_p += ct_len;
+        offset += chunk_len;
+    }
 
     return tx_p;
 }

@@ -101,9 +101,9 @@ runtime.stop();
 
 生命周期：`init(config)` → `start()`（按配置创建 Worker）→ `stop()` → `deinit()`。
 
-## TLS 服务端（纯 Zig 软引擎）
+## TLS 服务端与客户端（纯 Zig 软引擎）
 
-能力边界：**仅服务端**；`newClient` 返回 `error.TlsClientUnsupported`；无 PSK/0-RTT。
+能力边界：服务端完整；`newClient` 由 `impl.tls_client` 提供阻塞式客户端（`connect` 完成完整握手）；无 PSK/0-RTT、无会话票据缓存、无 mTLS。
 `cert_file`/`key_file` 必须成对配置（fail-closed，缺一即报错），都不配才回退内置自签证书（仅联调）：
 
 ```zig

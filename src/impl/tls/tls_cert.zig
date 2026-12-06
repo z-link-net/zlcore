@@ -125,6 +125,10 @@ pub const CertificateCredentials = struct {
     cert_der: []const u8,
     keypair: KeyPair,
     allocator: ?std.mem.Allocator = null,
+    /// 编码后的 TLS CertificateEntry 链（u24 长度 + DER + u16 扩展长度）；单证书为 null。
+    cert_entries: ?[]u8 = null,
+    /// OCSP BasicResponse DER；null 表示不发送 staple。
+    ocsp_response: ?[]u8 = null,
 
     pub fn scheme(self: CertificateCredentials) u16 {
         return self.keypair.scheme();
@@ -191,19 +195,31 @@ pub const CertificateCredentials = struct {
     pub fn deinit(self: *CertificateCredentials) void {
         if (self.allocator) |alloc| {
             alloc.free(self.cert_der);
+            if (self.cert_entries) |entries| alloc.free(entries);
+            if (self.ocsp_response) |response| alloc.free(response);
         }
     }
 
     pub fn loadFromPem(allocator: std.mem.Allocator, cert_pem: []const u8, key_pem: []const u8) !CertificateCredentials {
+        return loadFromPemWithOcsp(allocator, cert_pem, key_pem, null);
+    }
+
+    /// 从 PEM 加载证书/私钥，并可附带 OCSP BasicResponse DER。
+    pub fn loadFromPemWithOcsp(
+        allocator: std.mem.Allocator,
+        cert_pem: []const u8,
+        key_pem: []const u8,
+        ocsp_der: ?[]const u8,
+    ) !CertificateCredentials {
+        if (std.mem.indexOf(u8, key_pem, "-----BEGIN ML-DSA PRIVATE KEY-----") != null)
+            return loadMlDsa(allocator, cert_pem, key_pem, ocsp_der);
+
         const cert_der = try decodeBase64Pem(allocator, cert_pem, "-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----");
         errdefer allocator.free(cert_der);
 
         const key_der = decodeBase64Pem(allocator, key_pem, "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----") catch |err| blk: {
             if (err == error.MarkerNotFound) {
-                break :blk decodeBase64Pem(allocator, key_pem, "-----BEGIN EC PRIVATE KEY-----", "-----END EC PRIVATE KEY-----") catch |ec_err| {
-                    if (ec_err == error.MarkerNotFound) return loadMlDsa(allocator, cert_pem, key_pem, cert_der);
-                    return ec_err;
-                };
+                break :blk try decodeBase64Pem(allocator, key_pem, "-----BEGIN EC PRIVATE KEY-----", "-----END EC PRIVATE KEY-----");
             }
             return err;
         };
@@ -229,49 +245,186 @@ pub const CertificateCredentials = struct {
                 break;
             }
         }
-        if (priv_key == null) {
-            return loadMlDsa(allocator, cert_pem, key_pem, cert_der);
-        }
+        if (priv_key == null) return error.InvalidPrivateKey;
 
         const sk = try EcdsaP256.SecretKey.fromBytes(priv_key.?);
         const kp = try EcdsaP256.KeyPair.fromSecretKey(sk);
 
-        return .{
+        var creds: CertificateCredentials = .{
             .cert_der = cert_der,
             .keypair = .{ .p256 = kp },
             .allocator = allocator,
         };
+        if (ocsp_der) |der| creds.ocsp_response = try allocator.dupe(u8, der);
+        return creds;
+    }
+
+    fn decodeAllCertPem(allocator: std.mem.Allocator, pem: []const u8) ![][]u8 {
+        const begin = "-----BEGIN CERTIFICATE-----";
+        const end = "-----END CERTIFICATE-----";
+        var list = std.ArrayListUnmanaged([]u8).empty;
+        errdefer {
+            for (list.items) |der| allocator.free(der);
+            list.deinit(allocator);
+        }
+        var rest = pem;
+        while (true) {
+            const start = std.mem.indexOf(u8, rest, begin) orelse break;
+            const body_start = start + begin.len;
+            const stop = std.mem.indexOf(u8, rest[body_start..], end) orelse return error.InvalidCertificate;
+            const block_end = body_start + stop + end.len;
+            const der = try decodeBase64Pem(allocator, rest[start..block_end], begin, end);
+            try list.append(allocator, der);
+            rest = rest[block_end..];
+        }
+        if (list.items.len == 0) return error.MarkerNotFound;
+        return list.toOwnedSlice(allocator);
+    }
+
+    // 单张自签或 CA 签发的 ML-DSA-65 证书链；不支持真实 CA 与 OCSP。
+    fn statusRequestExtension(allocator: std.mem.Allocator, ocsp_der: []const u8) ![]u8 {
+        if (ocsp_der.len > 0xffff - 4) return error.CertificateChainTooLarge;
+        const value_len: usize = 1 + 3 + ocsp_der.len;
+        const ext = try allocator.alloc(u8, 4 + value_len);
+        std.mem.writeInt(u16, ext[0..2], 0x0005, .big);
+        std.mem.writeInt(u16, ext[2..4], @intCast(value_len), .big);
+        ext[4] = 1;
+        ext[5] = @intCast((ocsp_der.len >> 16) & 0xff);
+        ext[6] = @intCast((ocsp_der.len >> 8) & 0xff);
+        ext[7] = @intCast(ocsp_der.len & 0xff);
+        @memcpy(ext[8..][0..ocsp_der.len], ocsp_der);
+        return ext;
     }
 
     fn loadMlDsa(
         allocator: std.mem.Allocator,
         cert_pem: []const u8,
         key_pem: []const u8,
-        cert_der: []u8,
+        ocsp_der: ?[]const u8,
     ) !CertificateCredentials {
         const seed_bytes = try zlquic.mldsa_cert.decodePem(allocator, "ML-DSA PRIVATE KEY", key_pem);
         defer allocator.free(seed_bytes);
         if (seed_bytes.len != MLDSA65.KeyPair.seed_length) return error.InvalidPrivateKey;
         const seed: [32]u8 = seed_bytes[0..32].*;
         const kp = try MLDSA65.KeyPair.generateDeterministic(seed);
-        const parsed = zlquic.mldsa_cert.parse(cert_der) catch return error.InvalidCertificate;
-        try zlquic.mldsa_cert.verifySelfSigned(parsed);
+
+        const certs = try decodeAllCertPem(allocator, cert_pem);
+        defer {
+            for (certs) |der| allocator.free(der);
+            allocator.free(certs);
+        }
+        if (certs.len == 0 or certs.len > 16) return error.InvalidCertificateChain;
+
+        var parsed: [16]zlquic.mldsa_cert.Parsed = undefined;
+        for (certs, 0..) |der, i| {
+            parsed[i] = zlquic.mldsa_cert.parse(der) catch return error.InvalidCertificate;
+        }
+        const leaf = parsed[0];
         const expected = kp.public_key.toBytes();
-        if (!std.mem.eql(u8, &expected, parsed.public_key)) return error.CertificateKeyMismatch;
-        _ = cert_pem;
+        if (!std.mem.eql(u8, &expected, leaf.public_key)) return error.CertificateKeyMismatch;
+
+        var ts: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.REALTIME, &ts);
+        const now: i64 = @as(i64, @intCast(ts.sec));
+        for (parsed[0..certs.len]) |cert| try zlquic.mldsa_cert.verifyValidity(cert, now);
+
+        const leaf_der = try allocator.dupe(u8, certs[0]);
+        errdefer allocator.free(leaf_der);
+
+        var ocsp_copy: ?[]u8 = null;
+        if (ocsp_der) |der| ocsp_copy = try allocator.dupe(u8, der);
+        errdefer if (ocsp_copy) |copy| allocator.free(copy);
+
+        var ext_bytes: ?[]u8 = null;
+        if (ocsp_copy) |copy| ext_bytes = try statusRequestExtension(allocator, copy);
+        defer if (ext_bytes) |bytes| allocator.free(bytes);
+
+        if (certs.len == 1) {
+            try zlquic.mldsa_cert.verifySelfSigned(leaf);
+            if (ext_bytes) |bytes| {
+                const entries = try allocator.alloc(u8, 3 + leaf_der.len + 2 + bytes.len);
+                errdefer allocator.free(entries);
+                var pos: usize = 0;
+                entries[pos] = @intCast((leaf_der.len >> 16) & 0xff);
+                entries[pos + 1] = @intCast((leaf_der.len >> 8) & 0xff);
+                entries[pos + 2] = @intCast(leaf_der.len & 0xff);
+                pos += 3;
+                @memcpy(entries[pos..][0..leaf_der.len], leaf_der);
+                pos += leaf_der.len;
+                std.mem.writeInt(u16, entries[pos..][0..2], @intCast(bytes.len), .big);
+                pos += 2;
+                @memcpy(entries[pos..][0..bytes.len], bytes);
+                return .{
+                    .cert_der = leaf_der,
+                    .keypair = .{ .mldsa65 = kp },
+                    .allocator = allocator,
+                    .cert_entries = entries,
+                    .ocsp_response = ocsp_copy,
+                };
+            }
+            return .{
+                .cert_der = leaf_der,
+                .keypair = .{ .mldsa65 = kp },
+                .allocator = allocator,
+                .ocsp_response = ocsp_copy,
+            };
+        }
+
+        try zlquic.mldsa_cert.verifyChainLinks(parsed[0..certs.len]);
+        if (!parsed[certs.len - 1].is_ca) return error.NotCertificateAuthority;
+        var total: usize = 0;
+        for (certs, 0..) |der, i| {
+            if (der.len > 0xFFFFFF) return error.CertificateChainTooLarge;
+            const ext_len: usize = if (i == 0 and ext_bytes != null) ext_bytes.?.len else 0;
+            total += 3 + der.len + 2 + ext_len;
+            if (total > 65535) return error.CertificateChainTooLarge;
+        }
+        const entries = try allocator.alloc(u8, total);
+        errdefer allocator.free(entries);
+        var pos: usize = 0;
+        for (certs, 0..) |der, i| {
+            entries[pos] = @intCast((der.len >> 16) & 0xff);
+            entries[pos + 1] = @intCast((der.len >> 8) & 0xff);
+            entries[pos + 2] = @intCast(der.len & 0xff);
+            pos += 3;
+            @memcpy(entries[pos..][0..der.len], der);
+            pos += der.len;
+            const ext_len: usize = if (i == 0) if (ext_bytes) |bytes| bytes.len else 0 else 0;
+            std.mem.writeInt(u16, entries[pos..][0..2], @intCast(ext_len), .big);
+            pos += 2;
+            if (ext_len > 0) {
+                @memcpy(entries[pos..][0..ext_len], ext_bytes.?);
+                pos += ext_len;
+            }
+        }
         return .{
-            .cert_der = cert_der,
+            .cert_der = leaf_der,
             .keypair = .{ .mldsa65 = kp },
             .allocator = allocator,
+            .cert_entries = entries,
+            .ocsp_response = ocsp_copy,
         };
     }
 
-    pub fn loadFromFiles(allocator: std.mem.Allocator, cert_path: []const u8, key_path: []const u8) !CertificateCredentials {
+    /// 从文件加载证书/私钥，`ocsp_path` 非空时读取 OCSP staple。
+    pub fn loadFromFilesWithOcsp(
+        allocator: std.mem.Allocator,
+        cert_path: []const u8,
+        key_path: []const u8,
+        ocsp_path: ?[]const u8,
+    ) !CertificateCredentials {
         const cert_pem = try readFile(allocator, cert_path);
         defer allocator.free(cert_pem);
         const key_pem = try readFile(allocator, key_path);
         defer allocator.free(key_pem);
-        return loadFromPem(allocator, cert_pem, key_pem);
+        var ocsp_der: ?[]u8 = null;
+        defer if (ocsp_der) |der| allocator.free(der);
+        if (ocsp_path) |path| ocsp_der = try readFile(allocator, path);
+        return loadFromPemWithOcsp(allocator, cert_pem, key_pem, ocsp_der);
+    }
+
+    pub fn loadFromFiles(allocator: std.mem.Allocator, cert_path: []const u8, key_path: []const u8) !CertificateCredentials {
+        return loadFromFilesWithOcsp(allocator, cert_path, key_path, null);
     }
 };
 
@@ -307,4 +460,85 @@ test "tls_cert: mock credentials helper returns valid mock keypair" {
     var creds = try CertificateCredentials.getTestMockCredentials();
     defer creds.deinit();
     try std.testing.expect(creds.cert_der.len > 0);
+}
+
+test "tls_cert: rejects expired ML-DSA certificate" {
+    const allocator = std.testing.allocator;
+    const generated = try zlquic.mldsa_cert.generate(allocator, [_]u8{0x55} ** 32, "localhost", "200101000000Z", "210101000000Z");
+    defer allocator.free(generated.cert_der);
+    const cert_pem = try zlquic.mldsa_cert.encodePem(allocator, "CERTIFICATE", generated.cert_der);
+    defer allocator.free(cert_pem);
+    const key_pem = try zlquic.mldsa_cert.encodePem(allocator, "ML-DSA PRIVATE KEY", &generated.key_seed);
+    defer allocator.free(key_pem);
+    try std.testing.expectError(error.CertificateExpired, CertificateCredentials.loadFromPem(allocator, cert_pem, key_pem));
+}
+
+test "tls_cert: loads ML-DSA leaf + CA chain" {
+    const allocator = std.testing.allocator;
+    const chain = try zlquic.mldsa_cert.generateChain(
+        allocator,
+        [_]u8{0x61} ** 32,
+        [_]u8{0x62} ** 32,
+        "localhost-ca",
+        "localhost",
+        "260101000000Z",
+        "300101000000Z",
+    );
+    defer allocator.free(chain.leaf_cert_der);
+    defer allocator.free(chain.ca_cert_der);
+
+    const leaf_pem = try zlquic.mldsa_cert.encodePem(allocator, "CERTIFICATE", chain.leaf_cert_der);
+    defer allocator.free(leaf_pem);
+    const ca_pem = try zlquic.mldsa_cert.encodePem(allocator, "CERTIFICATE", chain.ca_cert_der);
+    defer allocator.free(ca_pem);
+    const chain_pem = try std.mem.concat(allocator, u8, &.{ leaf_pem, ca_pem });
+    defer allocator.free(chain_pem);
+    const key_pem = try zlquic.mldsa_cert.encodePem(allocator, "ML-DSA PRIVATE KEY", &chain.leaf_key_seed);
+    defer allocator.free(key_pem);
+
+    var creds = try CertificateCredentials.loadFromPem(allocator, chain_pem, key_pem);
+    defer creds.deinit();
+    try std.testing.expect(creds.cert_entries != null);
+    try std.testing.expectEqualSlices(u8, chain.leaf_cert_der, creds.cert_der);
+
+    const entries = creds.cert_entries.?;
+    const leaf_len = (@as(usize, entries[0]) << 16) | (@as(usize, entries[1]) << 8) | entries[2];
+    try std.testing.expectEqual(chain.leaf_cert_der.len, leaf_len);
+    const ca_entry = 3 + leaf_len + 2;
+    const ca_len = (@as(usize, entries[ca_entry]) << 16) |
+        (@as(usize, entries[ca_entry + 1]) << 8) |
+        entries[ca_entry + 2];
+    try std.testing.expectEqual(chain.ca_cert_der.len, ca_len);
+}
+
+test "tls_cert: loads ML-DSA leaf + intermediate chain without root" {
+    const allocator = std.testing.allocator;
+    const hierarchy = try zlquic.mldsa_cert.generateHierarchy(
+        allocator,
+        [_]u8{0x63} ** 32,
+        [_]u8{0x64} ** 32,
+        [_]u8{0x65} ** 32,
+        "root-ca",
+        "intermediate-ca",
+        "localhost",
+        "260101000000Z",
+        "300101000000Z",
+    );
+    defer allocator.free(hierarchy.leaf_cert_der);
+    defer allocator.free(hierarchy.intermediate_cert_der);
+    defer allocator.free(hierarchy.root_cert_der);
+
+    const leaf_pem = try zlquic.mldsa_cert.encodePem(allocator, "CERTIFICATE", hierarchy.leaf_cert_der);
+    defer allocator.free(leaf_pem);
+    const intermediate_pem = try zlquic.mldsa_cert.encodePem(allocator, "CERTIFICATE", hierarchy.intermediate_cert_der);
+    defer allocator.free(intermediate_pem);
+    const chain_pem = try std.mem.concat(allocator, u8, &.{ leaf_pem, intermediate_pem });
+    defer allocator.free(chain_pem);
+    const key_pem = try zlquic.mldsa_cert.encodePem(allocator, "ML-DSA PRIVATE KEY", &hierarchy.leaf_key_seed);
+    defer allocator.free(key_pem);
+
+    var creds = try CertificateCredentials.loadFromPem(allocator, chain_pem, key_pem);
+    defer creds.deinit();
+    try std.testing.expect(creds.cert_entries != null);
+    try std.testing.expectEqualSlices(u8, hierarchy.leaf_cert_der, creds.cert_der);
 }

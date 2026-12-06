@@ -40,10 +40,12 @@
 
 ### 2. 实现层 (`impl`)
 - **`posix`**：基于 epoll 的零依赖 Linux 内核网络后端（支持 IPv4/IPv6 双栈）。
-- **`tls`**：纯 Zig TLS 1.3 **服务端**软引擎，结合 Custom Memory BIO 消除堆分配。如下能力边界是刻意保留的：
+- **`tls`**：纯 Zig TLS 1.3 软引擎（服务端 + TLS-over-TCP 客户端），结合 Custom Memory BIO 消除堆分配。如下能力边界是刻意保留的：
   - 支持 RFC 8446 握手（ServerHello / EncryptedExtensions / Certificate / CertificateVerify / Finished）与客户端 Finished 校验；
   - 0x1301/0x1303/0xCCA8 使用 SHA-256 KDF，**0x1302 (AES-256-GCM-SHA384) 全链路使用 SHA-384 KDF 与 48 字节 Finished**；国密套件 0x00C6（SM4-GCM）仅记录层落地；
-  - 不提供 TLS 客户端、会话票据缓存（PSK/0-RTT）与对端证书解析，`newClient` 显式返回 `error.TlsClientUnsupported`；
+  - 服务端证书凭据支持 ECDSA P-256 与 ML-DSA-65（`CertificateCredentials`），TLS 与 QUIC 两条 CertificateVerify 路径共用 `creds.sign()`；ML-DSA 路径校验自签/链式签名、公私钥匹配与 notBefore/notAfter，支持单张自签、叶+CA、叶+中间 CA+根 CA 链，可加载/发送/校验 OCSP staple（含 delegated responder）、CRL，以及 OCSPRequest 构建/校验；不支持真实/公共 CA 根、CT 与在线 OCSP 传输；
+  - TLS-over-TCP 客户端由 `impl.tls_client` 提供，并通过 `traits.tls.newClient` 暴露（阻塞式 `connect` 完成 TCP 连接与完整握手，基于全局单线程 Io）；复用 zlquic 的 ClientHello/证书校验与 zlcore 记录层，支持 DoT/DoH 与 `allow_mldsa` 策略；仍不支持 PSK/0-RTT 与会话票据缓存；
+  - 服务端不提供会话票据缓存（PSK/0-RTT），`getPeerCertificate` 恒 `null`；
   - `cert_file`/`key_file` 可通过 `TlsConfig` 注入；未配置时使用内置自签名 ECDSA P-256 证书（仅用于联调）。
 - **`tls` 前置条件**：服务端在收到并校验 Client Finished 之前处于 `wait_client_finished`，只允许 0.5-RTT 写出，不允许读取应用数据。
 - **`quic`**：为 `zlquic` 注入原生 `CryptoProvider`、`TransportProvider` 与 `TlsHandshakeProvider`。

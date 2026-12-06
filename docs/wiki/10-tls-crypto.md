@@ -14,7 +14,8 @@ TLS 1.3 服务端软引擎 + 国密 SM3/SM4/SM4-GCM + 后量子 ML-KEM-768，
 | [`src/impl/tls/sw_engine.zig`](../../src/impl/tls/sw_engine.zig) | TLS 1.3 **服务端**软引擎（落地 traits.tls 虚表） |
 | [`src/impl/tls/tls_handshake.zig`](../../src/impl/tls/tls_handshake.zig) | RFC 8446 握手状态机：ClientHello 解析、服务端飞行、Finished 校验 |
 | [`src/impl/tls/tls_record.zig`](../../src/impl/tls/tls_record.zig) | Record 层加解密（nonce 掩码、AAD、内层 content_type） |
-| [`src/impl/tls/tls_cert.zig`](../../src/impl/tls/tls_cert.zig) | PEM/DER 解析、内置自签 ECDSA P-256 证书 |
+| [`src/impl/tls/tls_cert.zig`](../../src/impl/tls/tls_cert.zig) | PEM/DER 解析、内置自签 ECDSA P-256 证书、ML-DSA-65 凭据 |
+| [`src/impl/tls/tls_tcp_client.zig`](../../src/impl/tls/tls_tcp_client.zig) | TLS 1.3 over TCP 客户端（复用 zlquic 握手，支持 ML-DSA 策略） |
 | [`src/impl/tls/sm_crypto.zig`](../../src/impl/tls/sm_crypto.zig) | 国密 SM3/SM4/SM4-GCM/SM3-HKDF 与 ML-KEM-768 辅助 |
 | [`src/impl/tls/custom_bio.zig`](../../src/impl/tls/custom_bio.zig) | 零拷贝内存 BIO |
 | [`src/impl/quic/quic_tls_handshake.zig`](../../src/impl/quic/quic_tls_handshake.zig) | QUIC 形态握手（裸握手消息） |
@@ -44,8 +45,12 @@ initial → (processClientHello + buildServerHelloResponseWithCreds 成功)
 逐条源码核实的契约：
 
 - **服务端飞行**：产出 ServerHello / EncryptedExtensions / Certificate /
-  CertificateVerify / Finished（RFC 8446 §4.4.1；CertificateVerify 为
-  ECDSA-P256 over 握手摘要）。
+  CertificateVerify / Finished（RFC 8446 §4.4.1；CertificateVerify 由
+  `CertificateCredentials` 选择 ECDSA P-256 或 ML-DSA-65 over 握手摘要）。
+- **ML-DSA 能力边界**：支持单张自签、自签 CA 链、叶+中间 CA+根 CA 链；
+  支持 OCSP staple 加载/发送/校验（含 delegated responder）、CRL 吊销校验与
+  OCSPRequest 构建/校验；真实/公共 CA 根、CT 与在线 OCSP 传输未实现；
+  `notBefore`/`notAfter` 已校验。
 - **Client Finished 强制校验**：飞行产出后进入 `wait_client_finished`，
   握手密钥快照存 `hs_keys`；校验通过前 `serverRead` 一律 `error.NotConnected`——
   **只允许 0.5-RTT 写出**（`serverWrite` 接受 `established` 或
@@ -58,9 +63,12 @@ initial → (processClientHello + buildServerHelloResponseWithCreds 成功)
   `error.MissingCertFile`/`error.MissingKeyFile`），加载失败即失败，**不静默回退**；
   两者都不配置才用内置自签 ECDSA P-256 证书（`tls_cert.DEFAULT_CERT_PEM`，
   CN=127.0.0.1，仅联调）。
-- **能力边界（刻意为之）**：`newClient` 恒 `error.TlsClientUnsupported`；
-  `getSession` 恒 `null`、`saveSession`/`clearSessions` 显式 no-op
-  （无 PSK 票据缓存、无 0-RTT）；不解析对端证书，`getPeerCertificate` 恒 `null`。
+- **客户端能力**：`traits.tls.newClient` 由 `impl.tls_client` 提供阻塞式客户端，
+  `connect(host, port, out)` 在内部完成 TCP 连接与完整 TLS 1.3 握手，返回 `completed`；
+  支持 `ca_file`、`verify_tls`、ALPN 与 `allow_mldsa`/`require_ocsp`/`crl_file` 证书策略；
+  OCSP 支持 issuer 直签与 delegated responder。仍不支持 PSK/0-RTT、
+  会话票据缓存和 mTLS；`getSession` 恒 `null`、`saveSession`/`clearSessions` 显式 no-op。
+  服务端不解析对端证书，`getPeerCertificate` 恒 `null`。
 - **连接对象生命周期**：`SoftwareTls.server_pool` 跟踪；`close()` 后须
   `releaseServer()` 回收——密钥材料（`NegotiatedKeys`/`HandshakeKeys`）先整体
   清零再销毁；nonce/seq 状态不可安全复用，对象销毁不复用。
@@ -138,7 +146,10 @@ rx/tx 序列号）；`toAbiCryptoInfo(direction)` 转换为 zlstack-abi 的
 - 密钥标签用 QUIC 规范：`"quic key"` / `"quic iv"` / `"quic hp"`（含 hp 密钥）；
 - Finished 校验错误面：`FinishedTooShort`/`NotFinishedMsg`/`FinishedBadLength`/
   `ClientVerifyDataMismatch`；非 ClientHello 入口返回 `error.NotClientHello`；
-- 作为 `zlquic.TlsHandshakeProvider` 虚表在引擎初始化时注入（[11 页](11-protocols-quic.md)）。
+- 作为 `zlquic.TlsHandshakeProvider` 虚表在引擎初始化时注入（[11 页](11-protocols-quic.md)）；
+- [`tls_tcp_client.zig`](../../src/impl/tls/tls_tcp_client.zig) 反向复用
+  `zlquic.client_tls` 的 ClientHello/ServerHello/证书校验与 KDF 状态，外接
+  `tls_record` 记录层，形成不依赖 OpenSSL 的 TLS-over-TCP 客户端。
 
 ## 10. 测试入口
 
@@ -146,6 +157,8 @@ rx/tx 序列号）；`toAbiCryptoInfo(direction)` 转换为 zlstack-abi 的
 |------|--------|
 | [`src/impl/tls/tls_test.zig`](../../src/impl/tls/tls_test.zig) | 软引擎端到端：握手飞行、Finished 校验、0.5-RTT 写限制、加解密回环 |
 | `tls_handshake.zig` / `tls_record.zig` 内嵌 | 握手消息构造解析、Record nonce/AAD/边界错误单测 |
+| `tls_tcp_client.zig`（编译） | 由 `zig build test` 编译；DoT/DoH 与 ML-DSA 端到端验收在 zldns `zig build e2e` |
+| `sw_engine.zig` / `tls_test.zig` 内嵌 | `newClient` 装配、空 host 拒绝、literal/localhost 解析 |
 | `sm_crypto.zig` 内嵌 | SM3/SM4/SM4-GCM 标准向量、ML-KEM 封装解封装回环 |
 
 ```bash

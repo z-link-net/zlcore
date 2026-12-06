@@ -20,6 +20,10 @@ pub fn GenericGlobalState(comptime WorkerType: type) type;
 `pipeline_steps`、`app_send_attempts/wouldblock`、
 `response_complete/single_send/partial_send`、`close_completion_closed` 等。
 
+`timeout_scan_*` 5 个计数器由 `recordTimeoutScan(scanned, closed, elapsed_ns)` 在自旋锁 +
+奇偶序号保护下成组更新；`timeoutSnapshot()` 读取时做 seqlock 校验（前后序号一致才接受），
+16 次重试后返回 best-effort 快照并累加 `timeout_snapshot_fallbacks`。
+
 ## 3. cache_align — 缓存行对齐包装
 
 ```zig

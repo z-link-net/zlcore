@@ -14,10 +14,13 @@ const zabi = @import("zlstack_abi");
 const sm = @import("sm_crypto.zig");
 const tls_record = @import("tls_record.zig");
 const tls_handshake = @import("tls_handshake.zig");
+const tls_tcp_client = @import("tls_tcp_client.zig");
 const secure_random = @import("../../utils/secure_random.zig");
 
 /// 与 tls_handshake 的加密飞行上限对齐：ML-DSA-65 单证书飞行超过 4 KiB。
-const MAX_SERVER_FLIGHT: usize = 16384;
+const MAX_SERVER_FLIGHT: usize = 32768;
+/// 客户端 TLS 记录的流式读写缓冲。
+const CLIENT_IO_BUFFER: usize = 16 * 1024 + 2048;
 
 /// 握手状态机
 pub const HandshakeState = enum {
@@ -85,6 +88,8 @@ pub const SoftwareServerConn = struct {
     hs_keys: ?tls_handshake.HandshakeKeys = null,
     /// 证书凭据（由 SoftwareTls 从 TlsConfig.cert_file/key_file 加载）；null 时用内置自签名证书
     creds: ?*const tls_handshake.CertificateCredentials = null,
+    /// 编码后的 CertificateEntry 链；null 时只发送 creds.cert_der 单证书
+    cert_entries: ?[]const u8 = null,
     /// 握手开始时间戳（ns），用于超时检测；0 表示尚未启动握手
     handshake_start_ns: u64 = 0,
     /// 握手产生的最新服务端飞行响应字节数
@@ -174,7 +179,7 @@ pub const SoftwareServerConn = struct {
                         fallback_creds = try tls_handshake.getDefaultCredentials();
                         break :blk &fallback_creds.?;
                     };
-                    const resp_len = try tls_handshake.buildServerHelloResponseWithCreds(&hs_keys, creds_ptr, &temp_resp);
+                    const resp_len = try tls_handshake.buildServerHelloResponseWithChain(&hs_keys, creds_ptr, self.cert_entries, &temp_resp);
                     if (out.len < resp_len) {
                         return traits.HandshakeResult{ .need_write = resp_len };
                     }
@@ -412,6 +417,130 @@ pub const SoftwareServerConn = struct {
     }
 };
 
+fn resolveClientHost(io: std.Io, host: []const u8, port: u16) !std.Io.net.IpAddress {
+    if (std.Io.net.IpAddress.parse(host, port)) |address| return address else |_| {}
+    const host_name = std.Io.net.HostName.init(host) catch return error.UnknownHostName;
+    var results: [16]std.Io.net.HostName.LookupResult = undefined;
+    var queue = std.Io.Queue(std.Io.net.HostName.LookupResult).init(&results);
+    try host_name.lookup(io, &queue, .{ .port = port });
+    while (queue.getOne(io)) |result| {
+        switch (result) {
+            .address => |address| return address,
+            .canonical_name => {},
+        }
+    } else |_| {}
+    return error.UnknownHostName;
+}
+
+/// 基于 impl.tls_client 的阻塞式 TLS-over-TCP 客户端。
+const SoftwareClientConn = struct {
+    allocator: std.mem.Allocator,
+    config: traits.TlsConfig,
+    stream: std.Io.net.Stream = undefined,
+    read_buf: [CLIENT_IO_BUFFER]u8 = undefined,
+    write_buf: [CLIENT_IO_BUFFER]u8 = undefined,
+    reader: std.Io.net.Stream.Reader = undefined,
+    writer: std.Io.net.Stream.Writer = undefined,
+    client: *tls_tcp_client.Client = undefined,
+    connected: bool = false,
+
+    fn interface(self: *SoftwareClientConn) traits.TlsClient {
+        return .{ .ptr = self, .vtable = &client_vtable };
+    }
+
+    const client_vtable = traits.TlsClient.ClientVTable{
+        .connect = clientConnect,
+        .read = clientRead,
+        .write = clientWrite,
+        .close = clientClose,
+        .getPeerCertificate = clientGetPeerCert,
+        .getNegotiatedCipherSuite = clientGetCipherSuite,
+        .getSession = clientGetSession,
+    };
+
+    fn clientConnect(ctx: *anyopaque, host: []const u8, port: u16, out: []u8) anyerror!traits.HandshakeResult {
+        _ = out;
+        const self: *SoftwareClientConn = @ptrCast(@alignCast(ctx));
+        if (self.connected) return .completed;
+        if (host.len == 0 or host.len > 253) return error.InvalidPeerName;
+
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const address = try resolveClientHost(io, host, port);
+        self.stream = address.connect(io, .{ .mode = .stream }) catch return error.ConnectFailed;
+        errdefer self.stream.close(io);
+        self.reader = self.stream.reader(io, &self.read_buf);
+        self.writer = self.stream.writer(io, &self.write_buf);
+
+        const client = try self.allocator.create(tls_tcp_client.Client);
+        errdefer self.allocator.destroy(client);
+        const cfg = self.config;
+        const alpn: ?[]const u8 = if (cfg.alpn_protocols) |protocols|
+            if (protocols.len > 0) protocols[0] else null
+        else
+            null;
+        try client.init(io, &self.reader.interface, &self.writer.interface, self.allocator, .{
+            .server_name = host,
+            .alpn = alpn,
+            .ca_file = cfg.ca_file,
+            .min_rsa_bits = cfg.min_rsa_bits,
+            .allow_rsa = cfg.allow_rsa,
+            .allow_ecdsa = cfg.allow_ecdsa,
+            .allow_ed25519 = cfg.allow_ed25519,
+            .allow_mldsa = cfg.allow_mldsa,
+            .require_ocsp = cfg.require_ocsp,
+            .crl_file = cfg.crl_file,
+            .verify_tls = cfg.verify_tls,
+        });
+        try client.handshake();
+        self.client = client;
+        self.connected = true;
+        return .completed;
+    }
+
+    fn clientRead(ctx: *anyopaque, out: []u8) anyerror!usize {
+        const self: *SoftwareClientConn = @ptrCast(@alignCast(ctx));
+        if (!self.connected) return error.NotConnected;
+        return self.client.readSliceShort(out) catch |err| switch (err) {
+            error.EndOfStream => 0,
+            else => return err,
+        };
+    }
+
+    fn clientWrite(ctx: *anyopaque, data: []const u8) anyerror!usize {
+        const self: *SoftwareClientConn = @ptrCast(@alignCast(ctx));
+        if (!self.connected) return error.NotConnected;
+        try self.client.writeAll(data);
+        return data.len;
+    }
+
+    fn clientClose(ctx: *anyopaque) void {
+        const self: *SoftwareClientConn = @ptrCast(@alignCast(ctx));
+        if (self.connected) {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            self.stream.close(io);
+            @memset(@as([*]u8, @ptrCast(self.client))[0..@sizeOf(tls_tcp_client.Client)], 0);
+            self.allocator.destroy(self.client);
+            self.connected = false;
+        }
+        self.allocator.destroy(self);
+    }
+
+    fn clientGetPeerCert(ctx: *anyopaque) ?traits.Certificate {
+        _ = ctx;
+        return null;
+    }
+
+    fn clientGetCipherSuite(ctx: *anyopaque) traits.CipherSuite {
+        _ = ctx;
+        return .tls_aes_128_gcm_sha256;
+    }
+
+    fn clientGetSession(ctx: *anyopaque) ?*traits.TlsSession {
+        _ = ctx;
+        return null;
+    }
+};
+
 /// 软件零拷贝 TLS 引擎实体
 pub const SoftwareTls = struct {
     allocator: std.mem.Allocator,
@@ -512,16 +641,22 @@ pub const SoftwareTls = struct {
 
         const conn = try self.allocator.create(SoftwareServerConn);
         conn.* = SoftwareServerConn.init(self.allocator, cipher);
-        if (self.creds) |*c| conn.creds = c;
+        if (self.creds) |*c| {
+            conn.creds = c;
+            conn.cert_entries = c.cert_entries;
+        }
         try self.server_pool.append(self.allocator, conn);
         return conn.interface();
     }
 
-    /// 能力边界：本引擎只实现服务端 TLS 1.3，不提供客户端与 PSK/会话恢复。
-    /// 契约中的客户端与会话缓存入口保持显式不支持，避免上层误以为可用。
+    /// 客户端由 impl.tls_client 提供，阻塞式且非线程安全；connect 会完成
+    /// TCP 连接与完整 TLS 1.3 握手，返回 completed 后即可 read/write。
     fn tlsNewClient(ctx: *anyopaque) anyerror!traits.TlsClient {
-        _ = ctx;
-        return error.TlsClientUnsupported;
+        const self: *SoftwareTls = @ptrCast(@alignCast(ctx));
+        const config = self.config orelse return error.TlsConfigRequired;
+        const conn = try self.allocator.create(SoftwareClientConn);
+        conn.* = .{ .allocator = self.allocator, .config = config };
+        return conn.interface();
     }
 
     /// 能力边界：未实现会话票据缓存（无 PSK/0-RTT），恒无命中。
@@ -823,4 +958,14 @@ test "sw_engine: software tls engine requires and verifies client finished befor
     }
     try testing.expectEqual(HandshakeState.wait_client_finished, conn2.state);
     _ = hk2;
+}
+
+test "sw_engine: resolveClientHost handles literal, localhost and empty host" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const literal = try resolveClientHost(io, "127.0.0.1", 443);
+    try std.testing.expect(std.meta.activeTag(literal) == .ip4);
+    const local = try resolveClientHost(io, "localhost", 443);
+    const local_tag = std.meta.activeTag(local);
+    try std.testing.expect(local_tag == .ip4 or local_tag == .ip6);
+    try std.testing.expectError(error.UnknownHostName, resolveClientHost(io, "", 443));
 }
