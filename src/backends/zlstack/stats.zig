@@ -63,6 +63,12 @@ pub const SocketStageSnapshot = struct {
     tx_truncated: u64,
     /// 单条 send 因 SHM buffer 容量不足只写入前缀的次数（正常流控，非错误）。
     tx_partial_writes: u64,
+    /// accept 命中层：AppControlShm 控制环。
+    accept_from_control_ring: u64,
+    /// accept 命中层：旧版 SHM accept ring。
+    accept_from_shm_ring: u64,
+    /// accept 命中层：UDS 批量命令。
+    accept_from_uds: u64,
     /// pending RX 错误标记与计数失配（计数已为 0 仍被递减）的次数。
     pending_rx_mismatch: u64,
     ipc_send_calls: u64,
@@ -106,6 +112,9 @@ pub var g_ipc_close_max_ns: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var g_ipc_close_lost: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var g_tx_truncated: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var g_tx_partial_writes: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var g_accept_from_control_ring: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var g_accept_from_shm_ring: std.atomic.Value(u64) = .{ .raw = 0 };
+pub var g_accept_from_uds: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var g_pending_rx_mismatch: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var g_ipc_session_lost: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var g_worker_unregister_calls: std.atomic.Value(u64) = .{ .raw = 0 };
@@ -172,6 +181,9 @@ pub fn getSocketStageSnapshot() SocketStageSnapshot {
         .ipc_close_lost = g_ipc_close_lost.load(.monotonic),
         .tx_truncated = g_tx_truncated.load(.monotonic),
         .tx_partial_writes = g_tx_partial_writes.load(.monotonic),
+        .accept_from_control_ring = g_accept_from_control_ring.load(.monotonic),
+        .accept_from_shm_ring = g_accept_from_shm_ring.load(.monotonic),
+        .accept_from_uds = g_accept_from_uds.load(.monotonic),
         .pending_rx_mismatch = g_pending_rx_mismatch.load(.monotonic),
         .ipc_send_calls = ipc_send_calls.load(.monotonic),
         .ipc_tx_push_ok = ipc_tx_push_ok.load(.monotonic),

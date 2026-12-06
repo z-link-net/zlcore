@@ -4,6 +4,7 @@ const std = @import("std");
 const zabi = @import("zlstack_abi");
 const ipc = @import("ipc.zig");
 const shm = @import("shm.zig");
+const stats = @import("stats.zig");
 const runtime = @import("runtime.zig");
 const conn = @import("conn.zig");
 const worker_epoll = @import("worker_epoll.zig");
@@ -279,6 +280,7 @@ fn acceptBatchImplIn(zlctx: *ZlstackContext, listener_id: u64, max_count: usize,
                 }
             }
             if (installed > 0) {
+                _ = stats.g_accept_from_control_ring.fetchAdd(installed, .monotonic);
                 runtime.recordAcceptActivityIn(zlctx.runtime_ctx);
                 return installed;
             }
@@ -299,6 +301,7 @@ fn acceptBatchImplIn(zlctx: *ZlstackContext, listener_id: u64, max_count: usize,
                 }
             }
             if (installed > 0) {
+                _ = stats.g_accept_from_shm_ring.fetchAdd(installed, .monotonic);
                 runtime.recordAcceptActivityIn(zlctx.runtime_ctx);
                 return installed;
             }
@@ -394,7 +397,10 @@ fn acceptBatchImplIn(zlctx: *ZlstackContext, listener_id: u64, max_count: usize,
             pending_rx.replayPendingRxForConnIn(zlctx.pending_rx_ctx, conn_id);
         }
     }
-    if (count > 0) runtime.recordAcceptActivityIn(zlctx.runtime_ctx);
+    if (count > 0) {
+        _ = stats.g_accept_from_uds.fetchAdd(count, .monotonic);
+        runtime.recordAcceptActivityIn(zlctx.runtime_ctx);
+    }
     return count;
 }
 

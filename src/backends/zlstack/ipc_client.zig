@@ -91,12 +91,20 @@ const WorkerConfig = socket_traits.WorkerConfig;
 /// 默认沿用历史约定 /var/run/zlstack.sock。
 fn ipcSocketPath() []const u8 {
     // 空串视为未设置，回退历史默认路径：避免 getenv 返回 "" 时拼出空 socket 路径直接连接失败。
-    if (std.c.getenv("ZLSTACK_IPC_PATH")) |ptr| {
+    if (std.c.getenv(zabi.contract.paths.env_app_ipc)) |ptr| {
         const span = std.mem.span(ptr);
         if (span.len != 0) return span;
     }
-    return "/var/run/zlstack.sock";
+    return defaultIpcPath();
 }
+
+/// Canonical default App IPC path from the contract manifest.
+pub fn defaultIpcPath() []const u8 {
+    return zabi.contract.paths.app_ipc;
+}
+
+/// Environment variable name that overrides the App IPC path.
+pub const ipc_path_env = zabi.contract.paths.env_app_ipc;
 const ShmDescriptor = zabi.ipc.ShmDescriptor;
 
 const IpcMsgType = zabi.ipc.IpcMsgType;

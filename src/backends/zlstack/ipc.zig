@@ -451,7 +451,7 @@ pub fn recvIpcRecordNonBlocking(fd: i32) !?IpcRecord {
         .reserved = raw[5],
         .len = std.mem.readInt(u16, raw[6..8], .little),
     };
-    if (record.header.magic != 0x5A4C5354 or record.header.reserved != 0) return error.InvalidHeader;
+    if (record.header.magic != zabi.contract.magic.ipc or record.header.reserved != 0) return error.InvalidHeader;
     record.payload_len = total_len - ipc_header_len;
     if (record.header.len != record.payload_len or total_len != ipc_header_len + record.header.len) return error.InvalidHeader;
     @memcpy(record.payload[0..record.payload_len], raw[ipc_header_len..total_len]);

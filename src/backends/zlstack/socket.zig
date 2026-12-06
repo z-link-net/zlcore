@@ -32,6 +32,7 @@ pub const StageStats = stats.StageStats;
 pub const SocketStageSnapshot = stats.SocketStageSnapshot;
 pub const globalStageStats = stats.globalStageStats;
 pub const getXdpDebugInfo = stats.getXdpDebugInfo;
+pub const getSocketStageSnapshot = stats.getSocketStageSnapshot;
 
 // @deprecated direct in-process 传输已停用：历史实现 accept 恒 WouldBlock、UDP 全 stub，
 // 且从未被真实执行路径使用。需要兼容时用 zlcore.impl.direct_socket

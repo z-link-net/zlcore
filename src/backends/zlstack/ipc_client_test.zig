@@ -578,4 +578,6 @@ test "ipc client: ownership requires both prepare and activate capabilities" {
     try std.testing.expectError(error.UnsupportedUdpOwnershipProtocol, ipc_client.requireUdpOwnershipCapabilities(prepare_only));
     try std.testing.expectError(error.UnsupportedUdpOwnershipProtocol, ipc_client.requireUdpOwnershipCapabilities(activate_only));
     try ipc_client.requireUdpOwnershipCapabilities(ownership_caps);
+    // Forward compatibility: unknown capability bits are ignored.
+    try ipc_client.requireUdpOwnershipCapabilities(ownership_caps | (@as(u64, 1) << 40));
 }
