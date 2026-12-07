@@ -328,8 +328,8 @@ pub fn driveOnceIn(zlctx: *ZlstackContext) !usize {
         pending_rx.cleanupPendingRxIn(&zlctx.pending_rx_ctx);
     }
     if (runtime.isReadyIn(zlctx.runtime_ctx)) return 0;
-    if (ffi.__zlstack_runtime_ready()) {
-        return ffi.zlstack_drive_once();
+    if (ffi.runtimeReady()) {
+        return ffi.driveOnce();
     }
     return 0;
 }
@@ -341,8 +341,8 @@ pub fn driveOnce() !usize {
 pub fn driveAndPublishIn(zlctx: *ZlstackContext) !usize {
     zlctx.close_queue_ctx.flush();
     if (runtime.isReadyIn(zlctx.runtime_ctx)) return 0;
-    if (ffi.__zlstack_runtime_ready()) {
-        return ffi.zlstack_drive_once();
+    if (ffi.runtimeReady()) {
+        return ffi.driveOnce();
     }
     return 0;
 }
@@ -355,8 +355,8 @@ pub fn driveAndPublishOnIn(zlctx: *ZlstackContext, worker_id: u16) !usize {
     _ = worker_id;
     zlctx.close_queue_ctx.flush();
     if (runtime.isReadyIn(zlctx.runtime_ctx)) return 0;
-    if (ffi.__zlstack_runtime_ready()) {
-        return ffi.zlstack_drive_once();
+    if (ffi.runtimeReady()) {
+        return ffi.driveOnce();
     }
     return 0;
 }
@@ -372,8 +372,8 @@ pub fn reapOnIn(zlctx: *ZlstackContext, worker_id: u16) ?SocketEvent {
     // 在现代 IPC 模式下，事件全部由 SHM RX ring 和 UDS 控制面推送至本地队列；
     // 快速短路，消除热路径上穿透旧 direct in-process 轮询的冗余 FFI 与状态探测。
     if (runtime.isReadyIn(zlctx.runtime_ctx)) return null;
-    if (!ffi.__zlstack_runtime_ready()) return null;
-    const c_ev = ffi.zlstack_reap_on(worker_id);
+    if (!ffi.runtimeReady()) return null;
+    const c_ev = ffi.reapOn(worker_id);
     if (c_ev.conn_id == 0 and c_ev.listener_id == 0) return null;
     const handle = if (c_ev.conn_id != 0) c_ev.conn_id else c_ev.listener_id;
     if (conn.isIpcOwnedIn(zlctx.conn_ctx, handle)) return null;
@@ -396,7 +396,7 @@ pub fn reapOnBatchIn(zlctx: *ZlstackContext, worker_id: u16, out: []SocketEvent)
         const posix = @import("../../impl/posix/socket.zig");
         count += posix.reapOnBatch(worker_id, out[count..]);
     }
-    if (count == out.len or runtime.isReadyIn(zlctx.runtime_ctx) or !ffi.__zlstack_runtime_ready()) return count;
+    if (count == out.len or runtime.isReadyIn(zlctx.runtime_ctx) or !ffi.runtimeReady()) return count;
     return reapOnBatchFfiFallback(worker_id, out, count);
 }
 
@@ -407,7 +407,7 @@ pub fn reapOnBatch(worker_id: u16, out: []SocketEvent) usize {
 fn reapOnBatchFfiFallback(worker_id: u16, out: []SocketEvent, count_in: usize) usize {
     var count = count_in;
     var c_scratch: [64]ffi.C_SocketEvent = undefined;
-    const c_count = ffi.zlstack_reap_on_batch(worker_id, &c_scratch, @min(out.len, c_scratch.len));
+    const c_count = ffi.reapOnBatch(worker_id, &c_scratch, @min(out.len, c_scratch.len));
     for (c_scratch[0..c_count]) |c_ev| {
         if (count == out.len) break;
         const handle = if (c_ev.conn_id != 0) c_ev.conn_id else c_ev.listener_id;

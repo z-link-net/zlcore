@@ -408,7 +408,11 @@ fn allZeros(data: []const u8) bool {
     return true;
 }
 
-fn extractKeyShare(keys: *HandshakeKeys, extensions: []const u8) void {
+pub fn extractKeyShare(keys: *HandshakeKeys, extensions: []const u8) void {
+    var saw_x25519 = false;
+    var saw_hybrid = false;
+    var hybrid_group: u16 = 0x11ec;
+    var x25519_pub: [32]u8 = undefined;
     var pos: usize = 0;
     while (pos + 4 <= extensions.len) {
         const ext_type = std.mem.readInt(u16, extensions[pos..][0..2], .big);
@@ -431,16 +435,13 @@ fn extractKeyShare(keys: *HandshakeKeys, extensions: []const u8) void {
                 ks_pos += 4;
                 if (ks_pos + key_len > ext_data.len) break;
                 if ((group == 0x11ec or group == 0x6399) and key_len == sm.MlKem768.public_key_length + 32) {
-                    // 后量子 X25519MLKEM768 混合密钥交换 (1184 bytes ML-KEM PK + 32 bytes X25519 PK)
-                    keys.is_pqc_hybrid = true;
-                    keys.negotiated_group = group;
+                    saw_hybrid = true;
+                    hybrid_group = group;
                     @memcpy(&keys.client_mlkem_pubkey, ext_data[ks_pos .. ks_pos + sm.MlKem768.public_key_length]);
                     @memcpy(&keys.client_x25519_pubkey, ext_data[ks_pos + sm.MlKem768.public_key_length .. ks_pos + sm.MlKem768.public_key_length + 32]);
                 } else if (group == 0x001d and key_len == 32) { // x25519
-                    if (!keys.is_pqc_hybrid) {
-                        @memcpy(&keys.client_x25519_pubkey, ext_data[ks_pos .. ks_pos + 32]);
-                        keys.negotiated_group = 0x001d;
-                    }
+                    saw_x25519 = true;
+                    @memcpy(&x25519_pub, ext_data[ks_pos .. ks_pos + 32]);
                 }
                 ks_pos += key_len;
             }
@@ -509,8 +510,17 @@ fn extractKeyShare(keys: *HandshakeKeys, extensions: []const u8) void {
         }
         pos += ext_len;
     }
+    // 标准客户端同时提供混合组与 X25519；仅在显式选择 MLKEM 套件时走混合路径。
+    if (saw_x25519 and keys.cipher_suite != .mlkem768_x25519_sha256) {
+        @memcpy(&keys.client_x25519_pubkey, &x25519_pub);
+        @memset(&keys.client_mlkem_pubkey, 0);
+        keys.is_pqc_hybrid = false;
+        keys.negotiated_group = 0x001d;
+    } else if (saw_hybrid) {
+        keys.is_pqc_hybrid = true;
+        keys.negotiated_group = hybrid_group;
+    }
 }
-
 /// 构建完整的 TLS 1.3 服务端握手响应飞行 (ServerHello + ChangeCipherSpec + Encrypted Handshake Flight)
 /// 严格对齐 RFC 8446 规范：包含 EncryptedExtensions, Certificate, CertificateVerify, Finished
 pub fn buildServerHelloResponse(keys: *HandshakeKeys, out: []u8) !usize {

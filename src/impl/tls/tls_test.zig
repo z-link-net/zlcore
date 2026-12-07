@@ -7,6 +7,8 @@ const traits = @import("../../traits/tls.zig");
 const custom_bio = @import("custom_bio.zig");
 const sw_engine = @import("sw_engine.zig");
 const zabi = @import("zlstack_abi");
+const tls_handshake = @import("tls_handshake.zig");
+const sm = @import("sm_crypto.zig");
 
 test "tls: custom memory bio end-to-end flow" { // 模拟网卡进来的 32 字节数据
     const raw_pkt = "TLS13_RECORD_DATA_1234567890ABC";
@@ -62,7 +64,7 @@ test "tls: software tls engine to abi hardware offload handshake bridge" { // �
 }
 
 test "tls: tls 1.3 full rfc8446 server handshake and encrypted data flow" {
-    const tls_handshake = @import("tls_handshake.zig");
+    // tls_handshake is imported at file scope.
     const tls_record = @import("tls_record.zig");
     const crypto = std.crypto;
     const Sha256 = crypto.hash.sha2.Sha256;
@@ -487,4 +489,52 @@ test "tls: software tls newClient wires impl client and rejects empty host" {
     try testing.expectEqual(traits.CipherSuite.tls_aes_128_gcm_sha256, client.getNegotiatedCipherSuite());
     var out: [64]u8 = undefined;
     try testing.expectError(error.InvalidPeerName, client.connect("", 443, &out));
+}
+
+test "tls_handshake: extractKeyShare prefers X25519 for AES suites but honors MLKEM suite" {
+    const mlkem_len = sm.MlKem768.public_key_length;
+    const hybrid_key_len = mlkem_len + 32;
+
+    var ext: [2048]u8 = undefined;
+    var p: usize = 0;
+    std.mem.writeInt(u16, ext[p..][0..2], 0x0033, .big); // key_share
+    p += 2;
+    const ext_len_pos = p;
+    p += 2;
+    const ext_start = p;
+
+    const shares_len_pos = p;
+    p += 2;
+    // hybrid share first
+    std.mem.writeInt(u16, ext[p..][0..2], 0x11ec, .big);
+    p += 2;
+    std.mem.writeInt(u16, ext[p..][0..2], hybrid_key_len, .big);
+    p += 2;
+    @memset(ext[p .. p + mlkem_len], 0xAA);
+    p += mlkem_len;
+    @memset(ext[p .. p + 32], 0xBB);
+    p += 32;
+    // standalone X25519 share second
+    std.mem.writeInt(u16, ext[p..][0..2], 0x001d, .big);
+    p += 2;
+    std.mem.writeInt(u16, ext[p..][0..2], 32, .big);
+    p += 2;
+    @memset(ext[p .. p + 32], 0xCC);
+    p += 32;
+
+    std.mem.writeInt(u16, ext[shares_len_pos..][0..2], @intCast(p - ext_start - 2), .big);
+    std.mem.writeInt(u16, ext[ext_len_pos..][0..2], @intCast(p - ext_start), .big);
+
+    var keys: tls_handshake.HandshakeKeys = .{ .cipher_suite = .aes_128_gcm_sha256 };
+    tls_handshake.extractKeyShare(&keys, ext[0..p]);
+    try testing.expect(!keys.is_pqc_hybrid);
+    try testing.expectEqual(@as(u16, 0x001d), keys.negotiated_group);
+    for (keys.client_x25519_pubkey) |b| try testing.expectEqual(@as(u8, 0xCC), b);
+    for (keys.client_mlkem_pubkey) |b| try testing.expectEqual(@as(u8, 0), b);
+
+    var pq_keys: tls_handshake.HandshakeKeys = .{ .cipher_suite = .mlkem768_x25519_sha256 };
+    tls_handshake.extractKeyShare(&pq_keys, ext[0..p]);
+    try testing.expect(pq_keys.is_pqc_hybrid);
+    try testing.expectEqual(@as(u16, 0x11ec), pq_keys.negotiated_group);
+    try testing.expectEqual(@as(u8, 0xAA), pq_keys.client_mlkem_pubkey[0]);
 }

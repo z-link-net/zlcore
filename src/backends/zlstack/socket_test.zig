@@ -2,22 +2,6 @@ const std = @import("std");
 const socket = @import("socket.zig");
 const zabi = @import("zlstack_abi");
 
-const CSocketEvent = extern struct {
-    typ: zabi.EventType,
-    conn_id: u64,
-    listener_id: u64,
-    data_ptr: ?*const u8,
-    data_len: u64,
-};
-
-pub export fn __zlstack_runtime_ready() bool {
-    return false;
-}
-
-pub export fn zlstack_reap_on(_: u16) CSocketEvent {
-    return .{ .typ = .recv_ready, .conn_id = 0, .listener_id = 0, .data_ptr = null, .data_len = 0 };
-}
-
 test "socket: bound listener local cache failures compensate the daemon bind" {
     const testing = std.testing;
     const FakeOps = struct {
