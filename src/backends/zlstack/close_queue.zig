@@ -1,3 +1,4 @@
+//! 连接关闭队列，向 daemon 投递关闭请求并处理生命周期。
 const std = @import("std");
 const zabi = @import("zlstack_abi");
 const Mutex = @import("../../utils/mutex.zig").Mutex;
@@ -14,8 +15,8 @@ pub const CloseQueueContext = struct {
     pending_closes_mutex: Mutex = .{},
     pending_closes: std.ArrayList(u64) = std.ArrayList(u64).empty,
     pending_close_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
-    /// Dependency handles: an isolated close queue can point at its own
-    /// SHM/IPC contexts instead of the process-wide defaults.
+    /// 依赖句柄：隔离的关闭队列可指向自身的
+    /// SHM/IPC 上下文，而非进程级默认值。
     shm_ctx: *shm.ShmContext = &shm.default_context,
     ipc_ctx: *ipc.IpcContext = &ipc.default_ipc,
 
@@ -118,9 +119,9 @@ pub const CloseQueueContext = struct {
         self.pending_closes_mutex.lock();
         const appended = blk: {
             self.pending_closes.append(std.heap.c_allocator, conn_id) catch break :blk false;
-            // Publish the count before releasing the same lock used by the
-            // consumer. Otherwise a concurrent flush can drain the item and reset
-            // the count before this producer increments it, leaving a phantom.
+            // 发布计数后再释放消费者使用的同一把锁。
+            // 否则并发 flush 可能取走该条目并在本生产者
+            // 递增前重置计数，从而留下幻影。
             _ = self.pending_close_count.fetchAdd(1, .release);
             break :blk true;
         };
@@ -205,11 +206,13 @@ test "close_queue: enqueuePendingClose keeps count and queue length in sync" { /
     default_close_queue.pending_close_count.store(before, .release);
 }
 
-// ==== P1-4 盲区确定性单测（2026-10-27 第二轮评估）====
+// ============================================================================
+// P1-4 盲区确定性单测（2026-10-27 第二轮评估）
+// ============================================================================
 
 test "close_queue: flushPendingCloses drains the queue and clears count when every transport is dead" {
     const testing = std.testing;
-    // Isolated contexts: no control shm, no legacy close ring, dead UDS fd.
+    // 隔离上下文：无控制共享内存、无旧版关闭环、UDS fd 已失效。
     var shm_ctx: shm.ShmContext = .{};
     var ipc_ctx = ipc.IpcContext{ .uds_fd = -1 };
     var queue = CloseQueueContext{ .shm_ctx = &shm_ctx, .ipc_ctx = &ipc_ctx };

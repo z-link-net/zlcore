@@ -1,4 +1,4 @@
-// zlcore/src/impl/tls/tls_test.zig
+//! 软件零拷贝 TLS 引擎与 Custom Memory BIO 综合集成测试。
 // 阶段三：软件零拷贝 TLS 引擎与 Custom Memory BIO 综合集成测试
 
 const std = @import("std");
@@ -64,7 +64,7 @@ test "tls: software tls engine to abi hardware offload handshake bridge" { // �
 }
 
 test "tls: tls 1.3 full rfc8446 server handshake and encrypted data flow" {
-    // tls_handshake is imported at file scope.
+    // tls_handshake 在文件作用域导入。
     const tls_record = @import("tls_record.zig");
     const crypto = std.crypto;
     const Sha256 = crypto.hash.sha2.Sha256;
@@ -99,7 +99,7 @@ test "tls: tls 1.3 full rfc8446 server handshake and encrypted data flow" {
     @memset(ch_buf[ch_p .. ch_p + 32], 0x88);
     ch_p += 32;
 
-    // Cipher suites: TLS_AES_128_GCM_SHA256
+    // 密码套件：TLS_AES_128_GCM_SHA256
     std.mem.writeInt(u16, ch_buf[ch_p..][0..2], 2, .big);
     ch_p += 2;
     std.mem.writeInt(u16, ch_buf[ch_p..][0..2], 0x1301, .big);
@@ -110,7 +110,7 @@ test "tls: tls 1.3 full rfc8446 server handshake and encrypted data flow" {
     ch_buf[ch_p] = 0;
     ch_p += 1;
 
-    // Extensions
+    // 扩展
     const ext_len_pos = ch_p;
     ch_p += 2;
     const ext_start = ch_p;
@@ -165,11 +165,11 @@ test "tls: tls 1.3 full rfc8446 server handshake and encrypted data flow" {
     const sh_len = std.mem.readInt(u16, server_flight[3..5], .big);
     var cursor: usize = 5 + sh_len;
 
-    // ChangeCipherSpec (0x14)
+    // ChangeCipherSpec（0x14）
     try testing.expectEqual(@as(u8, 0x14), server_flight[cursor]);
     cursor += 6;
 
-    // Encrypted Extensions + Cert + CV + Finished (0x17)
+    // 加密扩展 + Cert + CV + Finished（0x17）
     try testing.expectEqual(@as(u8, 0x17), server_flight[cursor]);
     const enc_hs_len = std.mem.readInt(u16, server_flight[cursor + 3 ..][0..2], .big);
     const enc_aad = server_flight[cursor .. cursor + 5];
@@ -505,7 +505,7 @@ test "tls_handshake: extractKeyShare prefers X25519 for AES suites but honors ML
 
     const shares_len_pos = p;
     p += 2;
-    // hybrid share first
+    // 先写混合 share
     std.mem.writeInt(u16, ext[p..][0..2], 0x11ec, .big);
     p += 2;
     std.mem.writeInt(u16, ext[p..][0..2], hybrid_key_len, .big);
@@ -514,7 +514,7 @@ test "tls_handshake: extractKeyShare prefers X25519 for AES suites but honors ML
     p += mlkem_len;
     @memset(ext[p .. p + 32], 0xBB);
     p += 32;
-    // standalone X25519 share second
+    // 后写独立 X25519 share
     std.mem.writeInt(u16, ext[p..][0..2], 0x001d, .big);
     p += 2;
     std.mem.writeInt(u16, ext[p..][0..2], 32, .big);

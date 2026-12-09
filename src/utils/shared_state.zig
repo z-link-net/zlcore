@@ -1,4 +1,4 @@
-// 通用全局共享状态，包含连接数、请求量、字节数等运行时计数器
+//! 通用全局共享状态，包含连接数、请求量、字节数等按缓存行对齐的运行时计数器。
 // 所有频繁访问的字段均按缓存行对齐（CACHE_LINE_SIZE），避免多核伪共享（False Sharing）导致的性能退化
 const std = @import("std");
 const ca = @import("cache_align.zig");
@@ -31,7 +31,7 @@ pub fn GenericGlobalState(comptime WorkerType: type) type {
             total_request_count_on_close: u64,
             connections_closed_for_avg: u64,
 
-            // APP_PIPELINE: per-stage lifecycle counters
+            // APP_PIPELINE：各阶段生命周期计数器
             stage_rx_from_shm: u64,
             stage_http_parse_ok: u64,
             stage_handler_begin: u64,
@@ -69,7 +69,7 @@ pub fn GenericGlobalState(comptime WorkerType: type) type {
         total_request_count_on_close: std.atomic.Value(u64) align(ca.CACHE_LINE_SIZE) = std.atomic.Value(u64).init(0),
         connections_closed_for_avg: std.atomic.Value(u64) align(ca.CACHE_LINE_SIZE) = std.atomic.Value(u64).init(0),
 
-        // APP_PIPELINE: per-stage lifecycle counters
+        // APP_PIPELINE：各阶段生命周期计数器
         stage_rx_from_shm: std.atomic.Value(u64) align(ca.CACHE_LINE_SIZE) = std.atomic.Value(u64).init(0),
         stage_http_parse_ok: std.atomic.Value(u64) align(ca.CACHE_LINE_SIZE) = std.atomic.Value(u64).init(0),
         stage_handler_begin: std.atomic.Value(u64) align(ca.CACHE_LINE_SIZE) = std.atomic.Value(u64).init(0),

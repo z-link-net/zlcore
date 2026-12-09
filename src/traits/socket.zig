@@ -1,4 +1,4 @@
-// Socket 抽象接口 - 定义 Socket 事件结构、Worker 配置和发送请求等数据类型
+//! Socket 抽象接口：定义 Socket 事件结构、Worker 配置和发送请求等数据类型。
 // 事件类型不再定义独立枚举：直接使用 zabi.EventType（v1 ABI 唯一真相源）
 const std = @import("std");
 const zabi = @import("zlstack_abi");
@@ -122,7 +122,7 @@ pub const BufferView = struct {
 /// 兼容现有代码的别名
 pub const ZcBuffer = BufferView;
 
-/// P1: 结构化 UDP 数据报零拷贝视图（携带源/目的元数据与租约）
+/// 结构化 UDP 数据报零拷贝视图（携带源/目的元数据与租约）（P1）
 pub const UdpDatagramView = struct {
     data: []const u8,
     remote_ip: u32,

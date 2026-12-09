@@ -1,5 +1,5 @@
-//! Caller-driven, non-blocking DNS A query state machine.
-//! The caller owns transport polling and supplies a monotonic clock.
+//! 由调用方驱动的非阻塞 DNS A 查询状态机。
+//! 调用方负责传输轮询并提供单调时钟。
 const std = @import("std");
 const wire = @import("dns_wire.zig");
 
@@ -41,7 +41,7 @@ test "dns: a reply must match the configured family, address and port" {
     try std.testing.expect(!received.matches(.{ .ip6 = ip6 }));
 }
 
-/// Callbacks must not block. recv returns WouldBlock when no datagram is ready.
+/// 回调不得阻塞。无数据报就绪时 recv 返回 WouldBlock。
 pub const Transport = struct {
     context: *anyopaque,
     send_fn: *const fn (*anyopaque, Server, []const u8) anyerror!void,
@@ -141,7 +141,7 @@ pub const Query = struct {
         return initWithIdAndType(name, config, std.mem.readInt(u16, &random, .big), qtype);
     }
 
-    /// Deterministic ID injection for local tests.
+    /// 为本地测试注入确定性 ID。
     pub fn initWithId(name: []const u8, config: Config, id: u16) !Query {
         return initWithIdAndType(name, config, id, .a);
     }
@@ -159,7 +159,7 @@ pub const Query = struct {
         return query;
     }
 
-    /// Initializes the shared DNS response state for a single-stream transport.
+    /// 为单流传输初始化共享的 DNS 响应状态。
     pub fn initStream(name: []const u8, qtype: QueryType, deadline_ms: u64, id: u16) !Query {
         const normalized = normalizeName(name) catch return error.InvalidName;
         var query: Query = .{ .deadline_ms = deadline_ms, .id = id, .qtype = qtype };
@@ -171,7 +171,7 @@ pub const Query = struct {
         return query;
     }
 
-    /// Advances at most one send or one receive. now_ms must be monotonic.
+    /// 至多推进一次发送或一次接收。now_ms 必须单调。
     pub fn poll(self: *Query, transport: Transport, now_ms: u64) !Progress {
         if (self.state != .active) {
             transport.tcpClose();
@@ -209,8 +209,8 @@ pub const Query = struct {
             return .pending;
         }
 
-        // One extra byte distinguishes an oversized datagram from an exact
-        // 512-byte response when the UDP receive API truncates its output.
+        // 多出一个字节，用于区分超大数据报与精确的
+        // 512 字节响应（当 UDP 接收 API 截断输出时）。
         var packet: [wire.max_message_len + 1]u8 = undefined;
         const datagram = transport.recv(&packet) catch |err| switch (err) {
             error.WouldBlock => return .pending,
@@ -695,7 +695,7 @@ fn getRandomBytes(buf: []u8) error{RandomFailed}!void {
     if (comptime @import("builtin").os.tag != .linux) return error.RandomFailed;
     var offset: usize = 0;
     while (offset < buf.len) {
-        // GRND_NONBLOCK prevents initialization from blocking an event loop.
+        // GRND_NONBLOCK 防止初始化阻塞事件循环。
         const rc = std.os.linux.getrandom(buf[offset..].ptr, buf.len - offset, 1);
         const signed_rc: isize = @bitCast(rc);
         if (signed_rc < 0) {

@@ -1,3 +1,4 @@
+//! zlstack 控制面 IPC 连接与 UDS 通信原语。
 const std = @import("std");
 const zabi = @import("zlstack_abi");
 const Mutex = @import("../../utils/mutex.zig").Mutex;
@@ -42,10 +43,10 @@ pub const IpcConnection = struct {
     ipc_connected: bool = false,
     backend_epoll_fd: i32 = -1,
     queue_eventfd: i32 = -1,
-    /// P0-PERF: per-connection mutex for parallel accept_conn IPC.
-    /// Each IpcConnection has its own mutex so concurrent accept() calls
-    /// on different UDS connections do not serialize on a single global lock.
-    /// Aligned to 64 bytes to prevent false sharing between connections.
+    /// 每连接互斥锁，用于并行 accept_conn IPC（P0-PERF）。
+    /// 每个 IpcConnection 拥有独立互斥锁，使不同 UDS 连接上的
+    /// 并发 accept() 调用不会在单一全局锁上串行化。
+    /// 按 64 字节对齐，避免连接间伪共享。
     mutex: Mutex align(64) = .{},
 };
 
@@ -58,17 +59,17 @@ pub const IpcContext = struct {
     /// App 级共享通知通道（替代逐连接 eventfd）。
     app_rx_eventfd: i32 = -1,
     app_tx_eventfd: i32 = -1,
-    /// In-flight control command slot for this context (0 = free).
+    /// 本上下文的在途控制命令槽位（0 = 空闲）。
     in_flight_slot: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
-    /// Serializes close/teardown for this context.
+    /// 串行化本上下文的关闭/拆除。
     close_mutex: Mutex = .{},
-    /// Primary poller descriptors deferred until quiesced teardown.
+    /// 延迟到静默拆除时才处理的主轮询描述符。
     retired_primary_epoll: i32 = -1,
     retired_primary_queue: i32 = -1,
-    /// Accept round-robin cursor and batch lock for this context.
+    /// 本上下文的 accept 轮询游标与批量锁。
     accept_conn_rr: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     accept_batch_mutex: Mutex = .{},
-    /// Capabilities negotiated with this session's daemon.
+    /// 与会话 daemon 协商的能力集。
     dns_config_supported: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     udp_auto_supported: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     udp_ownership_prepare_supported: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -113,9 +114,9 @@ pub const IpcContext = struct {
         );
     }
 
-    /// Close every owned descriptor and reset all fields. Idempotent, and safe
-    /// on partially initialized state. `ipc_connections[0]` normally aliases
-    /// the primary descriptors, so those are closed exactly once here.
+    /// 关闭所有自有描述符并重置全部字段。幂等，且对
+    /// 部分初始化状态安全。`ipc_connections[0]` 通常别名
+    /// 主描述符，因此在此恰好关闭一次。
     pub fn deinit(self: *IpcContext) void {
         for (self.ipc_connections[0..self.ipc_connection_count]) |*connection| {
             if (connection.uds_fd >= 0 and connection.uds_fd != self.uds_fd) _ = std.os.linux.close(connection.uds_fd);
@@ -402,8 +403,8 @@ pub fn recvIpcRecordNonBlocking(fd: i32) !?IpcRecord {
         }
         return error.TruncatedRecord;
     }
-    // Collect every installed RIGHTS fd before reporting an unexpected control
-    // message, so a preceding credential message cannot hide a later fd.
+    // 在报告意外控制消息前收集所有已安装的 RIGHTS fd，
+    // 以免先前的凭据消息掩盖后续 fd。
     var cmsg_offset: usize = 0;
     var invalid_control = false;
     while (cmsg_offset < msg.controllen) {
@@ -441,7 +442,7 @@ pub fn recvIpcRecordNonBlocking(fd: i32) !?IpcRecord {
         if (!validateReceivedFd(received_fd)) return error.InvalidReceivedFd;
     }
 
-    // Zero-length SEQPACKET records may still carry installed SCM_RIGHTS.
+    // 零长 SEQPACKET 记录仍可能携带已安装的 SCM_RIGHTS。
     if (total_len == 0) return error.Eof;
     if (total_len < ipc_header_len) return error.InvalidHeader;
     const msg_type = decodeIpcMsgType(raw[4]) orelse return error.InvalidHeader;
@@ -468,7 +469,7 @@ pub fn recvIpcRecordNonBlocking(fd: i32) !?IpcRecord {
         const expected: u8 = if (status == 0) 1 else 0;
         if (record.fd_count != expected) return error.UnexpectedFdCount;
     } else if (record.header.msg_type == .share_umem) {
-        // P0-TASK15: 成功时 1 个 UMEM memfd，失败时 0 个。
+        // 历史任务15: 成功时 1 个 UMEM memfd，失败时 0 个。
         if (record.fd_count > 1) return error.UnexpectedFdCount;
     } else if (record.header.msg_type == .accept_conn_batch) {
         const is_success = std.mem.readInt(i32, record.payload[0..@sizeOf(i32)], .little) == @intFromEnum(zabi.Error.SUCCESS);

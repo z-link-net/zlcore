@@ -1,3 +1,4 @@
+//! 面向 daemon 的控制面 IPC 客户端（注册、监听与命令派发）。
 const std = @import("std");
 const zabi = @import("zlstack_abi");
 const ipc = @import("ipc.zig");
@@ -80,7 +81,7 @@ pub fn ensureAtForkRegistered() !void {
     }
 }
 
-// Task 7.2: connect / resolveHost / mapIpcError moved to ipc_client_conn.zig
+// Task 7.2: connect / resolveHost / mapIpcError 已移至 ipc_client_conn.zig
 const __ipc_client_conn = @import("ipc_client_conn.zig");
 const __ipc_client_accept = @import("ipc_client_accept.zig");
 
@@ -98,12 +99,12 @@ fn ipcSocketPath() []const u8 {
     return defaultIpcPath();
 }
 
-/// Canonical default App IPC path from the contract manifest.
+/// 来自契约清单的规范默认 App IPC 路径。
 pub fn defaultIpcPath() []const u8 {
     return zabi.contract.paths.app_ipc;
 }
 
-/// Environment variable name that overrides the App IPC path.
+/// 覆盖 App IPC 路径的环境变量名。
 pub const ipc_path_env = zabi.contract.paths.env_app_ipc;
 const ShmDescriptor = zabi.ipc.ShmDescriptor;
 
@@ -158,7 +159,7 @@ pub const PendingCommand = struct {
     }
 };
 
-/// P3-15: 全局唯一在途命令槽位（0 = 空闲）。
+/// 全局唯一在途命令槽位（0 = 空闲）（P3-15）。
 ///
 /// 设计约束：同一时间只允许一条 IPC 请求-响应在途。
 /// 原因：
@@ -235,9 +236,9 @@ pub fn closeIpcConnectionGracefully() void {
 pub const CloseCause = enum { lost, graceful };
 
 pub fn markIpcClosedIn(runtime_ctx: *runtime.RuntimeContext, cause: CloseCause) bool {
-    // Publish the terminal state before closing fds, so a poller awakened by
-    // our own close cannot mistake it for a daemon disconnect. A prior real
-    // disconnect keeps session_lost and its diagnostic counter.
+    // 在关闭 fd 前发布终止状态，使被自身 close 唤醒的
+    // 轮询者不会误判为 daemon 断开。此前真正的
+    // 断开仍保留 session_lost 及其诊断计数。
     const next_state: runtime.InitState = if (cause == .graceful) .closed else .session_lost;
     const changed = runtime_ctx.init_state.cmpxchgStrong(
         @intFromEnum(runtime.InitState.ready),
@@ -283,8 +284,8 @@ fn closeIpcConnectionWithCauseIn(zlctx: *ZlstackContext, cause: CloseCause) void
     zlctx.ipc_ctx.queue_eventfd = -1;
     zlctx.ipc_ctx.ipc_connected = false;
     zlctx.ipc_ctx.ipc_connection_count = 0;
-    // The command owner discards its pending response in its own defer.
-    // Reaching into that thread's stack here would race with its completion.
+    // 命令所有者在自己的 defer 中丢弃待处理响应。
+    // 在此访问该线程栈会与其完成过程竞争。
     _ = shm.shmDrainLocalMagazine();
     if (zlctx.shm_ctx.udp_ownership_mapping) |*mapping| {
         mapping.deinit();
@@ -313,8 +314,8 @@ fn releaseWorkerEpolls() void {
     releaseWorkerEpollsIn(&worker_epoll.default_worker_context);
 }
 
-/// Only the SDK calls this after every poll and other IPC caller is quiesced.
-/// Live caller-owned loans keep the local mappings until process exit.
+/// 仅由 SDK 在所有轮询及其他 IPC 调用方静默后调用。
+/// 调用方持有的活动借出会使本地映射保留到进程退出。
 pub fn destroyQuiescedRuntimeIn(zlctx: *ZlstackContext, release_mappings: bool) void {
     destroyQuiescedRuntimeInWithUdp(zlctx, &udp.default_udp_table, release_mappings);
 }
@@ -352,7 +353,7 @@ pub fn destroyQuiescedRuntimeWithContext(zlctx: *ZlstackContext, release_mapping
 
 fn rollbackPreReadyInitIn(zlctx: *ZlstackContext) void {
     unregisterForkContext(zlctx);
-    // No worker may use these globals before runtime publishes .ready.
+    // 在 runtime 发布 .ready 之前，任何 worker 都不得使用这些全局。
     releaseWorkerEpollsIn(zlctx.worker_ctx);
     zlctx.ipc_ctx.deinit();
     if (peekInFlightIn(zlctx.ipc_ctx)) |pending| pending.discardResponse();
@@ -414,8 +415,8 @@ pub fn initRuntimeWithContext(zlctx: *ZlstackContext) !void {
     return initRuntimeWithRegistrationDeadlineIn(zlctx, null);
 }
 
-/// Bounds the initial registration response wait using CLOCK_MONOTONIC.
-/// A timed-out registration is rolled back before another caller can retry.
+/// 使用 CLOCK_MONOTONIC 限制初始注册响应的等待时间。
+/// 超时的注册会在其他调用方重试前回滚。
 pub fn initRuntimeWithRegistrationDeadlineIn(zlctx: *ZlstackContext, deadline_ms: ?u64) !void {
     try ensureAtForkRegistered();
     registerForkContext(zlctx);
@@ -447,8 +448,8 @@ pub fn initRuntimeWithRegistrationDeadlineIn(zlctx: *ZlstackContext, deadline_ms
 
     runtime.loadRuntimeConfigIn(zlctx.runtime_ctx, std.heap.c_allocator);
 
-    // Initialize the fixed array before any allocation so rollback may safely
-    // deinitialize every entry, including entries not yet capacity-reserved.
+    // 在分配前初始化固定数组，使回滚可以安全地
+    // 反初始化每个条目，包括尚未预留容量的条目。
     for (0..128) |i| {
         zlctx.worker_ctx.states[i] = .{
             .event_queue = .empty,
@@ -496,10 +497,10 @@ pub fn initRuntimeWithRegistrationDeadlineIn(zlctx: *ZlstackContext, deadline_ms
         std.log.info("initRuntime: extra UDS connection {} created, fd={}", .{ i, extra_fd });
     }
 
-    // Keep the control mutex limited to the synchronous register_app command.
-    // SHM pool open/mmap and local ring-pointer setup below are process-local
-    // work; holding the mutex across them blocks the main thread's
-    // listenOnAllShards call during startup.
+    // 控制互斥锁只覆盖同步 register_app 命令。
+    // 下方的 SHM 池打开/mmap 与本地环指针设置是进程内
+    // 工作；跨这些操作持锁会阻塞主线程启动期间的
+    // listenOnAllShards 调用。
     const resp = blk: {
         runtime.lockControlMutexIn(zlctx.runtime_ctx, "initRuntime.register_app");
         defer zlctx.runtime_ctx.control_mutex.unlock();
@@ -514,8 +515,8 @@ pub fn initRuntimeWithRegistrationDeadlineIn(zlctx: *ZlstackContext, deadline_ms
         return error.RegisterAppFailed;
     }
 
-    // All components use the ownership protocol. Refuse an incomplete
-    // negotiation before mapping or publishing any shared pool pointers.
+    // 所有组件都使用所有权协议。在映射或发布任何共享池指针之前，
+    // 拒绝尚未完成的协商。
     try requireUdpOwnershipCapabilities(resp.negotiated_capabilities);
 
     worker_epoll.registerAppRxEventfdInWorkerEpollsIn(zlctx.worker_ctx);
@@ -596,8 +597,8 @@ pub fn isUdsFd(fd: i32) bool {
     return isUdsFdIn(&ipc.default_ipc, fd);
 }
 
-/// pumpIpc: drain MAIN UDS connection (connection 0), dispatching async events and routing
-/// sync responses to the global in-flight command slot (used by non-accept IPC).
+/// pumpIpc：排空主 UDS 连接（连接 0），派发异步事件并
+/// 将同步响应路由到全局在途命令槽位（供非 accept IPC 使用）。
 pub fn pumpIpcIn(zlctx: *ZlstackContext) !bool {
     if (!zlctx.ipc_ctx.ipc_connected or zlctx.ipc_ctx.uds_fd < 0) return error.NotConnected;
     var read_any = false;
@@ -641,9 +642,9 @@ pub fn pumpIpc() !bool {
     return pumpIpcIn(default_zlstack_context);
 }
 
-/// P0-PERF: pumpIpcOnConn — drain a SINGLE connection's fd, dispatching
-/// only to that connection's own pending command.
-/// Used by the parallel accept path to avoid cross-connection response routing.
+/// pumpIpcOnConn —— 排空单个连接的 fd，并派发（P0-PERF）
+/// 仅派发到该连接自身的待处理命令。
+/// 并行 accept 路径用它避免跨连接响应路由。
 fn pumpIpcOnConn(c: *ipc.IpcConnection, pending: *PendingCommand) !bool {
     const fd = c.uds_fd;
     if (fd < 0) return error.NotConnected;
@@ -652,7 +653,7 @@ fn pumpIpcOnConn(c: *ipc.IpcConnection, pending: *PendingCommand) !bool {
         var record = record_value;
         read_any = true;
         if (record.header.msg_type == .async_event) {
-            // Async events received on accept connections are enqueued globally.
+            // 在 accept 连接上收到的异步事件会全局入队。
             event_queue.queueAsyncEvent(&record) catch {
                 record.closeFds();
             };
@@ -694,9 +695,9 @@ fn remainingIpcWaitMs(deadline_ms: u64, now_ms: u64) !usize {
 fn waitForIpcResponseWithDeadlineIn(zlctx: *ZlstackContext, pending: *PendingCommand, deadline_ms: ?u64) !void {
     var events: [4]std.os.linux.epoll_event = undefined;
     while (!pending.hasResponse()) {
-        // Debug builds can spend several seconds creating listeners across all
-        // AF_XDP shards. Keep the control socket alive long enough for the
-        // synchronous response instead of timing out and closing the UDS.
+        // Debug 构建在所有 AF_XDP 分片上创建监听器可能耗时数秒。
+        // 保持控制 socket 存活足够久以接收
+        // 同步响应，避免超时并关闭 UDS。
         const wait_ms = if (deadline_ms) |deadline| try remainingIpcWaitMs(deadline, monotonicMillis()) else 30000;
         const rc = std.os.linux.syscall4(std.os.linux.SYS.epoll_wait, @intCast(zlctx.ipc_ctx.backend_epoll_fd), @intFromPtr(&events), events.len, wait_ms);
         const err = std.os.linux.errno(rc);
@@ -711,14 +712,14 @@ fn waitForIpcResponseWithDeadline(pending: *PendingCommand, deadline_ms: ?u64) !
     return waitForIpcResponseWithDeadlineIn(default_zlstack_context, pending, deadline_ms);
 }
 
-/// P0-PERF: waitForIpcResponseOnConn — wait on a specific connection's dedicated
-/// epoll fd. This avoids contention on the shared backend_epoll_fd and lets
-/// multiple accept() calls proceed concurrently, each waiting on its own fd.
+/// waitForIpcResponseOnConn —— 等待某个连接专用的（P0-PERF）
+/// epoll fd。这避免在共享 backend_epoll_fd 上竞争，并让
+/// 多个 accept() 调用并发进行，各自等待自己的 fd。
 pub fn waitForIpcResponseOnConn(c: *ipc.IpcConnection, pending: *PendingCommand) !void {
     var events: [4]std.os.linux.epoll_event = undefined;
     const epoll_fd = c.backend_epoll_fd;
     if (epoll_fd < 0) {
-        // Fallback: connection has no dedicated epoll, spin on recv.
+        // 回退：连接没有专用 epoll，改为自旋 recv。
         return waitForIpcResponse(pending);
     }
     while (!pending.hasResponse()) {
@@ -731,8 +732,8 @@ pub fn waitForIpcResponseOnConn(c: *ipc.IpcConnection, pending: *PendingCommand)
     }
 }
 
-// The record owns its descriptors until both requested outputs are populated.
-// On error, the caller's closeFds defer retains responsibility for every fd.
+// 在请求的两个输出都填充前，record 持有其描述符。
+// 出错时，由调用方的 closeFds defer 负责每个 fd。
 pub fn decodeCommandResponse(comptime Resp: type, msg_type: IpcMsgType, record: *ipc.IpcRecord, rx_fd_out: ?*i32, tx_fd_out: ?*i32) !Resp {
     if (rx_fd_out) |out| out.* = -1;
     if (tx_fd_out) |out| out.* = -1;
@@ -740,7 +741,7 @@ pub fn decodeCommandResponse(comptime Resp: type, msg_type: IpcMsgType, record: 
     const response: *align(1) const Resp = @ptrCast(record.payload[0..@sizeOf(Resp)].ptr);
     if (msg_type == .register_app) {
         if (comptime Resp != RegisterAppResp) return error.InvalidResponse;
-        // Legacy registration may legitimately use per-connection eventfds.
+        // 旧版注册可以合法地使用每连接 eventfd。
         if (response.status == 0) {
             if (record.fd_count != 0 and record.fd_count != 2) return error.InvalidResponse;
         } else if (record.fd_count != 0) return error.InvalidResponse;
@@ -757,9 +758,9 @@ pub fn decodeCommandResponse(comptime Resp: type, msg_type: IpcMsgType, record: 
     return response.*;
 }
 
-/// P0-PERF: issueIpcCommandOnConn — issue an IPC command on a SPECIFIC connection
-/// using that connection's per-connection mutex.
-/// This allows concurrent accept() calls on different UDS connections.
+/// issueIpcCommandOnConn —— 在指定连接上发起 IPC 命令，（P0-PERF）
+/// 使用该连接的每连接互斥锁。
+/// 这允许不同 UDS 连接上的 accept() 并发调用。
 pub fn issueIpcCommandOnConn(
     c: *ipc.IpcConnection,
     comptime Resp: type,
@@ -931,7 +932,7 @@ pub fn testFinishIpcPump() void {
     ipc.default_ipc.ipc_connected = false;
 }
 
-/// P0-TASK15: 请求 daemon 共享 UMEM memfd，mmap 后供直接 UMEM 借出零拷贝 TX。
+/// 请求 daemon 共享 UMEM memfd，mmap 后供直接 UMEM 借出零拷贝 TX（历史任务 15）。
 /// 幂等：已映射则直接返回。失败（UMEM 未就绪/借出池禁用/无 memfd）返回错误，
 /// sendLent 据此回退拷贝路径。必须在数据面就绪（bind 完成）后调用。
 pub fn enableZeroCopyTxIn(zlctx: *ZlstackContext) !void {
@@ -948,16 +949,16 @@ pub fn enableZeroCopyTx() !void {
     return enableZeroCopyTxIn(default_zlstack_context);
 }
 
-/// Phase 8 / Task 12.5: Throttled enablement for the send hot path. A failed
-/// enablement (UMEM not yet lazily allocated right after restart) used to be
-/// retried on EVERY send — each retry a full UDS round trip. With the daemon
-/// handler now failing fast (10ms probe), a 100ms failure cooldown turns the
-/// post-restart window into at most ~10 probes/second while send() keeps
-/// serving through the copy path; activation latency stays in the same order.
+/// Phase 8 / Task 12.5: 发送热路径的限流启用。一次失败的
+/// 启用（重启后 UMEM 尚未惰性分配）过去会在
+/// 每次发送时重试——每次重试都是一次完整 UDS 往返。由于 daemon
+/// 处理程序现在快速失败（10ms 探测），100ms 的失败冷却把
+/// 重启后窗口限制为每秒最多约 10 次探测，同时 send() 继续
+/// 通过拷贝路径服务；激活延迟保持同一量级。
 var last_zc_enable_fail_ms = std.atomic.Value(i64).init(0);
 
-/// Returns true when UMEM is mapped (or a fresh enable attempt succeeded);
-/// false means "stay on the copy path for now" (cooldown or fresh failure).
+/// 当 UMEM 已映射（或新的启用尝试成功）时返回 true；
+/// false 表示“暂时留在拷贝路径”（冷却中或刚失败）。
 pub fn enableZeroCopyTxThrottledIn(zlctx: *ZlstackContext) bool {
     if (zlctx.shm_ctx.hasUmemMapped()) return true;
     const now = runtime.monotonicNowMs();
@@ -1066,10 +1067,10 @@ pub fn registerWorker(config: WorkerConfig) !u32 {
     return registerWorkerIn(default_zlstack_context, config);
 }
 
-/// The zlwebserver main thread calls this before binding its listener.  The
-/// worker thread must finish its first daemon-side queue registration first;
-/// otherwise listenOnAllShards competes with register_worker for the process
-/// control mutex during startup.
+/// zlwebserver 主线程在绑定监听器前调用此函数。
+/// worker 线程必须先完成其首次 daemon 侧队列注册；
+/// 否则 listenOnAllShards 会在启动期间与 register_worker
+/// 争抢进程控制互斥锁。
 pub fn waitForWorkerCountIn(zlctx: *ZlstackContext, n: usize) void {
     _ = waitForWorkerCountTimeoutIn(zlctx, n, 10_000);
 }
@@ -1078,7 +1079,7 @@ pub fn waitForWorkerCount(n: usize) void {
     waitForWorkerCountIn(default_zlstack_context, n);
 }
 
-/// P0-fix: 有界等待。worker 注册失败时计数永不到达 n，原实现永久 yield 自旋。
+/// 有界等待。worker 注册失败时计数永不到达 n，原实现永久 yield 自旋（P0-fix）。
 /// 返回 true 表示达标；false 表示超时（已打 err 日志，调用方可决定是否继续启动）。
 pub fn waitForWorkerCountTimeoutIn(zlctx: *ZlstackContext, n: usize, timeout_ms: u64) bool {
     const deadline = runtime.monotonicNowMs() + @as(i64, @intCast(timeout_ms));
@@ -1168,9 +1169,9 @@ pub fn listen(port: u16) !u64 {
     return listenIn(default_zlstack_context, port);
 }
 
-/// Finish the local half of a daemon-side listener bind. If local allocation
-/// or cache publication fails, close the daemon listener while the caller
-/// still owns control_mutex.
+/// 完成 daemon 侧监听器绑定的本地部分。若本地分配
+/// 或缓存发布失败，则在调用方仍持有 control_mutex 时
+/// 关闭 daemon 监听器。
 fn cacheBoundListener(listener_id: u64, ops: anytype) !u64 {
     const local = ops.allocate() catch |err| {
         ops.rollback(listener_id) catch |rollback_err| {
@@ -1297,7 +1298,7 @@ pub const peekPendingAcceptListenerId = __ipc_client_accept.peekPendingAcceptLis
 pub const acceptBatch = __ipc_client_accept.acceptBatch;
 pub const acceptBatchLocal = __ipc_client_accept.acceptBatchLocal;
 
-// Task 7.2: connect / resolveHost / mapIpcError moved to ipc_client_conn.zig
+// Task 7.2: connect / resolveHost / mapIpcError 已移至 ipc_client_conn.zig
 pub const connect = __ipc_client_conn.connect;
 pub const connectIp = __ipc_client_conn.connectIp;
 pub const mapIpcError = __ipc_client_conn.mapIpcError;

@@ -1,3 +1,4 @@
+//! UDP socket 表、绑定与数据报收发。
 const std = @import("std");
 const zabi = @import("zlstack_abi");
 const Mutex = @import("../../utils/mutex.zig").Mutex;
@@ -84,12 +85,12 @@ pub const UdpTableContext = struct {
     tx_full_logs: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     sockets: std.AutoHashMap(UdpHandle, *UdpSocket) = std.AutoHashMap(UdpHandle, *UdpSocket).init(std.heap.c_allocator),
     mutex: Mutex = .{},
-    // Protected by runtime.default_runtime.control_mutex. A successful async close does not mean
-    // the daemon has consumed it, so a subsequent bind must not reinstall the
-    // exact same handle while its close can still be pending.
+    // 由 runtime.default_runtime.control_mutex 保护。异步 close 成功并不表示
+    // daemon 已消费它，因此后续 bind 不得在 close 仍可能挂起时
+    // 重新安装完全相同的句柄。
     recently_closed: [65536]UdpHandle = @splat(0),
     cache: [UDP_CACHE_SIZE]UdpCacheEntry = [_]UdpCacheEntry{.{}} ** UDP_CACHE_SIZE,
-    /// Dependency handles for an isolated UDP table instance.
+    /// 隔离 UDP 表实例的依赖句柄。
     shm_ctx: *shm.ShmContext = &shm.default_context,
     ipc_ctx: *ipc.IpcContext = &ipc.default_ipc,
     runtime_ctx: *runtime.RuntimeContext = &runtime.default_runtime,
@@ -107,7 +108,7 @@ pub inline fn udpCacheIdx(handle: u64) usize {
     return @intCast(handle & UDP_CACHE_MASK);
 }
 
-/// Acquire the map reference while holding the lock so close cannot free it.
+/// 持锁获取 map 引用，使 close 无法释放它。
 pub fn acquireSockIn(table: *UdpTableContext, handle: UdpHandle) ?*UdpSocket {
     if (handle == 0) return null;
     table.mutex.lock();
@@ -124,7 +125,7 @@ pub fn releaseSock(sock: *UdpSocket) void {
     }
 }
 
-/// IPC is detached and no callers are using the socket table.
+/// IPC 已分离且没有调用方正在使用 socket 表。
 pub fn closeQuiescedSocketsIn(table: *UdpTableContext) void {
     for (&table.cache) |*entry| {
         entry.handle.store(0, .monotonic);
@@ -156,8 +157,8 @@ fn rollbackDaemonListener(ipc_ctx: *ipc.IpcContext, listener_id: u64) void {
     };
 }
 
-/// A repeated daemon bind may return the existing app-wide listener handle.
-/// Do not replace the socket and connection objects already owned by the map.
+/// 重复的 daemon bind 可能返回既有的应用级监听器句柄。
+/// 不得替换 map 已拥有的 socket 与连接对象。
 pub fn alreadyOpenIn(table: *UdpTableContext, handle: UdpHandle, port: u16) !bool {
     table.mutex.lock();
     defer table.mutex.unlock();
@@ -166,7 +167,7 @@ pub fn alreadyOpenIn(table: *UdpTableContext, handle: UdpHandle, port: u16) !boo
     return true;
 }
 
-/// Caller holds control_mutex, which serializes this check with udpClose.
+/// 调用方持有 control_mutex，使该检查与 udpClose 串行化。
 pub fn rejectPendingRebindIn(table: *UdpTableContext, port: u16, handle: UdpHandle) !void {
     if (handle != 0 and table.recently_closed[port] == handle) return error.WouldBlock;
 }
@@ -199,7 +200,7 @@ pub fn udpOpenIn(table: *UdpTableContext, local_port: u16) !UdpHandle {
 
 pub const AutoUdp = struct { handle: UdpHandle, port: u16 };
 
-/// Ask a capable daemon for a fresh, exclusive ephemeral UDP port.
+/// 向具备能力的 daemon 请求新的独占临时 UDP 端口。
 pub fn udpOpenAutoIn(table: *UdpTableContext) !AutoUdp {
     try ipc_client.initRuntime();
     if (!ipc_client.supportsUdpAuto()) return error.Unsupported;
@@ -223,8 +224,8 @@ pub fn udpOpenAutoIn(table: *UdpTableContext) !AutoUdp {
     return .{ .handle = handle, .port = resp.port };
 }
 
-/// Called with control_mutex held; rollback closes the daemon listener if a
-/// local object cannot be installed.
+/// 在持有 control_mutex 时调用；若本地对象无法安装，
+/// 回滚会关闭 daemon 监听器。
 pub fn alreadyOpen(handle: UdpHandle, port: u16) !bool {
     return alreadyOpenIn(&default_udp_table, handle, port);
 }
@@ -323,9 +324,9 @@ pub fn udpCloseIn(table: *UdpTableContext, handle: UdpHandle) !void {
 
     // 关闭 fd 前先落盘本线程挂起的 TX 通知：避免 fd 号被复用后，
     // 延迟 flush 把 eventfd 计数写到无关 fd 上。
-    // A sender on another thread may have left the shared fd in its own
-    // notification batch. Wake the daemon after all admitted sends finish;
-    // flushing this thread's batch alone cannot publish the sender's batch.
+    // 另一线程的发送者可能已把共享 fd 留在了自己的通知批次中。
+    // 在所有已准入发送完成后唤醒 daemon；
+    // 仅冲刷本线程批次无法发布发送者的批次。
     if (table.ipc_ctx.app_tx_eventfd >= 0) transfer.notifyTxFd(table.ipc_ctx.app_tx_eventfd);
     transfer.flushPendingTxNotify();
 
@@ -370,7 +371,7 @@ pub fn udpSendToIn(table: *UdpTableContext, handle: UdpHandle, dst_ip: u32, dst_
         return error.ConnectionClosed;
     }
 
-    // A UDP send must either submit the complete datagram or reject it.
+    // UDP 发送必须提交完整数据报，否则拒绝。
     if (table.shm_ctx.buffers != null and buf.len > table.shm_ctx.buffer_size) return error.MessageTooLong;
 
     const encoded_conn_id: u64 = @as(u64, dst_ip) << 32 | @as(u64, dst_port) << 16 | (@as(u64, sock.local_port) & 0xFFFF);
@@ -416,9 +417,9 @@ pub fn udpSendToIn(table: *UdpTableContext, handle: UdpHandle, dst_ip: u32, dst_
     const tx_fd = if (sock_tx_fd >= 0) sock_tx_fd else table.ipc_ctx.app_tx_eventfd;
     if (tx_fd >= 0) {
         transfer.notifyTxFd(tx_fd);
-        // A private fd may be closed by another thread; flush it before
-        // releasing the socket lock. Shared app fd is explicitly woken by
-        // udpClose after admitted senders finish.
+        // 私有 fd 可能被另一线程关闭；在释放 socket 锁前
+        // 先冲刷它。共享 app fd 会在已准入发送者
+        // 完成后由 udpClose 显式唤醒。
         if (tx_fd != table.ipc_ctx.app_tx_eventfd) transfer.flushPendingTxNotify();
     }
 
@@ -481,7 +482,7 @@ pub fn udpSendBatchIn(table: *UdpTableContext, handle: UdpHandle, msgs: anytype)
         var write_len = dlen;
         if (is_shm) {
             buf_ptr_idx = @intCast((data_ptr - buf_start) / buf_size);
-            // Slot zero is reserved and can never be transferred to daemon.
+            // 槽位 0 保留，绝不转移给 daemon。
             if (buf_ptr_idx == 0) break;
             for (descs[0..valid_count]) |prior| {
                 if (prior.buf_index == buf_ptr_idx) return finishUdpBatchIn(table, sock, descs[0..valid_count], is_internal_alloc[0..valid_count]);
@@ -667,7 +668,7 @@ pub fn recvUdpBatchZcIn(table: *UdpTableContext, handle: UdpHandle, out: []@impo
     return popped;
 }
 
-/// Readiness uses the same worker affinity and destination selection as receive.
+/// 就绪判断使用与接收相同的 worker 亲和性与目的地选择。
 pub fn udpHasPendingIn(table: *UdpTableContext, handle: UdpHandle) bool {
     const sock = acquireSockIn(table, handle) orelse return false;
     defer releaseSock(sock);

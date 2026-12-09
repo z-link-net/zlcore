@@ -1,4 +1,4 @@
-//! Extended control-plane IPC helpers: DNS config and UDP ownership sidecar setup.
+//! 扩展控制面 IPC 辅助：DNS 配置与 UDP 所有权 sidecar 设置。
 const std = @import("std");
 const zabi = @import("zlstack_abi");
 const ipc = @import("ipc.zig");
@@ -9,7 +9,7 @@ const context = @import("context.zig");
 const ZlstackContext = context.ZlstackContext;
 const default_zlstack_context = &context.default_zlstack_context;
 
-/// Returns the daemon DNS settings without probing old daemons.
+/// 返回 daemon DNS 设置，且不探测旧版 daemon。
 pub fn getDnsConfigIn(zlctx: *ZlstackContext) !zabi.ipc.GetDnsConfigResp {
     try ipc_client.initRuntimeWithContext(zlctx);
     if (!zlctx.ipc_ctx.dns_config_supported.load(.acquire)) return error.Unsupported;
@@ -32,7 +32,7 @@ pub fn validateDnsConfig(resp: zabi.ipc.GetDnsConfigResp) !void {
     }
 }
 
-/// Only call after initRuntime; absent capability means an older daemon.
+/// 仅在 initRuntime 之后调用；缺少能力位表示旧版 daemon。
 pub fn prepareUdpOwnershipInternalIn(zlctx: *ZlstackContext) !zabi.udp_ownership.Mapping {
     if (!zlctx.ipc_ctx.udp_ownership_prepare_supported.load(.acquire)) return error.Unsupported;
     runtime.lockControlMutexIn(zlctx.runtime_ctx, "prepareUdpOwnership");

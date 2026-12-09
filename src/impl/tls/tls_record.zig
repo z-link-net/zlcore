@@ -1,4 +1,4 @@
-// tls_record.zig — TLS 1.3 Record 层加解密（zlcore 核心加密模块）
+//! TLS 1.3 Record 层加解密（zlcore 核心加密模块）。
 // 基于 Zig 标准库 AEAD 原语，替代 OpenSSL EVP AEAD。
 // 支持国密 SM4-GCM-SM3 和后量子混合密钥交换 (X25519+ML-KEM-768) 密码套件。
 
@@ -12,7 +12,7 @@ const MAX_RECORD_PAYLOAD: usize = 16384;
 /// 内部缓冲区大小: MAX_RECORD_PAYLOAD + 1 字节 ContentType
 const INNER_BUF_SIZE: usize = MAX_RECORD_PAYLOAD + 1;
 
-/// P2-7: 线程局部复用缓冲区，避免每次加解密调用在栈上分配 ~16KB。
+/// 线程局部复用缓冲区，避免每次加解密调用在栈上分配 ~16KB（P2-7）。
 /// 加解密路径均为单线程调用（每连接一个 worker），threadlocal 无竞争。
 threadlocal var tls_inner_buf: [INNER_BUF_SIZE]u8 = undefined;
 

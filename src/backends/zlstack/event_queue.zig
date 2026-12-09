@@ -1,3 +1,4 @@
+//! 每连接事件队列，缓存待投递的发送/接收事件。
 const std = @import("std");
 const zabi = @import("zlstack_abi");
 const ipc = @import("ipc.zig");
@@ -21,8 +22,8 @@ const ShmDescriptor = zabi.ipc.ShmDescriptor;
 pub var g_rx_queue_oom_count = std.atomic.Value(u64).init(0);
 pub var g_rx_error_fallback_count = std.atomic.Value(u64).init(0);
 
-/// Append one descriptor or terminalize the connection on OOM. The caller
-/// retains ownership and must release `desc` when this returns false.
+/// 追加一个描述符，或在 OOM 时终止连接。
+/// 返回 false 时调用方仍持有所有权，必须释放 `desc`。
 fn appendRxDescriptor(c: *conn.Connection, desc: ShmDescriptor, allocator: std.mem.Allocator) bool {
     if (c.rx_failed) return false;
     c.rx_descs.append(allocator, desc) catch {
@@ -194,8 +195,8 @@ pub fn drainRxRingForWorker(caller_worker_id: ?u16) usize {
     return drainRxRingForWorkerIn(default_zlstack_context, caller_worker_id);
 }
 
-/// RX delivery must remain observable even if allocating the event also fails.
-/// Preserve queued data, then report the failure with a per-connection marker.
+/// 即使分配事件也失败，RX 投递仍必须可观测。
+/// 保留已排队数据，然后用每连接标记报告失败。
 pub fn publishRxEventIn(zlctx: *ZlstackContext, worker_id: u16, event: SocketEvent, allocator: std.mem.Allocator) bool {
     const queued = enqueueRxEventNoWakeIn(zlctx, worker_id, event, allocator);
     wakeWorkerDirectIn(zlctx, worker_id);
@@ -245,8 +246,8 @@ const RxConsumer = struct {
             const event_type: EventType = if (desc.flags & ShmDescriptor.FLAG_CONNECTED != 0) .connected else .send_ready;
             const target_worker = conn.eventQueueProjectionIn(self.conn_ctx, desc.conn_id);
             enqueueLocalEventNoWakeWithAllocatorIn(self.zlctx, target_worker, .{ .typ = event_type, .conn_id = desc.conn_id }, self.event_allocator) catch {
-                // Leave the descriptor at the head of this shard until the
-                // event owns it. Later events cannot overtake it.
+                // 将描述符留在该分片队首，直到
+                // 事件取得所有权。后续事件不能越过它。
                 self.control_retry = true;
                 return false;
             };
@@ -260,12 +261,12 @@ const RxConsumer = struct {
             switch (res) {
                 .queued => return true,
                 .blocked => return false,
-                // Registration may have completed after the first lookup.
+                // 首次查找之后注册可能已经完成。
                 .registered => c = conn.getConnCachedIn(self.conn_ctx, desc.conn_id),
             }
             if (c == null) return false;
         }
-        // Finish the pre-registration prefix before appending newer RX data.
+        // 在追加更新的 RX 数据前先完成注册前的前缀。
         pending_rx.replayPendingRxForConnIn(self.pending_rx_ctx, desc.conn_id);
         const current = c.?;
         current.mutex.lock();
@@ -439,7 +440,7 @@ test "event_queue: ERR allocation fallback has one slot per live connection with
         seen[index] = true;
     }
     try std.testing.expect(dequeueLocalEvent(0) == null);
-    // Closing an undelivered failure clears its marker before pool reuse.
+    // 关闭未投递的失败会在池复用前清除其标记。
     try std.testing.expect(conn.markPendingRxError(connections[0].conn_id, 0));
     _ = conn.removeConn(connections[0].conn_id);
     try std.testing.expect(dequeueLocalEvent(0) == null);
@@ -476,8 +477,8 @@ test "event_queue: real SHM ring drain returns rejected OOM descriptors exactly 
     defer c.rx_descs.deinit(std.heap.c_allocator);
     try conn.putConnCached(id, &c);
     defer _ = conn.removeConnCached(id);
-    // A second retained reference keeps returns out of the client's local
-    // magazine, so the actual shared refcounts prove one release per record.
+    // 第二次保留引用使归还不进入客户端本地
+    // magazine，从而由实际共享引用计数证明每条记录只释放一次。
     for (1..4) |index| pool.ref_counts[index].store(2, .release);
     for (2..4) |index| try testing.expect(pool.rxPushShard(0, .{
         .conn_id = id,
@@ -506,7 +507,9 @@ test "event_queue: real SHM ring drain returns rejected OOM descriptors exactly 
     try testing.expectEqual(@as(u32, 1), pool.ref_counts[1].load(.acquire));
 }
 
-// ==== P1-4 盲区确定性单测（2026-10-27 第二轮评估）====
+// ============================================================================
+// P1-4 盲区确定性单测（2026-10-27 第二轮评估）
+// ============================================================================
 
 test "event_queue: local event queue round-trips FIFO and resets cursor after full drain" {
     const testing = std.testing;

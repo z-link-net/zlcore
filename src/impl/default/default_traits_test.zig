@@ -1,4 +1,4 @@
-// 默认实现（impl/default）最小消费者契约测试
+//! 默认实现（impl/default）最小消费者契约测试。
 //
 // 背景：impl/default 下的 Config / Logger / ResourceLimit / Metrics / EventLoop /
 // Runtime / Worker 长期没有任何调用方（"孤儿抽象"），实现漂移（包括 vGetSnapshot
@@ -26,9 +26,9 @@ const DefaultMetrics = @import("default_metrics.zig").DefaultMetrics;
 const DefaultEventLoop = @import("default_event_loop.zig").DefaultEventLoop;
 const DefaultRuntime = @import("default_runtime.zig").DefaultRuntime;
 
-// ---------------------------------------------------------------------------
+// ============================================================================
 // DefaultConfig
-// ---------------------------------------------------------------------------
+// ============================================================================
 
 const WatchProbe = struct {
     hits: usize = 0,
@@ -104,9 +104,9 @@ test "default_traits: DefaultConfig load/save/reload are explicit no-ops" { // �
     try testing.expect(c.get("net.port") == null);
 }
 
-// ---------------------------------------------------------------------------
+// ============================================================================
 // DefaultLogger
-// ---------------------------------------------------------------------------
+// ============================================================================
 
 test "default_traits: DefaultLogger filters by level and exposes setLevel" {
     var logger: DefaultLogger = .{};
@@ -126,9 +126,9 @@ test "default_traits: DefaultLogger filters by level and exposes setLevel" {
     l.deinit();
 }
 
-// ---------------------------------------------------------------------------
+// ============================================================================
 // DefaultResourceLimit
-// ---------------------------------------------------------------------------
+// ============================================================================
 
 test "default_traits: DefaultResourceLimit setters persist and checks stay permissive" {
     var limit = DefaultResourceLimit{};
@@ -154,9 +154,9 @@ test "default_traits: DefaultResourceLimit setters persist and checks stay permi
     r.deinit();
 }
 
-// ---------------------------------------------------------------------------
+// ============================================================================
 // DefaultMetrics
-// ---------------------------------------------------------------------------
+// ============================================================================
 
 // 释放 getSnapshot/collectAll 返回的指标族（name 与 metrics 归调用方所有）
 fn freeFamilies(allocator: std.mem.Allocator, families: []const metrics_traits.MetricFamily) void {
@@ -232,9 +232,9 @@ test "default_traits: DefaultMetrics StatsCollector drains registered sources in
     try testing.expectEqual(@as(f64, 2), sampleValue(snap2, "zlcore_test_source_total").?);
 }
 
-// ---------------------------------------------------------------------------
+// ============================================================================
 // DefaultEventLoop
-// ---------------------------------------------------------------------------
+// ============================================================================
 
 test "default_traits: DefaultEventLoop forwards init/wait/reap/post through the trait" {
     var el = try DefaultEventLoop.init(3);
@@ -261,9 +261,9 @@ test "default_traits: DefaultEventLoop forwards init/wait/reap/post through the 
     ev.deinit();
 }
 
-// ---------------------------------------------------------------------------
+// ============================================================================
 // DefaultRuntime / DefaultWorker 装配链
-// ---------------------------------------------------------------------------
+// ============================================================================
 
 test "default_traits: DefaultRuntime builder wires config, workers, event loop, pools" {
     var cfg = DefaultConfig.init(testing.allocator);

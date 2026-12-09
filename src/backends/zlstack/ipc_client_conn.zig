@@ -1,4 +1,4 @@
-// ipc_client_conn.zig — Task 7.2: 从 ipc_client.zig 拆分
+//! 从 ipc_client.zig 拆分出的连接建立、DNS 解析与 IPC 错误映射。
 // 连接建立（connect）、DNS 解析（resolveHost）、IPC 错误映射（mapIpcError）。
 
 const std = @import("std");
@@ -102,7 +102,7 @@ pub fn connectIp(ip: u32, port: u16) !u64 {
     return connectIpIn(default_zlstack_context, ip, port);
 }
 
-/// P3-12: 解析主机地址为 IPv4 网络序 u32。
+/// 解析主机地址为 IPv4 网络序 u32（P3-12）。
 /// 注意：此函数仅支持 IPv4 点分十进制字面量（如 "192.168.1.1"），
 /// 不支持 DNS 域名解析。如需域名支持，上层应在调用前自行 resolve。
 /// 这是设计决策：zlstack 控制面路径使用 IP 字面量避免 DNS 超时不确定性。

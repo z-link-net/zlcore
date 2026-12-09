@@ -1,4 +1,4 @@
-// 默认运行时实现：管理 Worker 生命周期和配置，提供 RuntimeBuilder 用于构建运行时实例
+//! 默认运行时实现：管理 Worker 生命周期和配置，提供 RuntimeBuilder 构建运行时实例。
 const std = @import("std");
 const traits = @import("../../traits/runtime.zig");
 const config_traits = @import("../../traits/config.zig");

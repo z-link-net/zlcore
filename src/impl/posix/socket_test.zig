@@ -1,3 +1,4 @@
+//! POSIX socket 实现的单元测试。
 const std = @import("std");
 const posix_socket = @import("socket.zig");
 const socket_traits = @import("../../traits/socket.zig");
@@ -39,13 +40,13 @@ test "socket: POSIX UDP loopback send and recv" {
     const client_handle = try posix_socket.udpOpen(0);
     defer posix_socket.udpClose(client_handle) catch {};
 
-    // 127.0.0.1 in network byte order = 0x0100007f
+    // 127.0.0.1 的网络字节序为 0x0100007f
     const loopback_ip: u32 = 0x0100007f;
     const msg = "ping-posix-udp";
     const sent = try posix_socket.udpSendTo(client_handle, loopback_ip, server_port, msg);
     try testing.expectEqual(msg.len, sent);
 
-    // Give kernel a moment
+    // 给内核一点时间
     var buf: [64]u8 = undefined;
     var received = false;
     var attempts: usize = 0;
@@ -62,7 +63,7 @@ test "socket: POSIX UDP loopback send and recv" {
     }
     try testing.expect(received);
 
-    // Test zero-copy receive abstraction
+    // 测试零拷贝接收抽象
     const msg2 = "ping-zc";
     _ = try posix_socket.udpSendTo(client_handle, loopback_ip, server_port, msg2);
 

@@ -1,3 +1,4 @@
+//! 运行时状态、时钟与全局控制锁。
 const std = @import("std");
 const zabi = @import("zlstack_abi");
 const Mutex = @import("../../utils/mutex.zig").Mutex;
@@ -243,7 +244,9 @@ pub fn loadRuntimeConfig(allocator: std.mem.Allocator) void {
     loadRuntimeConfigIn(&default_runtime, allocator);
 }
 
-// ==== P1-3 盲区确定性单测：runtime 状态机 / 时钟 / worker 映射 / 配置加载 ====
+// ============================================================================
+// P1-3 盲区确定性单测：runtime 状态机 / 时钟 / worker 映射 / 配置加载
+// ============================================================================
 
 // Zig 0.16 std.c 不再导出 setenv/unsetenv；测试直接声明 libc extern（libc 已链接）。
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;

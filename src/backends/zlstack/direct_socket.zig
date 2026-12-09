@@ -1,3 +1,4 @@
+//! 进程内直连 socket 的 C ABI 绑定（direct 模式）。
 const std = @import("std");
 const socket_traits = @import("../../traits/socket.zig");
 const zabi = @import("zlstack_abi");
@@ -9,7 +10,7 @@ const SendRequest = socket_traits.SendRequest;
 pub const Error = zabi.Error;
 pub const EventType = zabi.EventType;
 
-// Re-export stats types
+// 再导出统计类型
 pub const StageStats = stats.StageStats;
 pub const SocketStageSnapshot = stats.SocketStageSnapshot;
 pub const globalStageStats = stats.globalStageStats;
@@ -29,7 +30,7 @@ const C_SendRequest = extern struct {
     len: usize,
 };
 
-// C ABI direct in-process bindings
+// C ABI 进程内直连绑定
 extern fn zl_init() callconv(.c) zabi.Error;
 extern fn zl_listener_create(port: u16) callconv(.c) u64;
 extern fn zl_listener_create_all(port: u16) callconv(.c) zabi.Error;
@@ -225,7 +226,7 @@ pub fn reapOnBatch(worker_id: u16, out: []SocketEvent) usize {
     return n;
 }
 
-// UDP stubs
+// UDP 桩实现
 pub const UdpHandle = u64;
 pub const UdpRecv = struct {
     n: usize,

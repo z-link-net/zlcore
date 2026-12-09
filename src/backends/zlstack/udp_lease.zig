@@ -1,13 +1,14 @@
+//! UDP 租约表，管理零拷贝接收描述符的槽位归属。
 const std = @import("std");
 const shm = @import("shm.zig");
 const swallowed = @import("../../utils/swallowed.zig");
 
-// The high bit distinguishes UDP leases from the legacy TCP slot handles.
-// Each slot's generation is never reset, including across sessions. The table
-// covers the daemon's current 65536-slot pool; larger pools fail closed.
-// Handles are process-local opaque values, not addresses or persistent IDs.
-// Conflicts observed before release quarantine the slot for the process lifetime.
-// This does not authenticate descriptors or recover leases after a crash.
+// 最高位用于区分 UDP 租约与旧版 TCP 槽位句柄。
+// 每个槽位的代际从不重置，跨会话亦然。该表
+// 覆盖 daemon 当前 65536 槽位池；更大的池按失败关闭处理。
+// 句柄是进程内不透明值，不是地址或持久 ID。
+// 释放前观察到的冲突会将槽位隔离至进程生命周期。
+// 这不会认证描述符，也不会在崩溃后恢复租约。
 const tagged = @as(u64, 1) << 63;
 const max_generation = (@as(u64, 1) << 30) - 1;
 const count = 65536;
@@ -19,7 +20,7 @@ const quarantined: u64 = @as(u64, 1) << 63;
 pub const UdpLeaseContext = struct {
     slots: [count]std.atomic.Value(u64) = [_]std.atomic.Value(u64){std.atomic.Value(u64).init(0)} ** count,
     ownership_generations: [count]std.atomic.Value(u64) = [_]std.atomic.Value(u64){std.atomic.Value(u64).init(0)} ** count,
-    /// SHM dependency handle; isolated lease tables can point at their own pool.
+    /// SHM 依赖句柄；隔离租约表可指向自己的池。
     shm_ctx: *shm.ShmContext = &shm.default_context,
 };
 
@@ -64,8 +65,8 @@ pub fn claimWithGenerationIn(ctx: *UdpLeaseContext, slot: u32, maybe_generation:
     while (true) {
         if (previous & quarantined != 0) return error.UdpLeaseBusy;
         if (previous & 3 != 0) {
-            // A slot may be reallocated after release begins. Only conflicts
-            // observed before that transition prove ambiguous ownership.
+            // 槽位可能在释放开始后被重新分配。只有在此转变
+            // 之前观察到的冲突才能证明所有权歧义。
             if (previous & 3 == releasing) return error.UdpLeaseBusy;
             if (entry.cmpxchgWeak(previous, previous | quarantined, .acq_rel, .acquire)) |actual| {
                 previous = actual;
@@ -88,8 +89,8 @@ pub fn claimWithGenerationIn(ctx: *UdpLeaseContext, slot: u32, maybe_generation:
     }
 }
 
-// Internal copy/cleanup operations reserve the slot until it is returned.
-// Unlike public leases, these reservations never escape the current call.
+// 内部拷贝/清理操作会预留槽位直到归还。
+// 与公有租约不同，这些预留绝不逃逸出当前调用。
 pub fn reserveIn(ctx: *UdpLeaseContext, slot: u32) !void {
     return reserveWithGenerationIn(ctx, slot, null);
 }
@@ -123,8 +124,8 @@ pub fn reserveWithGenerationIn(ctx: *UdpLeaseContext, slot: u32, maybe_generatio
     while (true) {
         if (previous & quarantined != 0) return error.UdpLeaseBusy;
         if (previous & 3 != 0) {
-            // A slot may be reallocated after release begins. Only conflicts
-            // observed before that transition prove ambiguous ownership.
+            // 槽位可能在释放开始后被重新分配。只有在此转变
+            // 之前观察到的冲突才能证明所有权歧义。
             if (previous & 3 == releasing) return error.UdpLeaseBusy;
             if (entry.cmpxchgWeak(previous, previous | quarantined, .acq_rel, .acquire)) |actual| {
                 previous = actual;
@@ -148,15 +149,15 @@ pub fn releaseReservedIn(ctx: *UdpLeaseContext, slot: u32) !void {
     return releaseReservedImpl(ctx, slot, false);
 }
 
-// Port cleanup retains the descriptor under the ring lock on release failure.
+// 释放失败时端口清理会在环锁下保留描述符。
 pub fn releaseReservedRetainedIn(ctx: *UdpLeaseContext, slot: u32) !void {
     return releaseReservedImpl(ctx, slot, true);
 }
 
-/// A slot must stop being claimable under its previous sidecar generation
-/// before it can be returned to the shared pool.
-/// Failure leaves physical ownership with this process; after a crash between
-/// these steps the slot requires separate quiescent recovery.
+/// 槽位必须在重新归还到共享池之前，
+/// 停止在其先前 sidecar 代际下被认领。
+/// 失败会使物理所有权留在本进程；若在这些步骤间崩溃，
+/// 该槽位需要单独的静默恢复。
 fn releaseOwnershipBeforeBuffer(ctx: *UdpLeaseContext, slot: u32) !void {
     const generation = ctx.ownership_generations[slot].load(.acquire);
     if (ctx.shm_ctx.udp_ownership_table) |table| {
@@ -180,8 +181,8 @@ fn releaseReservedImpl(ctx: *UdpLeaseContext, slot: u32, descriptor_retained: bo
         } else {
             if (state & quarantined != 0) return error.UdpLeaseBusy;
             try releaseOwnershipBeforeBuffer(ctx, slot);
-            // If a tracked release fails after the sidecar became idle, the
-            // slot stays unavailable; reusing its old descriptor is unsafe.
+            // 若在 sidecar 变为空闲后受跟踪的释放失败，
+            // 槽位保持不可用；复用其旧描述符是不安全的。
             ctx.shm_ctx.releaseBufferDirectChecked(slot) catch |err| {
                 if (descriptor_retained and ctx.shm_ctx.udp_ownership_table == null) entry.store(state & ~@as(u64, 3), .release);
                 return err;
@@ -192,7 +193,7 @@ fn releaseReservedImpl(ctx: *UdpLeaseContext, slot: u32, descriptor_retained: bo
     }
 }
 
-// Tests explicitly discard their injected corrupt descriptor before recovery.
+// 测试在恢复前显式丢弃其注入的损坏描述符。
 pub fn testOnlyUnquarantineIn(ctx: *UdpLeaseContext, slot: u32) void {
     if (!@import("builtin").is_test) @compileError("test-only recovery");
     const state = ctx.slots[slot].load(.acquire);
@@ -295,8 +296,8 @@ test "udp lease: failed local claim restores queued sidecar state" {
     const generation = try cell.begin();
     try cell.publish(generation);
     try std.testing.expectError(error.UdpLeaseBusy, claimWithGeneration(slot, generation));
-    // The descriptor remains in the ring and may be claimed after the local
-    // conflict has been resolved by its owner.
+    // 描述符留在环中，可在此本地冲突
+    // 由其所有者解决后被认领。
     try cell.claim(generation);
     try cell.release(generation);
 }
@@ -325,7 +326,7 @@ test "udp lease: rejected sidecar release does not return physical slot" {
         default_lease_context.slots[slot].store(old_state, .release);
         default_lease_context.ownership_generations[slot].store(old_generation, .release);
     }
-    // Cell is idle, so it refuses the borrowed-to-idle transition.
+    // Cell 空闲，因此拒绝 borrowed->idle 转变。
     const token: *anyopaque = @ptrFromInt(@as(usize, @intCast(tagged | (@as(u64, 7) << 32) | slot)));
     release(token);
     try std.testing.expectEqual(@as(u32, 1), refs[slot].load(.acquire));

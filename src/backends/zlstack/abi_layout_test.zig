@@ -1,4 +1,4 @@
-// abi_layout_test.zig — zlcore ↔ zlstack daemon 共享内存/IPC 的 extern struct
+//! zlcore 与 zlstack daemon 共享内存/IPC extern 结构布局的编译期见证与门禁。
 // 布局 witness（P1-3 门禁）。这些类型经 SHM/UDS 跨进程按字节共享，没有版本协商：
 // zlstack-abi 里任何字段增删、换序、换宽都会变成静默数据损坏。本文件用显式
 // 数值冻结 size/offset，布局一变测试即红，强制两仓同步评审（字段改名同样红：

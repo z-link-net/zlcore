@@ -1,4 +1,4 @@
-// dns_query_test.zig — 从 dns_query.zig 拆分出的单测套件与 Mock。
+//! 从 dns_query.zig 拆分出的 DNS 查询单测套件与 Mock。
 
 const std = @import("std");
 const wire = @import("dns_wire.zig");
@@ -343,14 +343,14 @@ test "dns: UDP truncated response triggers TCP fallback and resolves A" {
     var query = try dns_query.Query.initWithId("example.com", .{ .servers = &servers, .timeout_ms = 100, .deadline_ms = 500 }, 55);
     var mock: Mock = .{ .source = servers[0], .tcp_enabled = true };
 
-    // 1. Prepare truncated UDP response (TC bit set)
+    // 1. 准备被截断的 UDP 响应（置 TC 位）
     var udp_resp: [wire.max_message_len]u8 = undefined;
     const n = try wire.encodeAQuery(&udp_resp, "example.com", 55);
     udp_resp[2] = 0x83; // TC=1 (flags & 0x0200)
     udp_resp[3] = 0x80;
     mock.response = udp_resp[0..n];
 
-    // 2. Prepare full TCP response (2-byte length prefix + DNS message)
+    // 2. 准备完整 TCP 响应（2 字节长度前缀 + DNS 报文）
     var tcp_resp_buf: [1024]u8 = undefined;
     var tcp_dns_msg: [wire.max_message_len]u8 = undefined;
     const m = try wire.encodeAQuery(&tcp_dns_msg, "example.com", 55);
@@ -365,12 +365,12 @@ test "dns: UDP truncated response triggers TCP fallback and resolves A" {
     @memcpy(tcp_resp_buf[2 .. 2 + tcp_msg_len], tcp_dns_msg[0..tcp_msg_len]);
     mock.tcp_response = tcp_resp_buf[0 .. 2 + tcp_msg_len];
 
-    // Poll 1: UDP send
+    // 轮询 1：UDP 发送
     try std.testing.expectEqual(dns_query.Progress.pending, try query.poll(mock.transport(), 1));
-    // Poll 2: UDP recv (truncated) -> switches to TCP fallback
+    // 轮询 2：UDP 接收（被截断）-> 切换到 TCP 回退
     try std.testing.expectEqual(dns_query.Progress.pending, try query.poll(mock.transport(), 2));
     try std.testing.expectEqual(dns_query.Phase.tcp_connecting, query.phase);
-    // Connect, send, read the prefix, then read the answer.
+    // 连接、发送、读取前缀，然后读取应答。
     try std.testing.expectEqual(dns_query.Progress.pending, try query.poll(mock.transport(), 3));
     try std.testing.expect(mock.tcp_connected);
     try std.testing.expectEqual(@as(usize, 0), mock.tcp_sent_bytes);
@@ -446,7 +446,7 @@ test "dns: TCP fallback connect failure rotates to next upstream" {
 
     _ = try query.poll(mock.transport(), 1);
     _ = try query.poll(mock.transport(), 2);
-    // Poll 3: TCP connect fails -> rotates to server 2 and resets to UDP phase
+    // 轮询 3：TCP 连接失败 -> 轮换到服务器 2 并重置回 UDP 阶段
     _ = try query.poll(mock.transport(), 3);
     try std.testing.expectEqual(@as(usize, 1), query.server_index);
     try std.testing.expectEqual(dns_query.Phase.udp, query.phase);

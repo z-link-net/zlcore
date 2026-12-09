@@ -1,4 +1,4 @@
-// zlcore/src/impl/tls/custom_bio.zig
+//! Custom Memory BIO 零拷贝内存映射抽象。
 // 阶段三：Custom Memory BIO 零拷贝内存映射抽象
 // 直接绑定网络层 PacketBuf / SHM 共享内存环，杜绝中间临时堆内存中转与二次内存拷贝。
 

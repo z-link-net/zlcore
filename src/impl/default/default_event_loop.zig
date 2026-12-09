@@ -1,4 +1,4 @@
-// 默认事件循环实现（Mock/Dummy）：不依赖外部运行时，适用于单元测试和基本框架验证
+//! 默认事件循环实现（Mock/Dummy）：不依赖外部运行时，适用于单元测试和基本框架验证。
 const std = @import("std");
 const traits = @import("../../traits/event_loop.zig");
 

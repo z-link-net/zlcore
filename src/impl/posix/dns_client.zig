@@ -1,4 +1,4 @@
-//! DNS transport using nonblocking Linux UDP and TCP sockets.
+//! 基于非阻塞 Linux UDP/TCP socket 的 DNS 传输。
 const std = @import("std");
 const dns = @import("../../backends/zlstack/dns_query.zig");
 const linux = std.os.linux;

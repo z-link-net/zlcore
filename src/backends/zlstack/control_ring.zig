@@ -1,4 +1,4 @@
-// zlcore/src/backends/zlstack/control_ring.zig
+//! 基于共享内存的跨进程 SPSC 生命周期控制环读写原语。
 // 基于共享内存的跨进程 SPSC 生命周期控制环读写原语
 
 const std = @import("std");
@@ -27,9 +27,9 @@ pub fn popCloseBatch(ctrl: *AppControlShm, out: []AppCloseEntry) usize {
     return ctrl.popCloseBatch(out);
 }
 
-// ----------------------------------------------------------------------------
+// ============================================================================
 // 单元测试
-// ----------------------------------------------------------------------------
+// ============================================================================
 test "control_ring: control_ring push and pop batch operations" {
     var ctrl: AppControlShm = undefined;
     ctrl.init();

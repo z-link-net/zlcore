@@ -1,4 +1,4 @@
-// 默认加密实现：使用 Zig 标准库提供的 AEAD、哈希、HMAC、HKDF 和密钥交换算法
+//! 默认加密实现：使用 Zig 标准库提供的 AEAD、哈希、HMAC、HKDF 和密钥交换算法。
 const std = @import("std");
 const traits = @import("../../traits/crypto.zig");
 const secure_random = @import("../../utils/secure_random.zig");
@@ -360,7 +360,7 @@ test "default_crypto: DefaultCrypto basic operations" {
     defer dc.destroy();
     var crypto = dc.crypto();
 
-    // 1. Random bytes
+    // 1. 随机字节
     var rand_buf: [16]u8 = undefined;
     crypto.randomBytes(&rand_buf);
     var all_zero = true;
@@ -372,7 +372,7 @@ test "default_crypto: DefaultCrypto basic operations" {
     }
     try std.testing.expect(!all_zero);
 
-    // 2. AEAD: aes_128_gcm, aes_256_gcm, chacha20_poly1305
+    // 2. AEAD：aes_128_gcm、aes_256_gcm、chacha20_poly1305
     const plaintext = "Hello QUIC World!";
     const aad = "some associated data";
 
@@ -389,18 +389,18 @@ test "default_crypto: DefaultCrypto basic operations" {
         var nonce: [12]u8 = undefined;
         crypto.randomBytes(&nonce);
 
-        // Init
+        // 初始化
         const ctx = try crypto.aeadInit(algo, key, &nonce);
         defer crypto.aeadDeinit(ctx);
 
-        // Encrypt
+        // 加密
         const ciphertext = try allocator.alloc(u8, plaintext.len);
         defer allocator.free(ciphertext);
         var tag: [16]u8 = undefined;
         const enc_len = try crypto.aeadEncrypt(ctx, ciphertext, plaintext, aad, &tag);
         try std.testing.expectEqual(plaintext.len, enc_len);
 
-        // Decrypt
+        // 解密
         const decrypted = try allocator.alloc(u8, plaintext.len);
         defer allocator.free(decrypted);
         const dec_len = try crypto.aeadDecrypt(ctx, decrypted, ciphertext, aad, &tag);
@@ -408,7 +408,7 @@ test "default_crypto: DefaultCrypto basic operations" {
         try std.testing.expectEqualSlices(u8, plaintext, decrypted);
     }
 
-    // 3. Hash: sha256, sha384, sha512
+    // 3. 哈希：sha256、sha384、sha512
     inline for (std.meta.tags(traits.HashAlgorithm)) |algo| {
         const ctx = try crypto.hashInit(algo);
         defer crypto.hashDeinit(ctx);
@@ -421,7 +421,7 @@ test "default_crypto: DefaultCrypto basic operations" {
         var digest: [64]u8 = undefined;
         const digest_len = try crypto.hashFinal(ctx, &digest);
 
-        // Verify with std.crypto
+        // 使用 std.crypto 校验
         var expected_digest: [64]u8 = undefined;
         const expected_len: usize = switch (algo) {
             .sha256 => len: {
@@ -442,7 +442,7 @@ test "default_crypto: DefaultCrypto basic operations" {
         try std.testing.expectEqualSlices(u8, expected_digest[0..expected_len], digest[0..digest_len]);
     }
 
-    // 4. HMAC: sha256, sha384, sha512
+    // 4. HMAC：sha256、sha384、sha512
     inline for (std.meta.tags(traits.HashAlgorithm)) |algo| {
         const hmac_key = "hmac key secret";
         const ctx = try crypto.hmacInit(algo, hmac_key);
@@ -456,7 +456,7 @@ test "default_crypto: DefaultCrypto basic operations" {
         var mac: [64]u8 = undefined;
         const mac_len = try crypto.hmacFinal(ctx, &mac);
 
-        // Verify with std.crypto
+        // 使用 std.crypto 校验
         var expected_mac: [64]u8 = undefined;
         const expected_len: usize = switch (algo) {
             .sha256 => len: {
@@ -477,7 +477,7 @@ test "default_crypto: DefaultCrypto basic operations" {
         try std.testing.expectEqualSlices(u8, expected_mac[0..expected_len], mac[0..mac_len]);
     }
 
-    // 5. HKDF: sha256, sha384, sha512
+    // 5. HKDF：sha256、sha384、sha512
     inline for (std.meta.tags(traits.HashAlgorithm)) |algo| {
         const salt = "salt";
         const ikm = "initial keying material";
@@ -497,7 +497,7 @@ test "default_crypto: DefaultCrypto basic operations" {
         try std.testing.expectEqual(okm.len, exp_len);
     }
 
-    // 6. Key Exchange: x25519
+    // 6. 密钥交换：x25519
     var priv_a: [32]u8 = undefined;
     var pub_a: [32]u8 = undefined;
     try crypto.keyExchangeGenerate(.x25519, &pub_a, &priv_a);

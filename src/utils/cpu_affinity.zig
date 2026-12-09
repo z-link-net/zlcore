@@ -1,4 +1,4 @@
-// CPU 亲和性绑定工具，用于将当前线程绑定到指定的物理 CPU 核心
+//! CPU 亲和性绑定工具，使用 sched_setaffinity 将当前线程绑定到指定核心。
 // 利用 sched_setaffinity 系统调用设置线程的 CPU 亲和性掩码
 const std = @import("std");
 

@@ -1,4 +1,4 @@
-// TLS 1.3 HKDF / transcript-hash helpers extracted from tls_handshake.zig.
+//! TLS 1.3 HKDF 与 transcript-hash 辅助函数。
 const std = @import("std");
 const crypto = std.crypto;
 const Sha256 = crypto.hash.sha2.Sha256;

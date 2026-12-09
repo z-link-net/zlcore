@@ -1,4 +1,4 @@
-// impl/quic/quic_crypto.zig
+//! QUIC 加密适配层，实现 zlquic 的 CryptoProvider 接口。
 // QUIC 加密适配层 — 实现 zlquic 的 CryptoProvider 接口
 //
 // 职责边界：
@@ -91,7 +91,9 @@ pub const QuicCryptoProvider = struct {
         .randomBytes = randomBytes,
     };
 
-    // === AEAD ===
+    // ============================================================================
+    // AEAD
+    // ============================================================================
 
     fn aeadCreate(ptr: *anyopaque, algo: cp.AeadAlgorithm, key: []const u8, iv: []const u8) anyerror!cp.AeadCtx {
         const self: *QuicCryptoProvider = @ptrCast(@alignCast(ptr));
@@ -290,7 +292,9 @@ pub const QuicCryptoProvider = struct {
         self.allocator.destroy(wrapper);
     }
 
-    // === HKDF ===
+    // ============================================================================
+    // HKDF
+    // ============================================================================
 
     fn hkdfExtract(ptr: *anyopaque, algo: cp.HashAlgorithm, out: []u8, salt: []const u8, ikm: []const u8) anyerror!usize {
         _ = ptr;
@@ -343,7 +347,9 @@ pub const QuicCryptoProvider = struct {
         }
     }
 
-    // === Header Protection ===
+    // ============================================================================
+    // Header Protection
+    // ============================================================================
 
     fn hpCreate(ptr: *anyopaque, hp_key: []const u8) anyerror!cp.HpCtx {
         const self: *QuicCryptoProvider = @ptrCast(@alignCast(ptr));
@@ -374,7 +380,9 @@ pub const QuicCryptoProvider = struct {
         self.allocator.destroy(wrapper);
     }
 
-    // === 随机数 ===
+    // ============================================================================
+    // 随机数
+    // ============================================================================
 
     fn randomBytes(ptr: *anyopaque, out: []u8) void {
         _ = ptr;
@@ -480,14 +488,14 @@ test "quic_crypto: QuicCryptoProvider Initial Secrets derivation (RFC 9001 Appen
     const dcid = [_]u8{ 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08 };
     const sec = try cp.deriveInitialSecrets(provider, &dcid);
 
-    // Client Key Vector: 1f369613dd76d5467730efcbe3b1a22d
+    // 客户端 Key Vector：1f369613dd76d5467730efcbe3b1a22d
     const exp_client_key = [_]u8{
         0x1f, 0x36, 0x96, 0x13, 0xdd, 0x76, 0xd5, 0x46,
         0x77, 0x30, 0xef, 0xcb, 0xe3, 0xb1, 0xa2, 0x2d,
     };
     try std.testing.expectEqualSlices(u8, &exp_client_key, &sec.client_key);
 
-    // Server Key Vector: cf3a5331653c364c88f0f379b6067e37
+    // 服务端 Key Vector：cf3a5331653c364c88f0f379b6067e37
     const exp_server_key = [_]u8{
         0xcf, 0x3a, 0x53, 0x31, 0x65, 0x3c, 0x36, 0x4c,
         0x88, 0xf0, 0xf3, 0x79, 0xb6, 0x06, 0x7e, 0x37,

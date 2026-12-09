@@ -1,4 +1,4 @@
-// tls_handshake.zig — TLS 1.3 握手状态机（zlcore 核心加密模块）
+//! TLS 1.3 握手状态机（zlcore 核心加密模块）。
 // 基于 Zig 标准库 crypto 原语实现 RFC 8446 服务端完整握手。
 // 支持 ECDHE(X25519) + ECDSA(P-256) 完整状态机：
 //   - TLS_AES_128_GCM_SHA256 / TLS_CHACHA20_POLY1305_SHA256 / 0xCCA8 -> HKDF-SHA256
@@ -96,7 +96,7 @@ pub const HandshakeState = enum {
     closed,
 };
 
-/// TLS 1.3 ContentType
+/// TLS 1.3 内容类型。
 pub const ContentType = enum(u8) {
     invalid = 0,
     change_cipher_spec = 20,
@@ -434,7 +434,9 @@ pub fn buildServerHelloResponse(keys: *HandshakeKeys, out: []u8) !usize {
     return buildServerHelloResponseWithCreds(keys, &creds, out);
 }
 
-// ==== P1 拆分：以下 helper 全部由 buildServerHelloResponseWithCreds 机械搬移 ====
+// ============================================================================
+// P1 拆分：以下 helper 全部由 buildServerHelloResponseWithCreds 机械搬移
+// ============================================================================
 // 拆分原则：按 RFC 8446 服务端飞行（ServerHello / Handshake Secrets / EE / Cert /
 // CertificateVerify / Finished / Application Secrets）划分边界，代码段字节级不变，
 // 仅函数化并参数化跨段引用的局部量；transcript.update 调用点与顺序保持原样。
@@ -444,7 +446,9 @@ fn writeServerHelloRecord(keys: *HandshakeKeys, out: []u8) !usize {
     if (out.len < 2048) return error.HandshakeBufferTooSmall;
     var tx_p: usize = 0;
 
-    // === Record 1: ServerHello ===
+    // ============================================================================
+    // Record 1: ServerHello
+    // ============================================================================
     out[tx_p] = 0x16; // Handshake
     out[tx_p + 1] = 0x03;
     out[tx_p + 2] = 0x03;
@@ -480,7 +484,7 @@ fn writeServerHelloRecord(keys: *HandshakeKeys, out: []u8) !usize {
     tx_p += 2;
     const sh_ext_start = tx_p;
 
-    // supported_versions (0x002b) -> TLS 1.3 (0x0304)
+    // supported_versions（0x002b）-> TLS 1.3（0x0304）
     std.mem.writeInt(u16, out[tx_p..][0..2], 0x002b, .big);
     tx_p += 2;
     std.mem.writeInt(u16, out[tx_p..][0..2], 2, .big);
@@ -488,7 +492,7 @@ fn writeServerHelloRecord(keys: *HandshakeKeys, out: []u8) !usize {
     std.mem.writeInt(u16, out[tx_p..][0..2], 0x0304, .big);
     tx_p += 2;
 
-    // key_share (0x0033)
+    // key_share（0x0033）
     std.mem.writeInt(u16, out[tx_p..][0..2], 0x0033, .big);
     tx_p += 2;
     if (keys.is_pqc_hybrid) {
@@ -544,7 +548,9 @@ const ServerFlightCrypto = struct {
 
 /// 派生 Handshake 流量密钥并写入 keys（RFC 8446 §7.1）。
 fn deriveHandshakeCrypto(keys: *HandshakeKeys) ServerFlightCrypto {
-    // === 派生 Handshake Secrets (RFC 8446 §7.1) ===
+    // ============================================================================
+    // 派生 Handshake Secrets (RFC 8446 §7.1)
+    // ============================================================================
     // 哈希算法由协商套件决定：0x1302(AES-256-GCM-SHA384) → SHA-384，其余 → SHA-256。
     // 所有秘密长度均取 Hash.length，禁止硬编码 32。
     const kind = hashKindFor(keys.cipher_suite);
@@ -613,14 +619,14 @@ fn deriveHandshakeCrypto(keys: *HandshakeKeys) ServerFlightCrypto {
 /// 加密载荷消息 1: EncryptedExtensions（含 ALPN 协商结果），并累积 Transcript。
 fn appendEncryptedExtensions(keys: *HandshakeKeys, enc_plain: []u8) usize {
     var ep: usize = 0;
-    // 1. EncryptedExtensions (0x08)
+    // 1. EncryptedExtensions（0x08）
     const ee_start = ep;
     enc_plain[ep] = 0x08;
     switch (keys.negotiated_alpn) {
         .h2 => {
-            // ALPN extension: type(2)=0x0010, ext_len(2)=0x0005, list_len(2)=0x0003, proto_len(1)=2, "h2"(2)
-            // Handshake header: type=0x08, len=3 bytes = 0x00, 0x00, 0x0b (11)
-            // Extensions list length: 2 bytes = 0x00, 0x09 (9)
+            // ALPN 扩展：type(2)=0x0010, ext_len(2)=0x0005, list_len(2)=0x0003, proto_len(1)=2, "h2"(2)
+            // 握手首部：type=0x08, len=3 字节 = 0x00, 0x00, 0x0b (11)
+            // 扩展列表长度：2 字节 = 0x00, 0x09 (9)
             enc_plain[ep + 1] = 0x00;
             enc_plain[ep + 2] = 0x00;
             enc_plain[ep + 3] = 0x0b;
@@ -638,7 +644,7 @@ fn appendEncryptedExtensions(keys: *HandshakeKeys, enc_plain: []u8) usize {
             ep += 15;
         },
         .h3 => {
-            // ALPN extension: type(2)=0x0010, ext_len(2)=0x0005, list_len(2)=0x0003, proto_len(1)=2, "h3"(2)
+            // ALPN 扩展：type(2)=0x0010, ext_len(2)=0x0005, list_len(2)=0x0003, proto_len(1)=2, "h3"(2)
             enc_plain[ep + 1] = 0x00;
             enc_plain[ep + 2] = 0x00;
             enc_plain[ep + 3] = 0x0b;
@@ -656,9 +662,9 @@ fn appendEncryptedExtensions(keys: *HandshakeKeys, enc_plain: []u8) usize {
             ep += 15;
         },
         .http_1_1 => {
-            // ALPN extension: type(2)=0x0010, ext_len(2)=0x000b (11), list_len(2)=0x0009, proto_len(1)=8, "http/1.1"(8)
-            // Handshake header: type=0x08, len=3 bytes = 0x00, 0x00, 0x11 (17)
-            // Extensions list length: 2 bytes = 0x00, 0x0f (15)
+            // ALPN 扩展：type(2)=0x0010, ext_len(2)=0x000b (11), list_len(2)=0x0009, proto_len(1)=8, "http/1.1"(8)
+            // 握手首部：type=0x08, len=3 字节 = 0x00, 0x00, 0x11 (17)
+            // 扩展列表长度：2 字节 = 0x00, 0x0f (15)
             enc_plain[ep + 1] = 0x00;
             enc_plain[ep + 2] = 0x00;
             enc_plain[ep + 3] = 0x11;
@@ -707,7 +713,7 @@ fn appendEncryptedExtensions(keys: *HandshakeKeys, enc_plain: []u8) usize {
 /// 加密载荷消息 2: Certificate（单证书 entry），并累积 Transcript。
 fn appendCertificateMessage(keys: *HandshakeKeys, creds: *const CertificateCredentials, entries: ?[]const u8, enc_plain: []u8, start_ep: usize) !usize {
     var ep = start_ep;
-    // 2. Certificate (0x0b)
+    // 2. Certificate（0x0b）
     const cert_start = ep;
     enc_plain[ep] = 0x0b;
     ep += 4; // reserve 3 bytes len
@@ -738,7 +744,7 @@ fn appendCertificateMessage(keys: *HandshakeKeys, creds: *const CertificateCrede
         @memcpy(enc_plain[ep..][0..chain.len], chain);
         ep += chain.len;
     } else {
-        // Certificate entry
+        // 证书条目
         const cert_entry_len_pos = ep;
         ep += 3;
         // 缓冲区溢出检查：cert_der + OCSP 扩展 + 后续 CV/Finished 需要约 200+ 字节余量
@@ -915,7 +921,9 @@ pub fn buildServerHelloResponseWithCreds(keys: *HandshakeKeys, creds: *const Cer
 pub fn buildServerHelloResponseWithChain(keys: *HandshakeKeys, creds: *const CertificateCredentials, entries: ?[]const u8, out: []u8) !usize {
     var tx_p: usize = try writeServerHelloRecord(keys, out);
 
-    // === Record 2: ChangeCipherSpec ===
+    // ============================================================================
+    // Record 2: ChangeCipherSpec
+    // ============================================================================
     out[tx_p] = 0x14;
     out[tx_p + 1] = 0x03;
     out[tx_p + 2] = 0x03;
@@ -926,7 +934,9 @@ pub fn buildServerHelloResponseWithChain(keys: *HandshakeKeys, creds: *const Cer
 
     const flight = deriveHandshakeCrypto(keys);
 
-    // === 构建 Encrypted Handshake Payload (EE + Cert + CV + Finished) ===
+    // ============================================================================
+    // 构建 Encrypted Handshake Payload (EE + Cert + CV + Finished)
+    // ============================================================================
     var enc_plain: [MAX_ENCRYPTED_FLIGHT]u8 = undefined;
     var ep: usize = appendEncryptedExtensions(keys, &enc_plain);
     ep = try appendCertificateMessage(keys, creds, entries, &enc_plain, ep);
@@ -938,7 +948,9 @@ pub fn buildServerHelloResponseWithChain(keys: *HandshakeKeys, creds: *const Cer
 
     const key_len = flight.key_len;
 
-    // === Record 3+: Encrypted Handshake Records (0x17) ===
+    // ============================================================================
+    // Record 3+: Encrypted Handshake Records (0x17)
+    // ============================================================================
     // 大证书链 + OCSP staple 可能超过单条 TLS record 的 16 KiB 限制，按 16000B 分片；
     // 每片追加 inner ContentType 0x16，接收端按顺序拼接握手消息。
     var offset: usize = 0;
@@ -1155,7 +1167,7 @@ test "tls_handshake: TLS 1.3 ALPN negotiation h2 and http/1.1" { // 构造带 AL
     var pos: usize = 47;
     const ext_start = pos;
 
-    // supported_groups + key_share (x25519)
+    // supported_groups + key_share（x25519）
     std.mem.writeInt(u16, ch_buf[pos..][0..2], 0x0033, .big); // key_share
     pos += 2;
     std.mem.writeInt(u16, ch_buf[pos..][0..2], 2 + 2 + 2 + 32, .big);
@@ -1187,7 +1199,7 @@ test "tls_handshake: TLS 1.3 ALPN negotiation h2 and http/1.1" { // 构造带 AL
     @memcpy(ch_buf[pos .. pos + 8], "http/1.1");
     pos += 8;
 
-    // extensions length
+    // 扩展长度
     std.mem.writeInt(u16, ch_buf[45..47][0..2], @intCast(pos - ext_start), .big);
     const body_len = pos - 4;
     ch_buf[1] = @intCast((body_len >> 16) & 0xFF);
@@ -1237,7 +1249,7 @@ test "tls_handshake: TLS 1.3 Post-Quantum Cryptography (ML-KEM-768 + X25519 hybr
     var pos: usize = 49;
     const ext_start = pos;
 
-    // supported_versions (0x002b) -> TLS 1.3 (0x0304)
+    // supported_versions（0x002b）-> TLS 1.3（0x0304）
     std.mem.writeInt(u16, ch_buf[pos..][0..2], 0x002b, .big);
     pos += 2;
     std.mem.writeInt(u16, ch_buf[pos..][0..2], 3, .big);
@@ -1265,7 +1277,7 @@ test "tls_handshake: TLS 1.3 Post-Quantum Cryptography (ML-KEM-768 + X25519 hybr
     @memcpy(ch_buf[pos..][0..32], &client_x25519_kp.public_key);
     pos += 32;
 
-    // extensions length
+    // 扩展长度
     std.mem.writeInt(u16, ch_buf[47..49][0..2], @intCast(pos - ext_start), .big);
     const body_len = pos - 4;
     ch_buf[1] = @intCast((body_len >> 16) & 0xFF);

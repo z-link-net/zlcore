@@ -1,4 +1,4 @@
-// 双 daemon 端到端探针：由 scripts/multi_instance_e2e.sh 设置环境变量后运行。
+//! 双 daemon 端到端探针，验证多个独立 ZlstackContext 互不影响。
 // 每个实例使用完全独立的 ZlstackContext 子上下文，验证 init/listen/accept/send/recv/destroy
 // 互不影响。环境缺失时作为普通测试跳过。
 

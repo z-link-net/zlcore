@@ -1,4 +1,4 @@
-// zlcore/src/impl/tls/sw_engine.zig
+//! 软件零拷贝 TLS 引擎实现（纯 Zig std.crypto 替代 OpenSSL）。
 // 阶段三：软件零拷贝 TLS 引擎实现（Task 7.1: 纯 Zig std.crypto 替代 OpenSSL）
 // 完整落地 zlcore.traits.tls.Tls, TlsServer, TlsClient, TlsConfig 规范，
 // 基于 Custom Memory BIO 与 std.crypto.aead 原语消除中间临时堆内存拷贝，并支持密钥材料提取以联动底层硬件卸载。
@@ -574,7 +574,7 @@ pub const SoftwareTls = struct {
         self.allocator.destroy(self);
     }
 
-    /// P0-5: 归还已关闭的服务端连接到池中（而非无限堆积）。
+    /// 归还已关闭的服务端连接到池中（而非无限堆积）（P0-5）。
     /// 上层在 server.close() 后调用此方法释放连接对象，避免 server_pool 无限增长。
     /// 连接对象直接销毁而非复用——TLS 连接状态不可安全复用（nonce/seq 不可重置）。
     pub fn releaseServer(self: *SoftwareTls, server_conn: *SoftwareServerConn) void {

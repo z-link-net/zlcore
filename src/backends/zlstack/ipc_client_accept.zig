@@ -1,4 +1,4 @@
-// ipc_client_accept.zig — 从 ipc_client.zig 拆分出的连接接受与批量 accept 数据路径。
+//! 从 ipc_client.zig 拆分出的连接接受与批量 accept 数据路径。
 
 const std = @import("std");
 const zabi = @import("zlstack_abi");
@@ -22,9 +22,9 @@ const AcceptBatchReq = zabi.ipc.AcceptBatchReq;
 const AcceptBatchResp = zabi.ipc.AcceptBatchResp;
 
 pub fn invalidateAcceptConnectionIn(zlctx: *ZlstackContext, c: *ipc.IpcConnection) void {
-    // The main UDS connection owns registration, bind, connect, and async
-    // events. Only retire a dedicated accept connection here; losing it must
-    // never tear down the App or the physical IO plane.
+    // 主 UDS 连接负责注册、绑定、连接与异步
+    // 事件。此处只退役专用 accept 连接；丢失它绝不能
+    // 拆除 App 或物理 IO 面。
     if (c == &zlctx.ipc_ctx.ipc_connections[0]) return;
     const fd = c.uds_fd;
     if (fd >= 0) {
@@ -43,14 +43,14 @@ pub fn invalidateAcceptConnection(c: *ipc.IpcConnection) void {
     invalidateAcceptConnectionIn(default_zlstack_context, c);
 }
 
-/// Pick the best IpcConnection for an accept_conn IPC call.
-/// Uses round-robin across available connections (all have per-conn epoll).
-/// Connections index 1..N have their own backend_epoll_fd; index 0 is main.
+/// 为 accept_conn IPC 调用挑选最合适的 IpcConnection。
+/// 在可用连接间轮询（均拥有每连接 epoll）。
+/// 索引 1..N 的连接拥有自己的 backend_epoll_fd；索引 0 为主连接。
 fn pickAcceptConnIn(zlctx: *ZlstackContext) *ipc.IpcConnection {
     const count = zlctx.ipc_ctx.ipc_connection_count;
     if (count <= 1) return &zlctx.ipc_ctx.ipc_connections[0];
-    // Pick exclusively from dedicated accept connections 1..(count-1).
-    // Connection 0 is reserved for main waitOn epoll & control transactions.
+    // 只从专用 accept 连接 1..(count-1) 中挑选。
+    // 连接 0 保留给主 waitOn epoll 与控制事务。
     const dedicated_count = count - 1;
     const start = zlctx.ipc_ctx.accept_conn_rr.fetchAdd(1, .monotonic) % @as(u32, @intCast(dedicated_count));
     for (0..dedicated_count) |offset| {
@@ -58,8 +58,8 @@ fn pickAcceptConnIn(zlctx: *ZlstackContext) *ipc.IpcConnection {
         const c = &zlctx.ipc_ctx.ipc_connections[idx];
         if (c.ipc_connected and c.uds_fd >= 0 and c.backend_epoll_fd >= 0) return c;
     }
-    // A transiently lost accept pool is recoverable through the main UDS
-    // connection. The next process initialization can repopulate the pool.
+    // 暂时丢失的 accept 池可通过主 UDS 连接恢复。
+    // 下次进程初始化可重新填充该池。
     return &zlctx.ipc_ctx.ipc_connections[0];
 }
 
@@ -93,10 +93,10 @@ pub fn accept(listener_id: u64) !u64 {
 
 pub fn acceptOnIn(zlctx: *ZlstackContext, listener_id: u64, _worker_id: u16) !u64 {
     _ = _worker_id;
-    // P0-PERF: Use per-connection parallel IPC path for accept_conn.
-    // Instead of acquiring the global control_mutex and serializing on uds_fd,
-    // pick an IpcConnection via round-robin — each has its own mutex,
-    // allowing up to ipc_connection_count (≤4) concurrent accept() calls.
+    // P0-PERF: accept_conn 使用每连接并行 IPC 路径。
+    // 不再获取全局 control_mutex 并在 uds_fd 上串行化，
+    // 而是通过轮询挑选 IpcConnection——各自拥有互斥锁，
+    // 允许最多 ipc_connection_count（≤4）个并发 accept() 调用。
     if (zlctx.ipc_ctx.ipc_connection_count == 0 or zlctx.ipc_ctx.uds_fd == -1) return error.NotConnected;
     const req = AcceptConnReq{ .listener_id = listener_id };
     var rx_fd: i32 = -1;
@@ -244,8 +244,8 @@ pub fn acceptBatch(listener_id: u64, max_count: usize, out_conns: []u64) !usize 
     return acceptBatchIn(default_zlstack_context, listener_id, max_count, out_conns);
 }
 
-/// The Poller deadline covers readiness waiting, so its SHM path cannot
-/// enter a synchronous UDS accept when a wake hint has no queued connection.
+/// Poller 截止时间覆盖就绪等待，因此其 SHM 路径不会
+/// 在唤醒提示无排队连接时进入同步 UDS accept。
 pub fn acceptBatchLocalIn(zlctx: *ZlstackContext, listener_id: u64, max_count: usize, out_conns: []u64) !usize {
     return acceptBatchImplIn(zlctx, listener_id, max_count, out_conns, false);
 }
@@ -265,8 +265,8 @@ fn acceptBatchImplIn(zlctx: *ZlstackContext, listener_id: u64, max_count: usize,
     if (zlctx.shm_ctx.control_shm) |ctrl| {
         var entries: [zabi.ipc.ACCEPT_BATCH_MAX]zabi.AppAcceptEntry = undefined;
         const depth_before = ctrl.getAcceptDepth();
-        // Keep the shared FIFO head routed to its owning listener. A batch
-        // notification is only a wake hint; the ring entry is authoritative.
+        // 保持共享 FIFO 队首路由到其所属监听器。批量
+        // 通知只是唤醒提示；环条目才是权威。
         const popped = ctrl.popAcceptBatchForListener(listener_id, entries[0..want]);
         if (popped == 0 and depth_before > 0) return error.ListenerMismatch;
         if (popped > 0) {

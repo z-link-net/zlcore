@@ -1,5 +1,5 @@
-//! 纯 Zig TLS 1.3 over TCP 客户端：复用 zlquic 的 TLS 握手与 zlcore 的记录层，
-//! 为 DoT/DoH 等上层应用提供不依赖 std.crypto.tls.Client/OpenSSL 的 ML-DSA 客户端路径。
+//! 纯 Zig TLS 1.3 over TCP 客户端。
+//! 复用 zlquic 的 TLS 握手与 zlcore 的记录层，为 DoT/DoH 等上层应用提供不依赖 std.crypto.tls.Client/OpenSSL 的 ML-DSA 客户端路径。
 
 const std = @import("std");
 const zlquic = @import("zlquic");

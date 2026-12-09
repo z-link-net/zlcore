@@ -1,4 +1,4 @@
-// udp.zig
+//! UDP 协议抽象（zlcore 平台层）。
 // UDP 协议抽象（zlcore 平台层）
 //
 // P3-21: 模块职责文档
@@ -69,7 +69,7 @@ pub inline fn releaseZcBuffer(zc_handle: *anyopaque) void {
 
 pub const UdpDatagramView = socket_traits.UdpDatagramView;
 
-/// P1: 结构化零拷贝数据报接收（直接拿到包含对端 IP、端口与租约的视图）
+/// 结构化零拷贝数据报接收（直接拿到包含对端 IP、端口与租约的视图）（P1）
 pub inline fn recvDatagramZc(handle: Handle) !UdpDatagramView {
     return try backend_socket.recvUdpZc(handle);
 }
@@ -164,8 +164,8 @@ test "udp: posix transmit batch sends the successful prefix" {
     const received = try recv(receiver, &buffer);
     try testing.expectEqualStrings("one", buffer[0..received.n]);
 
-    // This legacy destination type has no IPv6 address. Stop at that
-    // descriptor without submitting the valid suffix.
+    // 该旧版目的地类型没有 IPv6 地址。在该描述符处
+    // 停止，不提交有效后缀。
     const ipv6_then_ipv4 = [_]Datagram{
         .{ .data = "v6", .len = 2, .dst_addr = .{ .family = .ipv6, .ip = 0, .port = dst.port } },
         .{ .data = "after-v6", .len = 8, .dst_addr = dst },

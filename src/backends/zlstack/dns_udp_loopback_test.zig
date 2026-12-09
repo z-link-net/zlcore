@@ -1,5 +1,5 @@
-//! DNS state machine over real kernel UDP sockets for protocol integration only.
-//! This test does not exercise the zlstack shared-memory or AF_XDP datapath.
+//! 基于真实内核 UDP socket 的 DNS 状态机测试，仅用于协议集成。
+//! 本测试不覆盖 zlstack 共享内存或 AF_XDP 数据面。
 const std = @import("std");
 const dns = @import("dns_query.zig");
 const linux = std.os.linux;

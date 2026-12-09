@@ -1,4 +1,4 @@
-// impl/quic/quic_transport.zig
+//! QUIC 传输适配层，实现 zlquic 的 TransportProvider 接口。
 // QUIC 传输适配层 — 实现 zlquic 的 TransportProvider 接口
 //
 // 职责边界：

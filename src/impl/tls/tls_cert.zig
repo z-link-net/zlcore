@@ -1,4 +1,4 @@
-// tls_cert.zig — 内置默认证书/凭据域（自 tls_handshake.zig 拆出，P2-2 文件级拆分）。
+//! 内置默认证书/凭据域。
 // 持有 DEFAULT_* 证书材料、PEM/DER 解析与 CertificateCredentials 生命周期；
 // tls_handshake.zig 通过别名保持 `tls_handshake.CertificateCredentials` 等原路径兼容。
 
@@ -237,7 +237,7 @@ pub const CertificateCredentials = struct {
         const scan_start: usize = if (key_der.len > 32) 32 else 0;
         idx = scan_start;
         while (idx + 34 <= key_der.len) : (idx += 1) {
-            // OCTET STRING tag (0x04) + length (0x20 = 32 bytes) = ECDSA P-256 private key
+            // OCTET STRING 标签 (0x04) + 长度 (0x20 = 32 字节) = ECDSA P-256 私钥
             if (key_der[idx] == 0x04 and key_der[idx + 1] == 0x20) {
                 // 验证前一个字节是 SEQUENCE 元素的一部分（0x02 INTEGER tag for version 或 0x04 已匹配）
                 // 以及后续有足够的空间

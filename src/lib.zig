@@ -1,4 +1,4 @@
-// zlcore 核心库入口文件
+//! zlcore 核心库入口，统一导出 traits、impl、utils 三层模块。
 // 统一导出三层模块：traits（抽象接口）、impl（默认实现）、utils（通用工具）
 const std = @import("std");
 const build_options = @import("build_options");
@@ -15,7 +15,7 @@ pub const std_options: std.Options = .{
 // 避免直接依赖 zlstack-abi（保持 zlcore 作为唯一外部契约面）。
 pub const zabi = @import("zlstack_abi");
 
-/// DNS query engine and explicit transports for applications that select at runtime.
+/// 供运行时选择的 DNS 查询引擎与显式传输实现。
 pub const dns = struct {
     pub const query = @import("backends/zlstack/dns_query.zig");
     pub const wire = @import("backends/zlstack/dns_wire.zig");
@@ -182,7 +182,9 @@ pub const quic = struct {
     // QUIC TLS 握手适配层：实现 zlquic.TlsHandshakeProvider，复用 zlcore.tls_handshake
     pub const tls_handshake_provider = @import("impl/quic/quic_tls_handshake.zig");
 
-    // ===== facade：上层（zlwebserver）访问 QUIC 能力的唯一入口 =====
+    // ============================================================================
+    // facade：上层（zlwebserver）访问 QUIC 能力的唯一入口
+    // ============================================================================
     // 引擎选择工厂 + 抽象驱动句柄。把 native/hybrid 的 comptime 能力门控与
     // 运行时回退收敛到 zlcore 一处，使 zlwebserver 无需再直接依赖 zlquic。
     pub const facade = @import("impl/quic/quic_facade.zig");

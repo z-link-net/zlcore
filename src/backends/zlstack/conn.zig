@@ -1,3 +1,4 @@
+//! 连接对象与连接表管理（空闲池、状态机与分片）。
 const std = @import("std");
 const zabi = @import("zlstack_abi");
 const Mutex = @import("../../utils/mutex.zig").Mutex;
@@ -26,32 +27,32 @@ pub const ZcBuffer = struct {
 };
 
 pub const Connection = struct {
-    /// P0-TASK9 2026-09-09: 空闲链表指针（release 后进入池，重用时校验 conn_id）。
+    /// 空闲链表指针（release 后进入池，重用时校验 conn_id）（历史任务 9）。
     /// 连接对象不再立即 destroy，而是回收入空闲池 —— 这保证线程本地
     /// Local Conn Cache 中缓存的指针永不离散（never freed），
     /// 消除 shard map 删除与新连接建立之间的悬挂指针窗口。
     free_next: ?*Connection = null,
     conn_id: u64,
-    /// P3-17: state 会被其他线程观测（getStateById、统计面）。所有跨线程读写
+    /// state 会被其他线程观测（getStateById、统计面）。所有跨线程读写（P3-17）
     /// 必须走 getState()/setState()；直接访问字段仅允许在对象尚未发布
     /// （构造、池化复用前）的路径。
     state: ConnState,
-    /// Terminal RX allocation failure: queued prefix remains readable, but no
-    /// later descriptors may be accepted and an empty queue reports reset.
+    /// 终止性 RX 分配失败：已排队前缀仍可读，但不再
+    /// 接受后续描述符，空队列会报告 reset。
     rx_failed: bool = false,
-    /// Allocation-free terminal notification, protected by the owning map shard.
+    /// 无分配的终止通知，由所属 map 分片保护。
     rx_error_pending: bool = false,
     rx_error_worker_id: u16 = 0,
     rx_eventfd: i32,
     tx_eventfd: i32,
     partial_desc: ?ShmDescriptor = null,
     rx_descs: std.ArrayList(ShmDescriptor),
-    /// P0-PERF: RX 描述符队列的 head 索引。
+    /// RX 描述符队列的 head 索引（P0-PERF）。
     /// 原实现使用 orderedRemove(0) 从队首删除，O(n) 操作导致 86% CPU 消耗在 memset。
     /// 改用 head 索引：recv 时读取 rx_descs[head] 并 head++，
     /// 当 head >= items.len/2 时 compact（clearRetainingCapacity + reset head）。
     rx_head: usize = 0,
-    /// P1-PERF: eventfd 写去重 — 上次 tx_eventfd write 的单调时间戳 (ns)。
+    /// eventfd 写去重 — 上次 tx_eventfd write 的单调时间戳 (ns)（P1-PERF）。
     /// 0 表示从未写过。send() 仅在距上次写入 >= 50µs 时才发送新通知。
     last_tx_notify_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     mutex: Mutex,
@@ -104,7 +105,7 @@ inline fn releaseShardPendingRxError(shard: *ConnShard) void {
     }
 }
 
-/// P3-20: 递减 pending RX 错误计数。计数为 0 说明标记与计数失配
+/// 递减 pending RX 错误计数。计数为 0 说明标记与计数失配（P3-20）
 /// （重复清理或漏加），直接 fetchSub 会无符号下溢到 ~2^64，导致
 /// takePendingRxError 的快速返回永远失效、每次调用全量扫描分片。
 inline fn releasePendingRxErrorIn(table: *ConnTableContext) void {
@@ -119,7 +120,7 @@ inline fn releasePendingRxError() void {
 }
 
 // ============================================================================
-// P0-TASK9 2026-09-09: 线程本地 Local Conn Cache + 连接对象池
+// 历史任务9 2026-09-09: 线程本地 Local Conn Cache + 连接对象池
 // ============================================================================
 // 目标：热路径（send/recv/recvZcTcp/sendBatchMulti）免锁访问连接上下文，
 // 消除"每次请求 2 次 Shard Mutex + 2 次 Conn Mutex"锁链中的 Shard Mutex
@@ -198,8 +199,8 @@ pub fn count() usize {
     return countIn(&default_conn_table);
 }
 
-/// The peer is responsible for reclaiming the SHM pool after IPC detaches.
-/// Retain the connection objects because other threads may hold cache pointers.
+/// IPC 分离后由对端负责回收 SHM 池。
+/// 保留连接对象，因为其他线程可能持有缓存指针。
 pub fn closeQuiescedSocketsIn(table: *ConnTableContext) void {
     for (&table.shards) |*shard| {
         var entries = shard.map.valueIterator();
@@ -418,7 +419,7 @@ pub inline fn removeConn(conn_id: u64) ?*Connection {
     return removeConnIn(&default_conn_table, conn_id);
 }
 
-/// Mark under the map lock so removal cannot leave a marker on a pooled object.
+/// 在 map 锁下标记，避免移除后在池化对象上残留标记。
 pub fn markPendingRxErrorIn(table: *ConnTableContext, conn_id: u64, worker_id: u16) bool {
     const shard = &table.shards[connShardIdx(conn_id)];
     shard.mutex.lock();
@@ -446,8 +447,8 @@ pub fn takePendingRxErrorIn(table: *ConnTableContext, actual_worker: u16) ?u64 {
         while (it.next()) |entry| {
             const c = entry.value_ptr.*;
             if (!c.rx_error_pending) continue;
-            // Preserve the enqueue-time destination just like a normal FIFO
-            // event, without introducing a map-lock -> connection-lock edge.
+            // 像普通 FIFO 事件一样保留入队时的目的地，
+            // 且不引入 map 锁 -> 连接锁的加锁顺序边。
             const owns = runtime.getActualWorkerIdIn(table.runtime_ctx, c.rx_error_worker_id) % table.worker_ctx.states.len == actual_worker % table.worker_ctx.states.len;
             if (!owns) continue;
             c.rx_error_pending = false;
@@ -498,8 +499,8 @@ pub fn eventQueueProjectionIn(table: *ConnTableContext, handle: u64) u16 {
     }
     const total_workers = @max(table.runtime_ctx.registered_worker_count.load(.acquire), @max(table.runtime_ctx.worker_count, 1));
     if ((handle & 0xFFFF_0000_0000_0000) == 0xFFFF_0000_0000_0000) {
-        // AppRuntime tokens are registry keys, not physical shard IDs. Use a
-        // queue projection only for local event scheduling.
+        // AppRuntime token 是注册表键，不是物理分片 ID。
+        // 仅对本地事件调度使用队列投影。
         var mixed = handle ^ (handle >> 29) ^ (handle >> 47);
         mixed ^= mixed >> 17;
         return @intCast(mixed % @as(u64, @intCast(total_workers)));
@@ -552,7 +553,9 @@ pub fn getConnWorker(conn_id: u64) ?u16 {
     return getConnWorkerIn(&default_conn_table, conn_id);
 }
 
-// ==== P1-3 盲区确定性单测：连接表 / 线程本地缓存 / pending RX 错误生命周期 ====
+// ============================================================================
+// P1-3 盲区确定性单测：连接表 / 线程本地缓存 / pending RX 错误生命周期
+// ============================================================================
 
 test "conn: local cache keys include the table instance" {
     const testing = std.testing;

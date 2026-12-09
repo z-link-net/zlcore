@@ -1,3 +1,4 @@
+//! 事件轮询与 eventfd 唤醒处理。
 const std = @import("std");
 const zabi = @import("zlstack_abi");
 const ipc = @import("ipc.zig");
@@ -40,7 +41,7 @@ pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     return waitOnIn(default_zlstack_context, worker_id, timeout_ms);
 }
 
-/// A multiplexing caller has already observed kernel readiness for this worker.
+/// 多路复用调用方已观察到该 worker 的内核就绪。
 pub fn waitOnReadyIn(zlctx: *ZlstackContext, worker_id: u16) !usize {
     return waitOnImplIn(zlctx, worker_id, 0, true);
 }
@@ -53,8 +54,8 @@ fn waitOnImplIn(zlctx: *ZlstackContext, worker_id: u16, timeout_ms: i32, kernel_
     try ipc_client.initRuntimeWithContext(zlctx);
     // P0-PERF: 准备等待或出队前，排空所有延迟聚合的 TX eventfd 通知
     transfer.flushPendingTxNotify();
-    // A signal storm can exhaust the bounded eventfd write retries. Do not
-    // sleep while this thread still owns a shared-fd wake to retry.
+    // 信号风暴可能耗尽有界的 eventfd 写重试。
+    // 本线程仍持有待重试的共享 fd 唤醒时不要睡眠。
     if (transfer.hasPendingTxNotifyIn(zlctx.conn_ctx)) return error.WouldBlock;
     const actual_id = runtime.getActualWorkerIdIn(zlctx.runtime_ctx, worker_id);
     const ws = &zlctx.worker_ctx.states[actual_id % zlctx.worker_ctx.states.len];
@@ -175,7 +176,7 @@ fn waitOnImplIn(zlctx: *ZlstackContext, worker_id: u16, timeout_ms: i32, kernel_
             _ = std.os.linux.clock_gettime(.MONOTONIC, &ts_start);
             poll_start = @as(u64, @intCast(ts_start.sec)) * 1_000_000_000 + @as(u64, @intCast(ts_start.nsec));
         }
-        // The retained descriptor may have no further producer notification.
+        // 保留的描述符可能不再有生产者通知。
         const wait_ms = if (control_retry and (timeout_ms < 0 or timeout_ms > 1)) @as(i32, 1) else timeout_ms;
         const rc = std.os.linux.syscall4(
             std.os.linux.SYS.epoll_wait,
@@ -434,7 +435,9 @@ test "poll: poll public entry points keep their signatures" { // 仅做类型层
     _ = @TypeOf(reapOnBatch);
 }
 
-// ==== P1-4 盲区确定性单测（2026-10-27 第二轮评估）====
+// ============================================================================
+// P1-4 盲区确定性单测（2026-10-27 第二轮评估）
+// ============================================================================
 
 test "poll: hasControlPlaneWork blocks busy-skip for every pending source" {
     const testing = std.testing;

@@ -1,5 +1,5 @@
-//! Nonblocking DNS query adapter over the zlstack UDP path.
-//! The caller owns and serializes each Resolver until close.
+//! 基于 zlstack UDP 路径的非阻塞 DNS 查询适配器。
+//! 每个 Resolver 由调用方独占并串行使用，直至关闭。
 const std = @import("std");
 const ipc_client = @import("ipc_client.zig");
 const socket = @import("socket.zig");
@@ -15,14 +15,14 @@ pub const Resolver = struct {
     tcp_conn_id: ?u64 = null,
     closed: bool = false,
 
-    /// Starts a query after obtaining daemon configuration and an exclusive
-    /// ephemeral UDP socket. This control-plane setup may perform UDS I/O.
+    /// 在获取 daemon 配置与独占
+    /// 临时 UDP socket 后启动查询。该控制面设置可能执行 UDS I/O。
     pub fn start(name: []const u8, timeout_ms: u32) !Resolver {
         return startWithType(name, timeout_ms, .a);
     }
 
-    /// Starts an AAAA query after obtaining daemon configuration and an exclusive
-    /// ephemeral UDP socket. This control-plane setup may perform UDS I/O.
+    /// 在获取 daemon 配置与独占
+    /// 临时 UDP socket 后启动查询。该控制面设置可能执行 UDS I/O。
     pub fn startAaaa(name: []const u8, timeout_ms: u32) !Resolver {
         return startWithType(name, timeout_ms, .aaaa);
     }
@@ -32,7 +32,7 @@ pub const Resolver = struct {
         return startUntil(name, qtype, (try monotonicMillis()) +| timeout_ms);
     }
 
-    /// Uses a caller-supplied CLOCK_MONOTONIC deadline for related queries.
+    /// 对相关查询使用调用方提供的 CLOCK_MONOTONIC 截止时间。
     pub fn startUntil(name: []const u8, qtype: dns.QueryType, deadline_ms: u64) !Resolver {
         try ipc_client.initRuntimeWithRegistrationDeadline(deadline_ms);
         const config = try ipc_client.getDnsConfig();
@@ -58,7 +58,7 @@ pub const Resolver = struct {
         return resolver;
     }
 
-    /// Advances at most one send or receive; never waits for network data.
+    /// 至多推进一次发送或接收，绝不等待网络数据。
     pub fn poll(self: *Resolver) !dns.Progress {
         if (self.closed) return error.BadFd;
         const transport = dns.Transport{
@@ -85,7 +85,7 @@ pub const Resolver = struct {
         }
     }
 
-    /// Releases the UDP handle; it does not release caller-owned DNS results.
+    /// 释放 UDP 句柄，但不释放调用方持有的 DNS 结果。
     pub fn close(self: *Resolver) !void {
         if (self.closed) return;
         self.closed = true;

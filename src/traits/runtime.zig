@@ -1,4 +1,4 @@
-// 运行时抽象接口 - 定义网络运行时的生命周期管理（初始化、启动、停止等）
+//! 运行时抽象接口：定义网络运行时的生命周期管理（初始化、启动、停止等）。
 const std = @import("std");
 const config = @import("config.zig");
 const worker = @import("worker.zig");

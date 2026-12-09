@@ -1,4 +1,4 @@
-// Worker 抽象接口 - 定义工作线程的核心操作，包括事件循环、缓冲池、任务池管理等
+//! Worker 抽象接口：定义工作线程的事件循环、缓冲池和任务池等核心操作。
 const std = @import("std");
 const event_loop = @import("event_loop.zig");
 const buffer_pool = @import("buffer_pool.zig");

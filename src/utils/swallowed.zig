@@ -1,4 +1,4 @@
-// swallowed.zig — "不得不吞掉的错误"统一计数点
+//! "不得不吞掉的错误"统一计数点。
 //
 // 规范：热路径禁止 `catch {}` 静默吞错。若失败确实没有向上返回的通道
 // （例如 void 回调、尽力而为的清理路径），至少要有可观测计数，
@@ -72,7 +72,7 @@ pub fn total() u64 {
     return sum;
 }
 
-/// Format non-zero swallowed error counters into `buf` as `site=count ...`.
+/// 将非零吞错计数器以 `site=count ...` 格式写入 `buf`。
 pub fn formatNonZero(buf: []u8) []const u8 {
     var pos: usize = 0;
     inline for (@typeInfo(Site).@"enum".fields) |f| {

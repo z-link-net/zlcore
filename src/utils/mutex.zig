@@ -1,10 +1,10 @@
-// 自旋互斥锁，基于 std.atomic.Mutex 实现忙等待加锁。
+//! 自旋互斥锁，基于 std.atomic.Mutex 实现忙等待加锁。
 const std = @import("std");
 const swallowed = @import("swallowed.zig");
 
-// Short critical sections dominate the IPC path. sched_yield() causes an
-// expensive context switch on every collision, so use the CPU pause hint while
-// waiting for the owner to release the lock.
+// IPC 路径以短临界区为主。sched_yield() 在每次冲突时会引起
+// 昂贵的上下文切换，因此等待所有者释放锁时
+// 使用 CPU pause 提示。
 pub const Mutex = struct {
     m: std.atomic.Mutex = .unlocked,
 

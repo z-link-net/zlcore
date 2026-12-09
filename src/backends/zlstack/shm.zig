@@ -1,3 +1,4 @@
+//! 共享内存池映射、缓冲区与 RX/TX 环操作。
 const std = @import("std");
 const zabi = @import("zlstack_abi");
 const runtime = @import("runtime.zig");
@@ -5,14 +6,14 @@ const swallowed = @import("../../utils/swallowed.zig");
 
 const ShmDescriptor = zabi.ipc.ShmDescriptor;
 
-// Use the shared ABI types directly: size equality alone does not prove field
-// offsets match the daemon's mapped header and descriptors.
+// 直接使用共享 ABI 类型：仅大小相等并不能证明字段
+// 偏移与 daemon 映射的首部和描述符一致。
 pub const ShmPoolHeader = zabi.shm_pool.ShmPoolHeader;
 
 pub const SHM_FLAG_APP_SLEEPING: u32 = 1 << 0;
 pub const SHM_FLAG_DAEMON_SLEEPING: u32 = 1 << 1;
 
-/// P1-PERF 2026-09-08: need_wakeup 状态操作。
+/// need_wakeup 状态操作（P1-PERF 2026-09-08）。
 /// 每个 app worker 进入 epoll_wait 睡眠前置位（fetchAdd），醒来后清除
 /// （fetchSub）。daemon 投递前读 app_sleeping_count：为 0 表示全部 worker
 /// 忙轮询，可跳过 write(eventfd)（零内核调用）。
@@ -58,7 +59,7 @@ pub fn rxRingHasPending() bool {
 
 pub const ShmSlot = zabi.shm_pool.ShmSlot;
 
-// P0-TASK15 2026-09-09: 直接 UMEM 借出（Direct UMEM Chunk Lending）。
+// 历史任务15 2026-09-09: 直接 UMEM 借出（Direct UMEM Chunk Lending）。
 // app 通过 lendAcquireChunk 弹出空闲 UMEM chunk，直接把响应写入共享 UMEM
 // 映射，再以 FLAG_LENT TX 描述符（buf_index = chunk 序号）投递，
 // daemon 零拷贝提交到 NIC（消除 SHM→PacketBuf→UMEM 两次拷贝）。
@@ -95,8 +96,8 @@ pub const ShmContext = struct {
     udp_ownership_mapping: ?zabi.udp_ownership.Mapping = null,
     udp_ownership_table: ?zabi.udp_ownership.Table = null,
 
-    /// Local mappings owned by this context. Kept here (rather than in the IPC
-    /// client) so teardown has a single source of truth for unmap ordering.
+    /// 本上下文拥有的本地映射。放在此处（而非 IPC
+    /// 客户端），使拆除时 unmap 顺序有唯一真相源。
     registered_pool_memory: ?[]align(std.heap.page_size_min) u8 = null,
     umem_memory: [MAX_AF_XDP_QUEUES]?[]align(std.heap.page_size_min) u8 = @splat(null),
 
@@ -116,9 +117,9 @@ pub const ShmContext = struct {
         self.lend_stack = &.{};
     }
 
-    /// Release every resource owned by this context. Idempotent by design:
-    /// callers may invoke it on partially initialized or already cleared state.
-    /// `release_mappings=false` drops pointers without munmap for fork children.
+    /// 释放本上下文拥有的所有资源。设计上幂等：
+    /// 调用方可在部分初始化或已清理状态上调用。
+    /// `release_mappings=false` 为 fork 子进程丢弃指针但不 munmap。
     pub fn deinit(self: *ShmContext, release_mappings: bool) void {
         if (self.udp_ownership_mapping) |*mapping| {
             mapping.deinit();
@@ -134,9 +135,9 @@ pub const ShmContext = struct {
         self.* = .{};
     }
 
-    /// Drop fork-inherited mapping pointers without touching the allocator.
-    /// atfork children may run with locks held by threads that do not exist in
-    /// the child, so they must not deinit() heap-owned UDP ownership state.
+    /// 丢弃 fork 继承的映射指针，且不触碰分配器。
+    /// atfork 子进程可能在锁定状态下运行，而持锁线程在
+    /// 子进程中并不存在，因此不得 deinit() 堆上的 UDP 所有权状态。
     pub fn abandonForkMappings(self: *ShmContext) void {
         self.registered_pool_memory = null;
         self.umem_memory = @splat(null);
@@ -562,9 +563,9 @@ pub fn shmReleaseSlab(class: SlabClass, buf_idx: u32) void {
 pub fn shmReleaseBufferChecked(buf_idx: u32) !void {
     return default_context.releaseBufferChecked(buf_idx);
 }
-/// UDP receive leases can outlive a client process. Return their final
-/// reference to the shared stack rather than a thread-private magazine.
-/// A crash while holding the shared lock still needs recovery.
+/// UDP 接收租约可能比客户端进程存活更久。将其最终
+/// 引用归还给共享栈，而非线程私有 magazine。
+/// 持共享锁时崩溃仍需要恢复。
 pub fn shmReleaseBufferDirectChecked(buf_idx: u32) !void {
     return default_context.releaseBufferDirectChecked(buf_idx);
 }
@@ -579,7 +580,7 @@ pub fn txPush(desc: ShmDescriptor) bool {
     return txPushWithStatus(desc).ok;
 }
 
-/// P0-fix: 把调用线程本地 Magazine 持有的 buffer 全部归还全局 free_stack。
+/// 把调用线程本地 Magazine 持有的 buffer 全部归还全局 free_stack（P0-fix）。
 /// 调用时机：worker 注销 / IPC 会话拆除等线程收尾路径。Magazine 内 buffer 的
 /// ref_count 恒为 1，对全局水位统计与其他线程不可见，不回收即永久丢失。
 /// 返回实际归还数量。
@@ -591,14 +592,14 @@ pub fn localMagazineCount() usize {
     return tl_magazine.count;
 }
 
-// ==========================================================================
-// P0-TASK15 2026-09-09: 直接 UMEM Chunk Lending（app 侧）
+// ============================================================================
+// 历史任务15 2026-09-09: 直接 UMEM Chunk Lending（app 侧）
 //
 // lendAcquireChunk: 弹出 daemon 发布的空闲 UMEM chunk 序号；返回 null 表示
 //                   借出池耗尽（回退普通 SHM buffer 拷贝路径）。
 // lendGetSlice:     返回该 chunk 在共享 UMEM 映射内的可写切片（app 直写）。
 // lendPushTx:       以 FLAG_LENT 描述符把已直写 chunk 投递给 daemon 提交。
-// ==========================================================================
+// ============================================================================
 
 const shm_lend = @import("shm_lend.zig");
 pub const LendToken = shm_lend.LendToken;
@@ -637,9 +638,9 @@ pub fn poolRxPopBatch(out_descs: []ShmDescriptor) usize {
     return poolRxPopBatchForWorker(null, out_descs);
 }
 
-/// Keep ownership in the ring until consume accepts the descriptor. Holding
-/// drain_lock through the callback also preserves processing order per shard.
-/// A blocked shard does not prevent trying the remaining shards.
+/// 在 consume 接受描述符前，所有权保留在环中。
+/// 在回调期间持有 drain_lock 也保持每分片处理顺序。
+/// 被阻塞的分片不阻止尝试其余分片。
 pub fn poolRxConsumeForWorkerIn(shm_ctx: *ShmContext, caller_worker_id: ?u16, context: anytype, comptime consume: anytype) usize {
     const ring = shm_ctx.rx_ring orelse return 0;
     const header = shm_ctx.pool_header orelse return 0;
@@ -659,7 +660,7 @@ pub fn poolRxConsumeForWorkerIn(shm_ctx: *ShmContext, caller_worker_id: ?u16, co
         const r = sub_ring.read_index.load(.monotonic);
         const w = sub_ring.write_index.load(.acquire);
         const available = w -% r;
-        // Corrupt geometry cannot authorize reading or consuming a slot.
+        // 损坏的几何参数不得授权读取或消费槽位。
         if (available > header.sub_ring_capacity) continue;
         var accepted: usize = 0;
         const limit = @min(available, 256);
@@ -922,8 +923,8 @@ fn validateUdpDescriptor(desc: zabi.shm_pool.ShmUdpDesc, buffer_count: u32) erro
     };
 }
 
-/// Selectively consume a port while retaining every other descriptor in the ring.
-/// Invalid metadata and descriptors remain untouched for explicit recovery.
+/// 有选择地消费某个端口，同时在环中保留其他所有描述符。
+/// 无效元数据与描述符保持不变，供显式恢复。
 pub fn poolUdpRxForPortIn(ctx: *ShmContext, port: u16, out: ?*zabi.shm_pool.ShmUdpDesc) error{ InvalidUdpDescriptor, InvalidUdpRingMetadata }!bool {
     var ignored: ?*anyopaque = null;
     return poolUdpRxForPortImplIn(ctx, &@import("udp_lease.zig").default_lease_context, port, out, &ignored, .none) catch |err| switch (err) {
@@ -1004,10 +1005,10 @@ fn poolUdpRxForPortImplIn(ctx: *ShmContext, lease_ctx: *@import("udp_lease.zig")
     return false;
 }
 
-/// Remove and release every queued descriptor for a port across all shards.
-/// Each ring is exclusively drained while its entries are compacted.
-/// The caller must first stop publication and port reuse, and must retry after
-/// any error. Scratch space is bounded by one sub-ring.
+/// 移除并释放所有分片中某端口的所有排队描述符。
+/// 每个环在其条目被压缩时被独占排空。
+/// 调用方必须先停止发布与端口复用，并在任何错误后
+/// 重试。临时空间受限于一个子环。
 pub fn poolUdpRxClearPort(port: u16) !usize {
     const ring = default_context.udp_rx_ring orelse return error.NoSharedUdpRing;
     const header = default_context.pool_header orelse return error.NoSharedPoolHeader;

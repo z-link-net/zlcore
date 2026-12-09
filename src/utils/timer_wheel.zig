@@ -1,4 +1,4 @@
-/// timer_wheel.zig - 分层时间轮定时器（Hierarchical Timing Wheel）
+//! 分层时间轮定时器（Hierarchical Timing Wheel）。
 /// 沉降至 zlcore.utils，供全栈协议与应用服务提供 O(1) 超时增删与到期触发。
 const std = @import("std");
 

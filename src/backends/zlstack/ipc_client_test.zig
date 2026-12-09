@@ -1,4 +1,4 @@
-// ipc_client_test.zig — 从 ipc_client.zig 拆分出的单测套件。
+//! 从 ipc_client.zig 拆分出的 IPC 客户端单测套件。
 
 const std = @import("std");
 const zabi = @import("zlstack_abi");
@@ -112,7 +112,7 @@ test "ipc_client: graceful close and daemon loss retain distinct terminal states
     try std.testing.expectEqual(saved_count, stats.g_ipc_session_lost.load(.monotonic));
     try std.testing.expectError(error.IpcSessionClosed, ipc_client.initRuntime());
 
-    // A delayed EOF from our own fd close must not relabel the shutdown.
+    // 由自身 fd 关闭导致的延迟 EOF 不得重新标记关闭原因。
     try std.testing.expect(!ipc_client.markIpcClosed(.lost));
     try std.testing.expectEqual(@intFromEnum(runtime.InitState.closed), runtime.default_runtime.init_state.load(.acquire));
     try std.testing.expectEqual(saved_count, stats.g_ipc_session_lost.load(.monotonic));
@@ -123,7 +123,7 @@ test "ipc_client: graceful close and daemon loss retain distinct terminal states
     try std.testing.expectEqual(saved_count + 1, stats.g_ipc_session_lost.load(.monotonic));
     try std.testing.expectError(error.IpcSessionLost, ipc_client.initRuntime());
 
-    // Shutdown after a detected failure must not erase the failure.
+    // 检测到失败后的关闭不得抹除该失败。
     ipc_client.closeIpcConnectionGracefully();
     try std.testing.expectEqual(@intFromEnum(runtime.InitState.session_lost), runtime.default_runtime.init_state.load(.acquire));
     try std.testing.expectEqual(saved_count + 1, stats.g_ipc_session_lost.load(.monotonic));
@@ -167,7 +167,9 @@ test "ipc_client: repeated graceful close does not close a reused fd" {
     try std.testing.expectEqual(@as(usize, 8), std.os.linux.write(reused_fd, std.mem.asBytes(&one).ptr, 8));
 }
 
-// ==== P1-4 盲区确定性单测（2026-10-27 第二轮评估）====
+// ============================================================================
+// P1-4 盲区确定性单测（2026-10-27 第二轮评估）
+// ============================================================================
 
 test "ipc_client: ipc_client.acceptBatch SHM fast path installs connections and compacts the returned prefix" {
     const testing = std.testing;
@@ -578,6 +580,6 @@ test "ipc client: ownership requires both prepare and activate capabilities" {
     try std.testing.expectError(error.UnsupportedUdpOwnershipProtocol, ipc_client.requireUdpOwnershipCapabilities(prepare_only));
     try std.testing.expectError(error.UnsupportedUdpOwnershipProtocol, ipc_client.requireUdpOwnershipCapabilities(activate_only));
     try ipc_client.requireUdpOwnershipCapabilities(ownership_caps);
-    // Forward compatibility: unknown capability bits are ignored.
+    // 前向兼容：忽略未知能力位。
     try ipc_client.requireUdpOwnershipCapabilities(ownership_caps | (@as(u64, 1) << 40));
 }

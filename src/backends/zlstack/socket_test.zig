@@ -1,3 +1,4 @@
+//! zlstack 后端 socket 单元测试。
 const std = @import("std");
 const socket = @import("socket.zig");
 const zabi = @import("zlstack_abi");

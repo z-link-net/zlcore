@@ -1,4 +1,4 @@
-// impl/quic/quic_facade.zig
+//! zlcore QUIC facade：引擎选择的唯一真源。
 // zlcore QUIC facade：引擎选择的唯一真源。
 //
 // 设计意图（阶段二：worker 热路径统一到 QuicEngineV2 批处理契约）：

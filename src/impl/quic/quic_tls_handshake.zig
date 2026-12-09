@@ -1,4 +1,4 @@
-// impl/quic/quic_tls_handshake.zig
+//! QUIC TLS 1.3 握手实现，实现 zlquic 的 TlsHandshakeProvider 接口。
 // QUIC TLS 1.3 握手实现 — 实现 zlquic 的 TlsHandshakeProvider 接口
 //
 // 职责边界：
@@ -28,7 +28,7 @@ pub const QuicTlsHandshakeProvider = struct {
     allocator: std.mem.Allocator,
     creds: ?tls_handshake.CertificateCredentials = null,
     alpn: tls_handshake.AlpnProtocol = .h3,
-    /// Encoded TLS CertificateEntry list, owned by the provider.
+    /// 编码后的 TLS CertificateEntry 列表，由 provider 拥有。
     cert_entries: ?[]u8 = null,
 
     pub fn create(allocator: std.mem.Allocator) !*QuicTlsHandshakeProvider {
@@ -38,7 +38,7 @@ pub const QuicTlsHandshakeProvider = struct {
         return self;
     }
 
-    /// The caller must validate the certificate and its matching P-256 key.
+    /// 调用方必须校验证书及其匹配的 P-256 密钥。
     pub fn createWithValidatedCertificateChain(allocator: std.mem.Allocator, chain: []const []const u8, scalar: [32]u8) !*QuicTlsHandshakeProvider {
         if (chain.len == 0 or chain.len > 16) return error.InvalidCertificateChain;
         var total: usize = 0;
@@ -69,7 +69,7 @@ pub const QuicTlsHandshakeProvider = struct {
         return self;
     }
 
-    /// Create a provider from already-loaded credentials (P-256 or experimental ML-DSA-65).
+    /// 从已加载凭据创建 provider（P-256 或实验性 ML-DSA-65）。
     pub fn createFromCredentials(allocator: std.mem.Allocator, source: *const tls_handshake.CertificateCredentials) !*QuicTlsHandshakeProvider {
         const cert = try allocator.dupe(u8, source.cert_der);
         errdefer allocator.free(cert);
@@ -111,7 +111,7 @@ pub const QuicTlsHandshakeProvider = struct {
         .freeSecrets = freeSecrets,
     };
 
-    /// TLS 1.3 CertificateVerify must use a scheme offered in ClientHello.
+    /// TLS 1.3 CertificateVerify 必须使用 ClientHello 中提供的方案。
     pub fn clientOffersScheme(ch: []const u8, scheme: u16) bool {
         if (ch.len < 39 or ch[0] != 1) return false;
         const body_len = (@as(usize, ch[1]) << 16) | (@as(usize, ch[2]) << 8) | ch[3];
@@ -171,7 +171,9 @@ pub const QuicTlsHandshakeProvider = struct {
         };
     }
 
-    // === 握手状态（跨 CRYPTO 帧，由 ServerFlight.state 持有） ===
+    // ============================================================================
+    // 握手状态（跨 CRYPTO 帧，由 ServerFlight.state 持有）
+    // ============================================================================
 
     const HandshakeState = struct {
         keys: tls_handshake.HandshakeKeys = .{},
@@ -188,7 +190,9 @@ pub const QuicTlsHandshakeProvider = struct {
         // 运行时哈希算法（由密码套件决定）
         hash_kind: tls_handshake.HashKind = .sha256,
 
-        // === 释放 ===
+        // ============================================================================
+        // 释放
+        // ============================================================================
         // P0-2: 密钥材料安全清零——destroy 前先 @memset 整个结构体为 0，
         // 防止密钥材料留在 freed heap chunk 上被复用（侧信道/内存回收攻击）。
         fn deinit(self: *HandshakeState, allocator: std.mem.Allocator) void {
@@ -197,7 +201,9 @@ pub const QuicTlsHandshakeProvider = struct {
         }
     };
 
-    // === ClientHello 处理 ===
+    // ============================================================================
+    // ClientHello 处理
+    // ============================================================================
 
     // ==== P1 拆分：以下 helper 由 processClientHello 机械搬移（QUIC 无记录层，
     // 直接产出 HANDSHAKE 级原始握手消息；transcript.update 调用点与顺序不变）。
@@ -205,7 +211,9 @@ pub const QuicTlsHandshakeProvider = struct {
     /// ServerHello 原始握手消息（含扩展与长度回填），并累积 Transcript。返回写入字节数。
     fn writeQuicServerHelloMessage(state: *HandshakeState, sh_buf: []u8) !usize {
         var tx_p: usize = 0;
-        // === ServerHello (原始握手消息，无记录层) ===
+        // ============================================================================
+        // ServerHello (原始握手消息，无记录层)
+        // ============================================================================
         sh_buf[tx_p] = 0x02; // ServerHello
         tx_p += 1;
         const sh_hs_len_pos = tx_p;
@@ -234,7 +242,7 @@ pub const QuicTlsHandshakeProvider = struct {
         tx_p += 2;
         const sh_ext_start = tx_p;
 
-        // supported_versions (0x002b) -> TLS 1.3 (0x0304)
+        // supported_versions（0x002b）-> TLS 1.3（0x0304）
         std.mem.writeInt(u16, sh_buf[tx_p..][0..2], 0x002b, .big);
         tx_p += 2;
         std.mem.writeInt(u16, sh_buf[tx_p..][0..2], 2, .big);
@@ -242,7 +250,7 @@ pub const QuicTlsHandshakeProvider = struct {
         std.mem.writeInt(u16, sh_buf[tx_p..][0..2], 0x0304, .big);
         tx_p += 2;
 
-        // key_share (0x0033): X25519MLKEM768 when requested, else X25519
+        // key_share（0x0033）：请求时用 X25519MLKEM768，否则 X25519
         const hybrid = state.keys.is_pqc_hybrid;
         const group: u16 = if (hybrid) 0x11ec else 0x001d;
         const share_len: u16 = if (hybrid) sm.MlKem768.ciphertext_length + 32 else 32;
@@ -277,12 +285,12 @@ pub const QuicTlsHandshakeProvider = struct {
     /// 加密载荷消息 1: EncryptedExtensions（ALPN + quic_transport_parameters）。返回新写位点。
     fn buildQuicEncryptedExtensions(state: *HandshakeState, flight_buf: []u8, transport_params: []const u8) usize {
         var fp: usize = 0;
-        // 1. EncryptedExtensions (0x08)
+        // 1. EncryptedExtensions（0x08）
         const ee_start = fp;
         flight_buf[fp] = 0x08;
         fp += 4; // reserve 3 bytes len
 
-        // extensions list length = ALPN ext(2+2+2+1+proto_len) + transport_params ext(2+2+len)
+        // 扩展列表长度 = ALPN 扩展(2+2+2+1+proto_len) + transport_params 扩展(2+2+len)
         const tp_len: u16 = @intCast(transport_params.len);
         const alpn_proto: []const u8 = switch (state.keys.negotiated_alpn) {
             .h3 => "h3",
@@ -308,7 +316,7 @@ pub const QuicTlsHandshakeProvider = struct {
         @memcpy(flight_buf[fp..][0..alpn_proto.len], alpn_proto);
         fp += alpn_proto.len;
 
-        // quic_transport_parameters (0x0039)
+        // quic_transport_parameters（0x0039）
         std.mem.writeInt(u16, flight_buf[fp..][0..2], 0x0039, .big);
         fp += 2;
         std.mem.writeInt(u16, flight_buf[fp..][0..2], tp_len, .big);
@@ -327,7 +335,7 @@ pub const QuicTlsHandshakeProvider = struct {
     /// 加密载荷消息 2: Certificate（单证书 entry）。返回新写位点。
     fn appendQuicCertificateMessage(state: *HandshakeState, creds: *const tls_handshake.CertificateCredentials, entries: ?[]const u8, flight_buf: []u8, start_fp: usize) usize {
         var fp = start_fp;
-        // 2. Certificate (0x0b)
+        // 2. Certificate（0x0b）
         const cert_start = fp;
         flight_buf[fp] = 0x0b;
         fp += 4;
@@ -390,7 +398,7 @@ pub const QuicTlsHandshakeProvider = struct {
     /// 加密载荷消息 3: CertificateVerify（ECDSA-P256 over 握手摘要）。返回新写位点。
     fn appendQuicCertificateVerify(state: *HandshakeState, creds: *const tls_handshake.CertificateCredentials, flight_buf: []u8, start_fp: usize, hlen: usize) !usize {
         var fp = start_fp;
-        // 3. CertificateVerify (0x0f)
+        // 3. CertificateVerify（0x0f）
         var t_cv = state.keys.transcript;
         var cv_hash: [48]u8 = undefined;
         t_cv.final(cv_hash[0..hlen]);
@@ -425,7 +433,7 @@ pub const QuicTlsHandshakeProvider = struct {
     /// 加密载荷消息 4: server Finished，并锁定 Client Finished 验证摘要。返回新写位点。
     fn appendQuicServerFinished(state: *HandshakeState, flight_buf: []u8, start_fp: usize, hlen: usize, s_finished_key: []const u8) usize {
         var fp = start_fp;
-        // 4. Server Finished (0x14)
+        // 4. Server Finished（0x14）
         var t_sf = state.keys.transcript;
         var sf_hash: [48]u8 = undefined;
         t_sf.final(sf_hash[0..hlen]);
@@ -461,12 +469,16 @@ pub const QuicTlsHandshakeProvider = struct {
 
     /// 派生 1-RTT Master Secret 与 QUIC 握手数据面密钥（"quic key"/"quic iv"/"quic hp"）。
     fn deriveQuicFlightKeys(state: *HandshakeState, hlen: usize, zeros: []const u8) QuicHandshakeKeys {
-        // === 派生 1-RTT Master Secret (RFC 8446 §7.1) ===
+        // ============================================================================
+        // 派生 1-RTT Master Secret (RFC 8446 §7.1)
+        // ============================================================================
         var derived_hs: [48]u8 = undefined;
         tls_handshake.expandLabel(state.hash_kind, state.handshake_secret[0..hlen], "derived", state.empty_hash[0..hlen], derived_hs[0..hlen]);
         tls_handshake.hkdfExtract(state.hash_kind, derived_hs[0..hlen], zeros[0..hlen], state.master_secret[0..hlen]);
 
-        // === QUIC 握手数据面密钥（"quic key"/"quic iv"/"quic hp"）===
+        // ============================================================================
+        // QUIC 握手数据面密钥（"quic key"/"quic iv"/"quic hp"）
+        // ============================================================================
         // P1-4: 密钥长度按密码套件决定（AES-128/SM4/ML-KEM=16B，AES-256/ChaCha20=32B）。
         const hs_key_len: usize = switch (state.keys.cipher_suite) {
             .aes_256_gcm_sha384, .chacha20_poly1305_sha256 => 32,
@@ -534,7 +546,9 @@ pub const QuicTlsHandshakeProvider = struct {
         const server_hello = try allocator.dupe(u8, sh_buf[0..sh_len]);
         errdefer allocator.free(server_hello);
 
-        // === 派生 Handshake Secrets (RFC 8446 §7.1) ===
+        // ============================================================================
+        // 派生 Handshake Secrets (RFC 8446 §7.1)
+        // ============================================================================
         // P1-4: 使用通用 KDF 路径，按密码套件选择 SHA-256 或 SHA-384。
         var zeros: [48]u8 = [_]u8{0} ** 48;
         var early_secret: [48]u8 = undefined;
@@ -555,7 +569,9 @@ pub const QuicTlsHandshakeProvider = struct {
         tls_handshake.expandLabel(state.hash_kind, state.s_hs_traffic[0..hlen], "finished", &.{}, s_finished_key[0..hlen]);
         tls_handshake.expandLabel(state.hash_kind, state.c_hs_traffic[0..hlen], "finished", &.{}, state.c_finished_key[0..hlen]);
 
-        // === 构建 HANDSHAKE 级飞行 (EE + Cert + CV + Finished) 原始握手消息 ===
+        // ============================================================================
+        // 构建 HANDSHAKE 级飞行 (EE + Cert + CV + Finished) 原始握手消息
+        // ============================================================================
         if (transport_params.len > 4096) return error.HandshakeBufferTooSmall;
         const entries_len = if (self_provider.cert_entries) |entries| entries.len else creds.cert_der.len + 5;
         if (entries_len > 65536) return error.CertificateChainTooLarge;
@@ -588,7 +604,9 @@ pub const QuicTlsHandshakeProvider = struct {
         };
     }
 
-    // === Client Finished 验证 + 1-RTT 密钥派生 ===
+    // ============================================================================
+    // Client Finished 验证 + 1-RTT 密钥派生
+    // ============================================================================
 
     fn processClientFinished(
         ptr: *anyopaque,
@@ -669,7 +687,9 @@ pub const QuicTlsHandshakeProvider = struct {
         };
     }
 
-    // === 释放 ===
+    // ============================================================================
+    // 释放
+    // ============================================================================
 
     fn freeFlight(ptr: *anyopaque, allocator: std.mem.Allocator, flight: *tp.ServerFlight) void {
         _ = ptr;
@@ -692,7 +712,9 @@ pub const QuicTlsHandshakeProvider = struct {
     }
 };
 
-// ==== P1-3 盲区确定性单测：QUIC TLS 握手 provider 端到端冒烟 ====
+// ============================================================================
+// P1-3 盲区确定性单测：QUIC TLS 握手 provider 端到端冒烟
+// ============================================================================
 
 fn p13BuildTestClientHello(buf: []u8, alpn_list: []const u8) usize {
     // 与 tls_handshake.zig 门禁测试同款最小 ClientHello：

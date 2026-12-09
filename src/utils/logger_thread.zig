@@ -1,4 +1,4 @@
-// 专用日志线程，基于无锁 SPSC 队列实现 Worker 到日志线程的异步日志写入
+//! 专用日志线程，基于无锁 SPSC 队列实现 Worker 到日志线程的异步日志写入。
 // 每个 Worker 拥有独立的日志队列，避免锁竞争；日志线程轮询所有队列并输出
 const std = @import("std");
 const ring = @import("ring_buffer.zig");

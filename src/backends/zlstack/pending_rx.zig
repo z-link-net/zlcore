@@ -1,3 +1,4 @@
+//! 待接收 RX 描述符的分片队列与重放。
 const std = @import("std");
 const zabi = @import("zlstack_abi");
 const Mutex = @import("../../utils/mutex.zig").Mutex;
@@ -15,7 +16,7 @@ const PendingRxQueue = struct {
     failed: bool = false,
 };
 
-/// P2-perf: 分片降低锁竞争。原实现为单全局 mutex + 单 map，所有 IO worker 的
+/// 分片降低锁竞争。原实现为单全局 mutex + 单 map，所有 IO worker 的（P2-perf）
 /// append/replay/cleanup 在同一把锁上串行。改为 8 个 shard：conn_id 经 fmix64
 /// 混合后取低位（避免 fd/queue 派生 id 的低位偏斜），mutex 按 cache line 对齐
 /// 防 false sharing。跨 shard 聚合走 ctx.pending_rx_count 原子计数；不变量为
@@ -44,7 +45,7 @@ pub const PendingRxContext = struct {
     descriptor_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     backpressure_count: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     terminal_count: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    /// SHM/connection dependency handles for isolated contexts.
+    /// 隔离上下文使用的 SHM/连接依赖句柄。
     shm_ctx: *shm.ShmContext = &shm.default_context,
     conn_ctx: *conn.ConnTableContext = &conn.default_conn_table,
 
@@ -75,8 +76,8 @@ inline fn nowMs() i64 {
 
 pub const AppendResult = enum { queued, registered, blocked };
 
-/// queued transfers ownership, blocked leaves it in the RX ring. Recheck the
-/// connection table under the pending lock to cover registration after lookup.
+/// 已排队则转移所有权，阻塞则留在 RX 环中。
+/// 在 pending 锁下复查连接表，以覆盖查找后的注册。
 pub fn tryAppendPendingRxIn(ctx: *PendingRxContext, conn_id: u64, desc: ShmDescriptor) AppendResult {
     const shard = pendingRxShard(ctx, conn_id);
     shard.mutex.lock();
@@ -89,8 +90,8 @@ pub fn tryAppendPendingRxIn(ctx: *PendingRxContext, conn_id: u64, desc: ShmDescr
         }
     }
     const header = ctx.shm_ctx.pool_header orelse return .blocked;
-    // Bound both tombstones and zero-length records using negotiated geometry.
-    // At the bound the ring retains ownership until accept frees a queue slot.
+    // 用协商的几何参数界定墓碑与零长记录。
+    // 到达上限时环保留所有权，直到 accept 释放队列槽位。
     const entries_full = !shard.map.contains(conn_id) and ctx.pending_rx_count.load(.acquire) >= header.ring_capacity;
     const descriptor_limit = @as(usize, header.buffer_count) + header.ring_capacity;
     if (entries_full or ctx.descriptor_count.load(.monotonic) >= descriptor_limit) return blocked(ctx);
@@ -170,15 +171,15 @@ fn replayPendingRxForConnWithAllocatorsIn(ctx: *PendingRxContext, conn_id: u64, 
     }
     const worker = c.owner_worker_id;
     c.mutex.unlock();
-    // Keep the count nonzero and hold the pending shard lock until transfer completes:
-    // a second reader must not append new data ahead of this prefix.
+    // 保持计数非零并持有 pending 分片锁直到传输完成：
+    // 第二个读者不得在该前缀之前追加新数据。
     _ = ctx.pending_rx_count.fetchSub(1, .release);
     _ = ctx.descriptor_count.fetchSub(val.descs.items.len, .monotonic);
     shard.mutex.unlock();
     if (failed) releaseDescriptors(ctx, val.descs.items);
     val.descs.deinit(allocator);
-    // A failed readiness allocation already schedules ERR. Do not also queue
-    // a successful close event for the same replay after that terminal failure.
+    // 就绪分配失败已安排 ERR。不要为同一重放再排队
+    // 一个成功的关闭事件。
     if (has_data and !event_queue.publishRxEvent(worker, .{ .typ = .recv_ready, .conn_id = conn_id }, event_allocator)) return;
     if (close_evt) |evt| _ = event_queue.publishRxEvent(worker, .{ .typ = evt, .conn_id = conn_id }, event_allocator);
 }
@@ -206,8 +207,8 @@ fn cleanupShardPendingRx(ctx: *PendingRxContext, shard: *PendingRxShard, now_ms:
     var it = shard.map.valueIterator();
     while (it.next()) |queue| {
         if (queue.failed or now_ms - queue.created_at_ms <= 1000) continue;
-        // Never forget a discarded TCP prefix: retain a bounded tombstone until
-        // accept consumes it and reports ERR instead of a successful short stream.
+        // 切勿遗忘被丢弃的 TCP 前缀：保留有界墓碑，直到
+        // accept 消费它并报告 ERR，而非成功的短流。
         queue.failed = true;
         _ = ctx.descriptor_count.fetchSub(queue.descs.items.len, .monotonic);
         releaseDescriptors(ctx, queue.descs.items);
@@ -483,8 +484,8 @@ test "pending_rx: pending RX registration handoff replays older data before newl
     defer fixture.deinit();
     const id: u64 = 0xF330;
     try testing.expectEqual(AppendResult.queued, tryAppendPendingRx(id, fixture.descriptor(id, 1)));
-    // Registration is visible before its explicit replay. A concurrent drainer
-    // must finish that old prefix instead of appending newer ring data first.
+    // 注册在其显式重放之前可见。并发排空者
+    // 必须先完成该旧前缀，而不是先追加更新的环数据。
     var accepted = testConnection(id);
     try conn.putConnCached(id, &accepted);
     defer cleanTestConnection(&accepted);

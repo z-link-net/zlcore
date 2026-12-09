@@ -1,4 +1,4 @@
-// 默认资源限制实现：基于预设阈值的简单限制检查
+//! 默认资源限制实现：基于预设阈值的简单限制检查。
 const std = @import("std");
 const traits = @import("../../traits/resource_limit.zig");
 

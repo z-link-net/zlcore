@@ -1,7 +1,7 @@
-// POSIX syscall wrappers used by socket.zig.
+//! socket.zig 使用的 POSIX 系统调用薄封装。
 const std = @import("std");
 
-// sys_* wrappers (thin wrappers over linux syscalls)
+// sys_* 包装（Linux 系统调用的薄封装）
 pub fn sys_epoll_create1(flags: u32) !i32 {
     const rc = std.os.linux.epoll_create1(flags);
     const err = std.os.linux.errno(rc);

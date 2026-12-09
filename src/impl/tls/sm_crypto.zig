@@ -1,4 +1,4 @@
-// sm_crypto.zig — 国密 SM2/SM3/SM4 原语实现（纯 Zig，无外部依赖）
+//! 国密 SM2/SM3/SM4 原语实现（纯 Zig，无外部依赖）。
 //
 // 实现内容：
 //   - SM3 密码杂凑算法 (GB/T 32905-2016)
@@ -340,7 +340,7 @@ pub const Sm4Gcm = struct {
     pub const nonce_length: usize = 12;
     pub const tag_length: usize = 16;
 
-    /// P2-9: 预计算的 SM4-GCM 上下文，缓存轮密钥和 Ghash 的 H 值，
+    /// 预计算的 SM4-GCM 上下文，缓存轮密钥和 Ghash 的 H 值，（P2-9）
     /// 避免同一 key 的多次加解密重复计算 sm4KeyExpansion 和 H。
     pub const Ctx = struct {
         rk: [32]u32,
@@ -709,9 +709,9 @@ test "sm_crypto: SM4 block encrypt/decrypt roundtrip" {
 }
 
 test "sm_crypto: SM4 GB/T 33009-2016 standard test vector" { // GB/T 33009-2016 标准测试向量（经 GmSSL 交叉验证）
-    // Key:        01234567 89ABCDEF FEDCBA98 76543210
-    // Plaintext:  01234567 89ABCDEF FEDCBA98 76543210
-    // Ciphertext: 681EDF34 D206965E 86B3E94F 536E4246
+    // 密钥：      01234567 89ABCDEF FEDCBA98 76543210
+    // 明文：      01234567 89ABCDEF FEDCBA98 76543210
+    // 密文：      681EDF34 D206965E 86B3E94F 536E4246
     const key = [16]u8{ 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10 };
     const pt = [16]u8{ 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10 };
     const expected_ct = [16]u8{ 0x68, 0x1E, 0xDF, 0x34, 0xD2, 0x06, 0x96, 0x5E, 0x86, 0xB3, 0xE9, 0x4F, 0x53, 0x6E, 0x42, 0x46 };

@@ -1,4 +1,4 @@
-//! UMEM Chunk Lending helpers for zero-copy TX (app side).
+//! 面向零拷贝 TX 的 UMEM Chunk 借出辅助（应用侧）。
 const std = @import("std");
 const zabi = @import("zlstack_abi");
 const shm = @import("shm.zig");

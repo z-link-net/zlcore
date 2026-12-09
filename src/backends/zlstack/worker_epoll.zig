@@ -1,3 +1,4 @@
+//! 每 worker 独立的 epoll 事件循环封装。
 const std = @import("std");
 const ipc = @import("ipc.zig");
 const runtime = @import("runtime.zig");
@@ -8,15 +9,15 @@ const SocketEvent = socket_traits.SocketEvent;
 
 pub const WorkerState = struct {
     event_queue: std.ArrayList(SocketEvent),
-    /// P0-PERF: 事件队列 head 索引，替代 orderedRemove(0)。
+    /// 事件队列 head 索引，替代 orderedRemove(0)（P0-PERF）。
     event_head: usize = 0,
-    /// Reuse the epoll result storage across waitOn calls. In Debug builds a
-    /// stack-local array is poison-initialized on every call, even though
-    /// epoll_wait only overwrites the returned prefix.
+    /// 跨 waitOn 调用复用 epoll 结果存储。在 Debug 构建中，
+    /// 每次调用都会对栈上数组做毒化初始化，即使
+    /// epoll_wait 只覆盖返回的前缀。
     events: [512]std.os.linux.epoll_event = undefined,
     mutex: Mutex,
     wait_mutex: Mutex,
-    /// P1-PERF 2026-09-01: 每 worker 独立 epoll 实例。原实现全部 worker 共享
+    /// 每 worker 独立 epoll 实例。原实现全部 worker 共享（P1-PERF 2026-09-01）
     /// ctx.ipc_ctx.backend_epoll_fd，level-triggered 下任意连接就绪事件会唤醒所有
     /// worker（V6_POLL 实测 8 个 worker 的 wake_rx 完全相同），导致 8x 重复
     /// drainEventfd + drainRxRing。改为每 worker 自己的 epoll fd，且连接

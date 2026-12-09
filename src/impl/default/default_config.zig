@@ -1,4 +1,4 @@
-// 默认配置实现：基于内存 KV 存储（StringHashMap），支持观察者通知
+//! 默认配置实现：基于内存 KV 存储（StringHashMap），支持观察者通知。
 const std = @import("std");
 const traits = @import("../../traits/config.zig");
 const Mutex = @import("../../utils/mutex.zig").Mutex;
@@ -45,7 +45,7 @@ pub const DefaultConfig = struct {
     pub fn load(self: *DefaultConfig, path: []const u8) !void {
         _ = self;
         _ = path;
-        // Placeholder for TOML/JSON loading
+        // TOML/JSON 加载占位
     }
 
     // 获取指定键的值，不存在时返回 null
@@ -72,7 +72,7 @@ pub const DefaultConfig = struct {
             self.allocator.free(old.value);
         }
 
-        // Notify observers
+        // 通知观察者
         for (self.observers.items) |entry| {
             if (std.mem.eql(u8, entry.key, key)) {
                 entry.callback.call(key, value);

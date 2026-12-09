@@ -1,4 +1,4 @@
-// 默认缓冲区池实现：支持 HugePage 内存映射，提供缓冲区的获取和释放
+//! 默认缓冲区池实现：支持 HugePage 内存映射，提供缓冲区的获取和释放。
 // 线程安全：acquire/release 使用 CAS 原子操作，支持多线程并发访问
 const std = @import("std");
 const traits = @import("../../traits/buffer_pool.zig");
@@ -23,7 +23,7 @@ pub const DefaultBufferPool = struct {
     pub fn init(allocator: std.mem.Allocator, buffer_size: usize, pool_size: usize) !*DefaultBufferPool {
         const total_size = pool_size * buffer_size;
 
-        // Try hugepages first
+        // 优先尝试 hugepage
         var ptr = std.os.linux.mmap(
             null,
             total_size,

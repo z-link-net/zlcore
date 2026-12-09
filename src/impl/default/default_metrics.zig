@@ -1,4 +1,4 @@
-// 默认监控指标实现：基于 Counters 和 Gauges，支持数据源注册和快照采集
+//! 默认监控指标实现：基于 Counters 和 Gauges，支持数据源注册和快照采集。
 const std = @import("std");
 const traits = @import("../../traits/metrics.zig");
 const Mutex = @import("../../utils/mutex.zig").Mutex;

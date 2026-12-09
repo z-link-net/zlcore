@@ -1,4 +1,4 @@
-// 默认任务池实现：基于 lock-free MPSC 有界环形队列
+//! 默认任务池实现：基于 lock-free MPSC 有界环形队列。
 //
 // 使用 CAS + commit gate 实现多生产者单消费者无锁队列：
 // - submit（多生产者）：CAS 原子地_claim 槽位，写入数据后通过 commit gate 有序发布

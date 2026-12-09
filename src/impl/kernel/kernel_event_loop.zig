@@ -1,4 +1,4 @@
-// @deprecated P3-22: 早期内核 epoll 虚表实验实现。
+//! @deprecated P3-22: 早期内核 epoll 虚表实验实现。
 // 归档状态：默认不编入编译图（需 -Denable_deprecated_direct=true 才编入）。
 // 生产环境不使用此虚表封装，统一使用 zlcore.impl.socket。
 // 保留此文件仅供历史参考，禁止在生产代码中新增引用。

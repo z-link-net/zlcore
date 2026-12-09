@@ -1,4 +1,4 @@
-// TLS 抽象接口 - 定义 TLS/SSL 安全传输层协议的服务端、客户端、会话管理和握手功能
+//! TLS 抽象接口：定义 TLS/SSL 服务端、客户端、会话管理和握手功能。
 const std = @import("std");
 const crypto = @import("crypto.zig");
 

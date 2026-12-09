@@ -1,3 +1,4 @@
+//! zlstack 后端统计与诊断计数器。
 const std = @import("std");
 const swallowed = @import("../../utils/swallowed.zig");
 
@@ -206,12 +207,12 @@ pub fn getXdpDebugInfo() ?*anyopaque {
     return @ptrCast(&g_xdp_debug_info);
 }
 
-/// Return cumulative swallowed error count across all zlcore sites.
+/// 返回所有 zlcore 站点的累计吞错计数。
 pub fn swallowedTotal() u64 {
     return swallowed.total();
 }
 
-/// Format non-zero swallowed error counters into `buf` for diagnostics.
+/// 将非零吞错计数器格式化到 `buf` 以供诊断。
 pub fn swallowedSummary(buf: []u8) []const u8 {
     return swallowed.formatNonZero(buf);
 }

@@ -1,13 +1,13 @@
-//! In-process stack hooks for the zlstack backend.
+//! zlstack 后端的进程内协议栈钩子。
 //!
-//! The default implementation is IPC-only: no in-process runtime is present, so
-//! readiness is false and the poll path stays on the UDS control plane. An
-//! embedder that links the daemon/SDK library can install the C hooks exported
-//! by `zlstack/src/abi/zlcore_hooks.zig` (or the SDK) before initializing.
+//! 默认实现仅走 IPC：没有进程内运行时，因此就绪状态为 false，
+//! 轮询路径保持在 UDS 控制面。
+//! 链接 daemon/SDK 库的嵌入方可在初始化前安装
+//! `zlstack/src/abi/zlcore_hooks.zig`（或 SDK）导出的 C 钩子。
 //!
-//! This indirection is the stable provider seam: applications link zlcore only,
-//! and the in-process stack is an optional provider instead of a hard link
-//! dependency on libzlstack.
+//! 这层间接是稳定的 provider 接缝：应用只链接 zlcore，
+//! 进程内协议栈作为可选 provider 注入，
+//! 而不是对 libzlstack 的硬链接依赖。
 
 const std = @import("std");
 const zabi = @import("zlstack_abi");
@@ -48,12 +48,12 @@ fn noopClose(_: u64) callconv(.c) void {}
 
 var hooks: Hooks = .{};
 
-/// Install the in-process provider. Call once during startup, before any poll.
+/// 安装进程内 provider。启动期间、任何轮询之前调用一次。
 pub fn install(new_hooks: Hooks) void {
     hooks = new_hooks;
 }
 
-/// Restore the IPC-only defaults (tests and teardown).
+/// 恢复仅 IPC 的默认值（测试与拆除）。
 pub fn reset() void {
     hooks = .{};
 }

@@ -1,4 +1,4 @@
-// prometheus.zig
+//! Prometheus 文本格式导出器（v0.1.0）。
 // Prometheus 文本格式导出器（v0.1.0）
 //
 // 职责：

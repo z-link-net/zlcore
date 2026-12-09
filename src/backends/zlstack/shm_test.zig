@@ -1,10 +1,12 @@
-// shm_test.zig — 从 shm.zig 拆分出的单测套件。
+//! 从 shm.zig 拆分出的共享内存单测套件。
 
 const std = @import("std");
 const zabi = @import("zlstack_abi");
 const shm = @import("shm.zig");
 
-// ==== P1-3 盲区确定性单测：合成池上的 Magazine 对账 / 水位门禁 / need_wakeup 协议 ====
+// ============================================================================
+// P1-3 盲区确定性单测：合成池上的 Magazine 对账 / 水位门禁 / need_wakeup 协议
+// ============================================================================
 
 test "P1-3: shm magazine alloc release drain accounting with synthetic pool" {
     const testing = std.testing;
@@ -402,7 +404,7 @@ test "udp: clear port preserves descriptors when their buffers cannot be release
     try std.testing.expectEqual(@as(u64, 0), sub.read_index.load(.acquire));
     try std.testing.expectEqual(@as(u16, 4321), ring[0].dst_port);
 
-    // A later invalid descriptor must not undo or duplicate earlier releases.
+    // 后续无效描述符不得撤销或重复先前的释放。
     ref_counts[1].store(1, .release);
     ring[1] = desc;
     ring[1].slot_id = 2;
@@ -514,6 +516,6 @@ test "shm: abandonForkMappings drops pointers without unmapping inherited memory
 
     try std.testing.expect(ctx.registered_pool_memory == null);
     try std.testing.expect(!ctx.hasUmemMapped());
-    // abandonForkMappings must not unmap: the caller still owns this mapping.
+    // abandonForkMappings 不得 unmap：调用方仍拥有该映射。
     std.posix.munmap(memory);
 }

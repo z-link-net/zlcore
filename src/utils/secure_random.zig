@@ -1,4 +1,4 @@
-// secure_random.zig — 密码学安全随机字节生成（公共工具模块）
+//! 密码学安全随机字节生成（公共工具模块）。
 //
 // 统一 default_crypto.zig 和 quic_crypto.zig 中重复的 getRandomBytes 实现。
 // 基于 Linux getrandom 系统调用，自动处理 EINTR 重试。

@@ -1,3 +1,4 @@
+//! zlstack 后端 socket 公共接口与类型再导出。
 const std = @import("std");
 const zabi = @import("zlstack_abi");
 const stats = @import("stats.zig");
@@ -25,7 +26,7 @@ pub const snapshotContextMetrics = context.snapshotMetrics;
 pub const aggregateContextMetrics = context.aggregateMetrics;
 pub const posix = @import("../../impl/posix/socket.zig");
 
-// Re-export ABI types and stats used externally
+// 再导出外部使用的 ABI 类型与统计
 pub const Error = zabi.Error;
 pub const EventType = zabi.EventType;
 pub const StageStats = stats.StageStats;
@@ -38,14 +39,14 @@ pub const getSocketStageSnapshot = stats.getSocketStageSnapshot;
 // 且从未被真实执行路径使用。需要兼容时用 zlcore.impl.direct_socket
 // （-Denable_deprecated_direct=true 才会编译）。此处不再导出，避免误用面。
 
-// Shared types
+// 共享类型
 pub const SHARD_SHIFT = zabi.Handle.SHARD_SHIFT;
 pub const ConnState = conn.ConnState;
 pub const ZcBuffer = conn.ZcBuffer;
 pub const UdpHandle = udp.UdpHandle;
 pub const UdpRecv = udp.UdpRecv;
 
-// Runtime lifecycle + UDS control plane (ipc_client)
+// 运行时生命周期与 UDS 控制面（ipc_client）
 pub const initRuntime = ipc_client.initRuntime;
 pub const getDnsConfig = ipc_client.getDnsConfig;
 pub const getDnsConfigWithContext = ipc_client.getDnsConfigIn;
@@ -89,7 +90,7 @@ pub const connectIp = ipc_client.connectIp;
 pub const connectWithContext = ipc_client.connectIn;
 pub const connectIpWithContext = ipc_client.connectIpIn;
 
-// Proxy & Asynchronous Outbound (Plan v2.2)
+// 代理与异步出站（Plan v2.2）
 pub const connectAsync = posix.connectAsync;
 pub const connectWithProto = posix.connectWithProto;
 pub const serviceConnects = posix.serviceConnects;
@@ -98,7 +99,7 @@ pub const rearm = posix.rearm;
 pub const ensureThreadEpoll = posix.ensureThreadEpoll;
 pub const getThreadEpoll = posix.getThreadEpoll;
 
-// Test hooks
+// 测试钩子
 pub const testPrepareIpcPump = ipc_client.testPrepareIpcPump;
 pub const testPumpIpc = ipc_client.testPumpIpc;
 pub const testTakeResponse = ipc_client.testTakeResponse;
@@ -106,7 +107,7 @@ pub const testQueueShmEvent = event_queue.testQueueShmEvent;
 pub const testFinishIpcPump = ipc_client.testFinishIpcPump;
 pub const testCacheBoundListener = ipc_client.testCacheBoundListener;
 
-// Data path (transfer)
+// 数据路径（transfer）
 pub fn send(conn_id: u64, buf: []const u8) anyerror!usize {
     if (socket_traits.HandleCodec.isExplicitPosixFd(conn_id)) {
         return posix.send(conn_id, buf);
@@ -119,11 +120,11 @@ pub inline fn maxSendPayload() usize {
     return shm.default_context.buffer_size;
 }
 pub const flushPendingTxNotify = transfer.flushPendingTxNotify;
-/// P0-TASK15: 直接 UMEM 借出零拷贝发送（借出池不可用时回退 send）
+/// 直接 UMEM 借出零拷贝发送（借出池不可用时回退 send）（历史任务 15）
 pub const sendLent = transfer.sendLent;
 pub const setZeroCopyTx = transfer.setZeroCopyTx;
 pub const isZeroCopyTxEnabled = transfer.isZeroCopyTxEnabled;
-/// P0-TASK15: 显式启用直接 UMEM 借出（请求 daemon 共享 UMEM memfd 并 mmap）。
+/// 显式启用直接 UMEM 借出（请求 daemon 共享 UMEM memfd 并 mmap）（历史任务 15）。
 /// sendLent 首次调用时会自动触发；此函数用于应用主动预启用（如 bind 之后）。
 pub const enableZeroCopyTx = ipc_client.enableZeroCopyTx;
 pub fn recv(conn_id: u64, buf: []u8) anyerror!usize {
@@ -163,7 +164,7 @@ pub fn sendBatchMulti(reqs: []const socket_traits.SendRequest) anyerror!usize {
 }
 pub const getStateById = conn.getStateById;
 
-// Polling (poll)
+// 轮询（poll）
 pub const waitOn = poll.waitOn;
 pub const waitOnReady = poll.waitOnReady;
 pub const driveOnce = poll.driveOnce;
@@ -172,7 +173,7 @@ pub const driveAndPublishOn = poll.driveAndPublishOn;
 pub const reapOn = poll.reapOn;
 pub const reapOnBatch = poll.reapOnBatch;
 
-// UDP (udp)
+// UDP（udp）
 pub const udpOpen = udp.udpOpen;
 pub const udpOpenAuto = udp.udpOpenAuto;
 pub const udpClose = udp.udpClose;
@@ -197,7 +198,7 @@ pub const udpWorkerSubRingHasPending = shm.udpWorkerSubRingHasPending;
 pub const getUdpSubRing = shm.getUdpSubRing;
 pub const configureShmMagazine = shm.configureMagazine;
 
-// Routing / ownership (conn)
+// 路由 / 所有权（conn）
 pub const setConnWorker = conn.setConnWorker;
 pub const getConnWorker = conn.getConnWorker;
 pub const eventQueueProjection = conn.eventQueueProjection;
@@ -216,7 +217,9 @@ comptime {
     }
 }
 
-// ==== 显式 ZlstackContext 入口（同进程多实例） ====
+// ============================================================================
+// 显式 ZlstackContext 入口（同进程多实例）
+// ============================================================================
 pub const initRuntimeWithContext = ipc_client.initRuntimeWithContext;
 pub const listenWithContext = ipc_client.listenIn;
 pub const listenOnAllShardsWithContext = ipc_client.listenOnAllShardsIn;

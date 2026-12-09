@@ -1,16 +1,16 @@
-//! Bounded DNS A-query encoding. Transport and response handling are separate.
+//! 有界 DNS A 查询报文编码；传输与响应处理彼此分离。
 const std = @import("std");
 
 pub const max_message_len = 512;
 pub const max_tcp_message_len = 4096;
 
-/// Writes a recursive IN/A query for an ASCII absolute domain name.
-/// The optional trailing dot denotes the root and is not part of a label.
+/// 为 ASCII 绝对域名写入递归 IN/A 查询。
+/// 可选的点结尾表示根，且不属于任何标签。
 pub fn encodeAQuery(out: []u8, name: []const u8, id: u16) !usize {
     return encodeQuery(out, name, id, 1);
 }
 
-/// Writes a recursive IN/AAAA query for an ASCII absolute domain name.
+/// 为 ASCII 绝对域名写入递归 IN/AAAA 查询。
 pub fn encodeAaaaQuery(out: []u8, name: []const u8, id: u16) !usize {
     return encodeQuery(out, name, id, 28);
 }
@@ -140,9 +140,9 @@ fn readRecord(packet: []const u8, cursor: *usize) !Record {
     return .{ .owner = owner, .kind = kind, .class = class, .data = data, .len = len, .ttl = std.mem.readInt(u32, packet[data - 6 ..][0..4], .big) };
 }
 
-/// Parses a response for one A query. Only addresses belonging to the queried
-/// name or its CNAME chain are accepted. A CNAME without an A returns its
-/// canonical target so the caller can issue a bounded follow-up query.
+/// 解析单个 A 查询的响应。仅接受属于所查询
+/// 名称或其 CNAME 链的地址。没有 A 记录的 CNAME 返回其
+/// 规范目标，以便调用方发起有界的后续查询。
 pub const AResponse = struct {
     addresses: [8][4]u8 = undefined,
     count: usize = 0,
@@ -179,7 +179,7 @@ fn parseAResponseWithLimit(packet: []const u8, query: []const u8, id: u16, max_l
     pos += 4;
     if (flags & 0x0200 != 0) return error.Truncated;
     const answer_start = pos;
-    // Validate all sections before interpreting an rcode or returning data.
+    // 在解释 rcode 或返回数据前先校验所有分节。
     var extended_rcode: u8 = 0;
     var has_opt = false;
     for (0..record_count) |index| {
@@ -187,7 +187,7 @@ fn parseAResponseWithLimit(packet: []const u8, query: []const u8, id: u16, max_l
         if (rr.kind == 41) {
             if (index < @as(usize, answers) + authorities or rr.owner.len != 0 or has_opt) return error.InvalidResponse;
             has_opt = true;
-            // The high byte of OPT's TTL field contains extended RCODE bits.
+            // OPT 的 TTL 字段高字节包含扩展 RCODE 位。
             extended_rcode = packet[rr.data - 6];
         }
     }
@@ -247,7 +247,7 @@ fn parseAResponseWithLimit(packet: []const u8, query: []const u8, id: u16, max_l
     }
 }
 
-/// Parses a response for one AAAA query.
+/// 解析单个 AAAA 查询的响应。
 pub const AaaaResponse = struct {
     addresses: [8][16]u8 = undefined,
     count: usize = 0,
@@ -284,7 +284,7 @@ fn parseAaaaResponseWithLimit(packet: []const u8, query: []const u8, id: u16, ma
     pos += 4;
     if (flags & 0x0200 != 0) return error.Truncated;
     const answer_start = pos;
-    // Validate all sections before interpreting an rcode or returning data.
+    // 在解释 rcode 或返回数据前先校验所有分节。
     var extended_rcode: u8 = 0;
     var has_opt = false;
     for (0..record_count) |index| {
@@ -292,7 +292,7 @@ fn parseAaaaResponseWithLimit(packet: []const u8, query: []const u8, id: u16, ma
         if (rr.kind == 41) {
             if (index < @as(usize, answers) + authorities or rr.owner.len != 0 or has_opt) return error.InvalidResponse;
             has_opt = true;
-            // The high byte of OPT's TTL field contains extended RCODE bits.
+            // OPT 的 TTL 字段高字节包含扩展 RCODE 位。
             extended_rcode = packet[rr.data - 6];
         }
     }
@@ -394,7 +394,7 @@ test "dns: extended response code in OPT cannot be treated as success" {
     packet[2] = 0x81;
     packet[3] = 0x80;
     packet[11] = 1;
-    // OPT pseudo-record with extended RCODE 1 (BADVERS when header RCODE is 0).
+    // 带扩展 RCODE 1 的 OPT 伪记录（首部 RCODE 为 0 时表示 BADVERS）。
     const opt = [_]u8{ 0, 0, 41, 2, 0, 1, 0, 0, 0, 0, 0 };
     @memcpy(packet[n..][0..opt.len], &opt);
     try std.testing.expectError(error.DnsFailure, parseAResponse(packet[0 .. n + opt.len], "example.com", 51));
@@ -459,7 +459,7 @@ test "dns: every truncated A response is rejected" {
 test "dns: AAAA query encodes header and absolute name" {
     var buf: [max_message_len]u8 = undefined;
     const len = try encodeAaaaQuery(&buf, "example.com.", 0x1234);
-    // QTYPE for AAAA is 28 (0x001c)
+    // AAAA 的 QTYPE 为 28（0x001c）
     try std.testing.expectEqualSlices(u8, &.{ 0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0, 28, 0, 1 }, buf[0..len]);
 }
 
@@ -496,11 +496,11 @@ test "dns: TCP parser accepts responses and respects TCP message limit" {
     try std.testing.expectEqual(@as(usize, 1), resp.count);
     try std.testing.expectEqualSlices(u8, &.{ 192, 0, 2, 88 }, &resp.addresses[0]);
 
-    // Truncated bit in TCP should still trigger error.Truncated
+    // TCP 中的截断位仍应触发 error.Truncated
     packet[2] = 0x83; // TC bit set (flags & 0x0200)
     try std.testing.expectError(error.Truncated, parseAResponseTcp(packet[0..valid_len], "example.com", 123));
 
-    // AAAA TCP parser
+    // AAAA TCP 解析器
     const n6 = try encodeAaaaQuery(&packet, "example.com", 124);
     packet[2] = 0x81;
     packet[3] = 0x80;

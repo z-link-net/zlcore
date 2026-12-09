@@ -1,3 +1,4 @@
+//! zlstack 后端上下文装配与默认实例。
 const std = @import("std");
 const shm = @import("shm.zig");
 const ipc = @import("ipc.zig");

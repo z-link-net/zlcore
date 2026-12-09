@@ -1,12 +1,12 @@
-// Keep backend regressions in the test root module: Zig does not discover
-// tests in dependency modules imported by a test artifact.
+//! 后端回归测试根模块，集中导入依赖模块中的测试。
+// 因为测试产物所导入依赖模块中的测试不会被 Zig 自动发现。
 test {
     _ = @import("backends/zlstack/socket_test.zig");
     _ = @import("backends/zlstack/event_queue.zig");
     _ = @import("backends/zlstack/pending_rx.zig");
     _ = @import("backends/zlstack/transfer.zig");
     _ = @import("backends/zlstack/control_ring.zig");
-    // P3-17: IPC record serialization/deserialization tests (mock daemon, no real daemon needed)
+    // P3-17: IPC 记录序列化/反序列化测试（模拟 daemon，无需真实 daemon）
     _ = @import("backends/zlstack/ipc.zig");
     _ = @import("backends/zlstack/ipc_client.zig");
     _ = @import("backends/zlstack/context.zig");

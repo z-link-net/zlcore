@@ -1,4 +1,4 @@
-// 默认 Worker 实现：包含事件循环、发送/接收缓冲池和任务池
+//! 默认 Worker 实现：包含事件循环、发送/接收缓冲池和任务池。
 const std = @import("std");
 const traits = @import("../../traits/worker.zig");
 const el_traits = @import("../../traits/event_loop.zig");
@@ -46,7 +46,7 @@ pub const DefaultWorker = struct {
         while (self.running.load(.monotonic)) {
             _ = try self.event_loop.wait(100);
             while (self.event_loop.reap()) |_| {
-                // Default implementation does nothing with events
+                // 默认实现不处理事件
             }
         }
     }

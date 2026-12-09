@@ -1,4 +1,4 @@
-// 默认日志实现：按级别输出到 stderr，支持级别过滤
+//! 默认日志实现：按级别输出到 stderr，支持级别过滤。
 const std = @import("std");
 const traits = @import("../../traits/logger.zig");
 

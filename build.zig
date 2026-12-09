@@ -123,8 +123,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&style_check.step);
     test_step.dependOn(&run_main_tests.step);
 
-    // These transport contract tests use a local fake provider and SHM fixture;
-    // run them for both backends so the default workspace gate discovers them.
+    // 这些传输契约测试使用本地 fake provider 与 SHM fixture；
+    // 对两个后端都运行，确保默认工作区门禁能发现它们。
     {
         const backend_test_mod = b.createModule(.{
             .root_source_file = b.path("src/zlstack_backend_tests.zig"),

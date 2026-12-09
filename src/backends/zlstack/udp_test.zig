@@ -1,4 +1,4 @@
-// udp_test.zig — 从 udp.zig 拆分出的单测套件。
+//! 从 udp.zig 拆分出的 UDP 单测套件。
 
 const std = @import("std");
 const zabi = @import("zlstack_abi");
@@ -13,7 +13,9 @@ const stats = @import("stats.zig");
 const udp = @import("udp.zig");
 const udp_lease = @import("udp_lease.zig");
 
-// ==== P1-3 盲区确定性单测：UDP 热日志采样 / socket 引用计数生命周期 ====
+// ============================================================================
+// P1-3 盲区确定性单测：UDP 热日志采样 / socket 引用计数生命周期
+// ============================================================================
 
 test "udp: batch rejects oversized datagram before acquiring a buffer" {
     const testing = std.testing;
@@ -113,8 +115,8 @@ test "udp: batch transfers only the pushed prefix and preserves caller buffers o
     };
     ipc.default_ipc.app_tx_eventfd = -1;
 
-    // A sender may stop polling while another thread closes this socket. The
-    // successful batch must publish its notification before the sender exits.
+    // 当另一线程关闭此 socket 时，发送者可能停止轮询。
+    // 成功的批次必须在发送者退出前发布其通知。
     const raw_eventfd = std.os.linux.eventfd(0, std.os.linux.EFD.NONBLOCK | std.os.linux.EFD.CLOEXEC);
     try testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(raw_eventfd));
     const eventfd: i32 = @intCast(raw_eventfd);
@@ -158,7 +160,7 @@ test "udp: batch transfers only the pushed prefix and preserves caller buffers o
     _ = shm.shmDrainLocalMagazine();
     try testing.expectEqual(@as(u32, 61), header.free_stack_top);
 
-    // The daemon owns the pushed prefix; only its completion releases it.
+    // daemon 拥有已推送前缀；只有其完成才释放它。
     shm.shmReleaseBuffer(ring[0].desc.buf_index);
     shm.shmReleaseBuffer(ring[1].desc.buf_index);
     _ = shm.shmDrainLocalMagazine();
@@ -327,8 +329,8 @@ test "udp: close wakes the shared TX fd for another sender thread" {
     };
     udp.default_udp_table.mutex.unlock();
     var closed = false;
-    // Unit fixture has no daemon; retire the queued close before restoring
-    // the shared fd even if a later assertion fails.
+    // 单测夹具没有 daemon；在恢复共享 fd 前先退役
+    // 已排队的关闭，即使后续断言失败。
     defer if (closed) @import("close_queue.zig").flushPendingCloses();
     defer if (!closed) {
         udp.default_udp_table.mutex.lock();
@@ -449,7 +451,7 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     defer udp.default_udp_table.mutex.unlock();
     try udp.default_udp_table.sockets.put(first_handle, first);
     try udp.default_udp_table.sockets.put(second_handle, second);
-    // udp.acquireSock takes udp.default_udp_table.mutex, so release it during the exercise.
+    // udp.acquireSock 会获取 udp.default_udp_table.mutex，因此演练期间需释放它。
     udp.default_udp_table.mutex.unlock();
     defer {
         udp.default_udp_table.mutex.lock();
@@ -521,8 +523,8 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     const last = try udp.recvUdpZc(second_handle);
     try testing.expectEqualStrings("d", last.data);
     try testing.expect(!udp.udpHasPending(second_handle));
-    // The two copy receives returned their buffers; ZC leases remain owned by
-    // the caller until their encoded slot handles are explicitly released.
+    // 两次拷贝接收已归还其缓冲区；ZC 租约仍由
+    // 调用方所有，直到其编码槽位句柄被显式释放。
     try testing.expectEqual(@as(u32, 2), header.free_stack_top);
     transfer.releaseZcBuffer(lease.lease_handle.?);
     transfer.releaseZcBuffer(last.lease_handle.?);
@@ -530,8 +532,8 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     try testing.expectEqual(@as(u32, 4), header.free_stack_top);
     for (refs[1..]) |ref| try testing.expectEqual(@as(u32, 0), ref.load(.acquire));
 
-    // A corrupt range must remain owned by the ring; it must not expose the
-    // adjacent buffer, nor be silently released as if its ownership were valid.
+    // 损坏区间必须仍由环所有；它不得暴露相邻
+    // 缓冲区，也不得在所有权无效时被静默释放。
     const corrupt_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
     var corrupt = std.mem.zeroes(zabi.shm_pool.ShmUdpDesc);
     corrupt.slot_id = corrupt_slot;
@@ -561,7 +563,7 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     _ = shm.shmDrainLocalMagazine();
     try testing.expectEqual(@as(u32, 4), header.free_stack_top);
 
-    // A batch returns its valid prefix without consuming the corrupt suffix.
+    // 批次返回其有效前缀，不消费损坏后缀。
     const prefix_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
     const suffix_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
     const batch_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
@@ -586,7 +588,7 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     _ = shm.shmDrainLocalMagazine();
     try testing.expectEqual(@as(u32, 4), header.free_stack_top);
 
-    // Copyable zero-copy views must not return the same pool slot twice.
+    // 可拷贝的零拷贝视图不得两次归还同一池槽位。
     const leased_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
     const lease_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
     var lease_desc = std.mem.zeroes(zabi.shm_pool.ShmUdpDesc);
@@ -602,7 +604,7 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     transfer.releaseZcBuffer(duplicate.lease_handle.?);
     try testing.expectEqual(after_first_release, header.free_stack_top);
 
-    // A copied old handle must not release the same slot after it is reused.
+    // 复制的旧句柄不得在槽位复用后释放同一槽位。
     const saved_refill = shm.g_magazine_batch_refill;
     shm.g_magazine_batch_refill = 1;
     const reused_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
@@ -612,7 +614,7 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     ring[reused_read & 3] = lease_desc;
     header.udp_rx_sub_rings[0].write_index.store(reused_read + 1, .release);
     const current = try udp.recvUdpZc(first_handle);
-    // A duplicate descriptor cannot be consumed while its slot is leased.
+    // 槽位被租用时，重复描述符不能被消费。
     const busy_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
     ring[busy_read & 3] = lease_desc;
     header.udp_rx_sub_rings[0].write_index.store(busy_read + 1, .release);
@@ -629,14 +631,14 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     try testing.expectError(error.UdpLeaseBusy, shm.poolUdpRxClearPort(41001));
     try testing.expectEqual(busy_read, header.udp_rx_sub_rings[0].read_index.load(.acquire));
     try testing.expectEqual(before_stale_release, shm.localMagazineCount());
-    // The test fixture can prove the duplicate is synthetic and recover it.
+    // 测试夹具可证明重复项是合成的并恢复它。
     header.udp_rx_sub_rings[0].read_index.store(busy_read + 1, .release);
     @import("udp_lease.zig").testOnlyUnquarantine(reused_slot);
     shm.shmReleaseBuffer(reused_slot);
     _ = shm.shmDrainLocalMagazine();
     try testing.expectEqual(@as(u32, 4), header.free_stack_top);
 
-    // A copy/cleanup reservation also blocks a zero-copy claim until returned.
+    // 拷贝/清理预留在归还前也会阻止零拷贝认领。
     const reserved_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
     lease_desc.slot_id = reserved_slot;
     const reserved_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
@@ -655,7 +657,7 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     _ = shm.shmDrainLocalMagazine();
     try testing.expectEqual(@as(u32, 4), header.free_stack_top);
 
-    // Exactly one of two concurrent releases returns the slot to the pool.
+    // 两个并发释放中恰好只有一个将槽位归还到池。
     const concurrent_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
     lease_desc.slot_id = concurrent_slot;
     const concurrent_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
@@ -675,9 +677,9 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     release_thread_b.join();
     try testing.expectEqual(@as(u32, 4), header.free_stack_top);
 
-    // Reproduce the remaining ABI gap: a descriptor first observed after the
-    // slot has been returned and reallocated is indistinguishable from a new
-    // packet, and releasing it can expose the live owner's slot again.
+    // 复现剩余的 ABI 缺口：槽位被归还并重新分配后才首次
+    // 观察到的描述符与新数据包无法区分，
+    // 释放它可能再次暴露活动所有者的槽位。
     shm.g_magazine_batch_refill = 1;
     defer shm.g_magazine_batch_refill = saved_refill;
     const old_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
@@ -696,7 +698,7 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     transfer.releaseZcBuffer(stale_view.lease_handle.?);
     const alias_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(live_slot, alias_slot);
-    // Both simulated owners alias one slot: return it exactly once.
+    // 两个模拟所有者别名同一槽位：只归还一次。
     shm.shmReleaseBuffer(alias_slot);
     _ = shm.shmDrainLocalMagazine();
     try testing.expectEqual(@as(u32, 4), header.free_stack_top);
@@ -770,7 +772,7 @@ test "udp ownership: generation protection prevents stale descriptor from aliasi
     _ = shm.shmDrainLocalMagazine();
     try testing.expectEqual(@as(u32, 4), header.free_stack_top);
 
-    // 1. Allocate a slot and simulate daemon publishing it with generation 1
+    // 1. 分配槽位并模拟 daemon 以代际 1 发布它
     const old_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
     const cell1 = try ownership_table.cell(old_slot);
     const gen1 = try cell1.begin();
@@ -786,9 +788,9 @@ test "udp ownership: generation protection prevents stale descriptor from aliasi
     ring[old_read & 3] = lease_desc;
     header.udp_rx_sub_rings[0].write_index.store(old_read + 1, .release);
 
-    // A process-local conflict happens after the sidecar claim while the
-    // descriptor is still protected by the ring's drain lock. Both receive
-    // and port cleanup must leave that descriptor queued on failure.
+    // 进程内冲突发生在 sidecar 认领之后、而描述符
+    // 仍受环 drain 锁保护时。接收与端口清理
+    // 在失败时都必须让该描述符留在队列中。
     shm.setUdpOwnershipTable(null);
     _ = try udp_lease.claim(old_slot);
     shm.setUdpOwnershipTable(ownership_table);
@@ -808,28 +810,28 @@ test "udp ownership: generation protection prevents stale descriptor from aliasi
     try cell1.unclaim(gen1);
     udp_lease.testOnlyReset(old_slot);
 
-    // 2. Client receives and claims generation 1, then releases it
+    // 2. 客户端接收并认领代际 1，然后释放它
     const old_view = try udp.recvUdpZc(first_handle);
     transfer.releaseZcBuffer(old_view.lease_handle.?);
     _ = shm.shmDrainLocalMagazine();
 
-    // 3. Slot is reallocated by a live owner; daemon begins generation 2
+    // 3. 槽位被活动所有者重新分配；daemon 开始代际 2
     const live_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(old_slot, live_slot);
     const gen2 = try cell1.begin();
     try cell1.publish(gen2);
 
-    // 4. Stale descriptor arrives with generation 1 (old generation)
+    // 4. 过期描述符携带代际 1（旧代际）到达
     const late_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
     ring[late_read & 3] = lease_desc; // still has gen1!
     header.udp_rx_sub_rings[0].write_index.store(late_read + 1, .release);
 
-    // 5. Attempting to receive the stale descriptor FAILS because gen1 cannot claim cell in gen2
+    // 5. 接收过期描述符失败，因为代际 1 无法在代际 2 中认领 cell
     try testing.expectError(error.UdpLeaseBusy, udp.recvUdpZc(first_handle));
     try testing.expectEqual(late_read, header.udp_rx_sub_rings[0].read_index.load(.acquire));
 
-    // The live slot remains exclusively held by live owner — NO double-free, NO aliasing!
-    // Now simulate live owner publishing and consuming gen2
+    // 活动槽位仍由活动所有者独占——无二次释放、无别名！
+    // 现在模拟活动所有者发布并消费代际 2
     try zabi.udp_ownership.setDescriptorGeneration(&ring[late_read & 3], gen2);
     const live_view = try udp.recvUdpZc(first_handle);
     transfer.releaseZcBuffer(live_view.lease_handle.?);

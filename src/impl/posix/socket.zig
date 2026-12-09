@@ -1,4 +1,4 @@
-// POSIX socket 实现：基于 epoll 多路复用的非阻塞 TCP socket 操作
+//! POSIX socket 实现：基于 epoll 多路复用的非阻塞 TCP socket 操作。
 const std = @import("std");
 const socket_traits = @import("../../traits/socket.zig");
 const zabi = @import("zlstack_abi");
@@ -32,7 +32,7 @@ pub const ConnState = enum {
     fallback,
 };
 
-// Thread-local epoll state
+// 线程本地 epoll 状态
 threadlocal var tl_epoll_fd: i32 = -1;
 threadlocal var tl_fd_count: usize = 0;
 threadlocal var tl_ev_count: usize = 0;
@@ -53,14 +53,14 @@ const sys_epoll_ctl = sysmod.sys_epoll_ctl;
 const sys_epoll_wait = sysmod.sys_epoll_wait;
 const sys_getsockopt = sysmod.sys_getsockopt;
 
-// ==========================================================================
+// ============================================================================
 // P2-9: epoll data 自描述标记
 // epoll_event.data 是 64 位联合体。把"该 fd 是否为 listener"编码进最高位、
 // 低 32 位存 fd，reapOn 便不再需要持全局 Registry 锁线性扫描 listener 表
 // （原实现每个就绪事件一次全局锁，多 Worker 下是明确的锁热点）。
 // 所有注册点必须走 listenerEventData()/connEventData() 写入完整 64 位：
 // 只写 .fd 字段时高 32 位是未定义残留，可能被误判为 listener。
-// ==========================================================================
+// ============================================================================
 const EPOLL_FD_MASK: u64 = 0xffff_ffff;
 const EPOLL_LISTENER_TAG: u64 = 1 << 63;
 
@@ -782,7 +782,9 @@ pub fn close(conn_id: u64) !void {
     sys_close(fd);
 }
 
-// ============================== P4 异步外联（docs/08 §3.1/§7-P4） ==============================
+// ============================================================================
+// P4 异步外联（docs/08 §3.1/§7-P4）
+// ============================================================================
 // connectAsync/adoptOutgoingConn/serviceConnects 为反向代理建桥的 Net 契约：
 // zlstack 路径由 DecoupledSocketAdapter 以 shard 出站队列 + drain 实现；posix 后端
 // 用线程本地 pending 表 + worker 每轮 serviceConnects 轮询提供等价语义（纯事件
@@ -956,8 +958,8 @@ pub fn adoptOutgoingConn(conn_id: u64, owner_worker: u16) void {
 // 修复：缓冲仍有未消费事件时直接返回剩余条数，由调用方先 reap 完再进入下一次 poll。
 pub fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     _ = worker_id;
-    // Listeners may be registered by another thread and are not included in
-    // tl_fd_count; they must still be polled before the first connection.
+    // 监听器可能由另一线程注册，且未计入
+    // tl_fd_count；在首个连接前仍必须轮询它们。
     if (tl_epoll_fd == -1) return 0;
     if (tl_ev_idx < tl_ev_count) return tl_ev_count - tl_ev_idx;
     if (tl_fd_count == 0 and global_listener_count.load(.acquire) == 0) return 0;
@@ -1182,7 +1184,7 @@ pub fn udpSendTo(handle: UdpHandle, dst_ip: u32, dst_port: u16, buf: []const u8)
     return rc;
 }
 
-/// Return the committed datagram prefix. The caller owns the unaccepted suffix.
+/// 返回已提交的数据报前缀。未接受的后缀归调用方所有。
 pub fn sendTransmitBatch(handle: UdpHandle, dgrams: anytype) usize {
     if (dgrams.len == 1 and dgrams[0].dst_addr.family == .ipv4) {
         const dgram = dgrams[0];

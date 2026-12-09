@@ -1,4 +1,4 @@
-// 无锁单生产者单消费者（SPSC）环形缓冲区，基于原子操作实现高性能无等待并发
+//! 无锁单生产者单消费者（SPSC）环形缓冲区，基于原子操作实现高性能无等待并发。
 // 容量必须为 2 的幂，利用位运算替代取模，读写指针分别对齐到缓存行以避免伪共享
 const std = @import("std");
 const swallowed = @import("swallowed.zig");
@@ -58,7 +58,7 @@ pub fn SpscRing(comptime T: type, comptime capacity: usize) type {
             return w -% r;
         }
 
-        /// P2-9: 批量推入数据——减少原子操作开销。
+        /// 批量推入数据——减少原子操作开销（P2-9）。
         /// 返回实际推入的元素数量（可能小于 slice.len）。
         pub fn pushBatch(self: *Self, slice: []const T) usize {
             const w = self.write_ptr.load(.monotonic);
@@ -72,7 +72,7 @@ pub fn SpscRing(comptime T: type, comptime capacity: usize) type {
             return n;
         }
 
-        /// P2-9: 批量弹出数据——减少原子操作开销。
+        /// 批量弹出数据——减少原子操作开销（P2-9）。
         /// 返回实际弹出的元素数量。输出写入到 out_slice[0..returned]。
         pub fn popBatch(self: *Self, out_slice: []T) usize {
             const r = self.read_ptr.load(.monotonic);

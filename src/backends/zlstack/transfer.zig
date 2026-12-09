@@ -1,3 +1,4 @@
+//! 数据面发送/接收传输路径与零拷贝借出。
 const std = @import("std");
 const zabi = @import("zlstack_abi");
 const ipc = @import("ipc.zig");
@@ -31,8 +32,8 @@ threadlocal var tl_retained_app_fd: i32 = -1;
 pub const TX_NOTIFY_BATCH_THRESHOLD: usize = 64;
 const max_notify_interrupts = 16;
 
-/// EAGAIN on a nonblocking eventfd means its counter is already saturated and
-/// therefore readable. Other failures are not evidence of a successful wake.
+/// 非阻塞 eventfd 上的 EAGAIN 表示其计数已饱和，
+/// 因而可读。其他失败不是成功唤醒的证据。
 fn writeTxEventfd(fd: i32, comptime writeFn: anytype) std.os.linux.E {
     const value: u64 = 1;
     for (0..max_notify_interrupts) |_| {
@@ -77,8 +78,8 @@ pub fn notifyTxFdIn(owner: *conn.ConnTableContext, tx_fd: i32) void {
     }
 }
 
-/// Shared app fd interruptions remain retryable while the session is live.
-/// Private or failed fds are never retained past their owner's close.
+/// 会话存活期间共享 app fd 的中断仍可重试。
+/// 私有或失败的 fd 绝不会在所有者关闭后继续保留。
 pub fn flushPendingTxNotify() void {
     flushPendingTxNotifyWith(std.os.linux.write);
 }
@@ -104,8 +105,8 @@ fn flushPendingTxNotifyWith(comptime writeFn: anytype) void {
             const app_fd = if (owner) |o| o.ipc_ctx.app_tx_eventfd else ipc.default_ipc.app_tx_eventfd;
             const session_ready = if (owner) |o| o.runtime_ctx.isReady() else runtime.default_runtime.isReady();
             if (ufd == tl_retained_app_fd and (ufd != app_fd or !session_ready)) {
-                // A deferred shared wake must never target a replacement fd
-                // after its IPC session has ended.
+                // 延迟的共享唤醒绝不能指向 IPC 会话结束后
+                // 的替换 fd。
                 swallowed.note(.tx_eventfd_notify);
                 continue;
             }
@@ -332,8 +333,8 @@ pub fn sendIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, conn_i
     return write_len;
 }
 
-// ==========================================================================
-// P0-TASK15 2026-09-09: 直接 UMEM 借出零拷贝发送。
+// ============================================================================
+// 历史任务15 2026-09-09: 直接 UMEM 借出零拷贝发送。
 // 与 send() 不同，sendLent 不移入 SHM buffer，而是直接把用户数据写入
 // daemon 共享的 UMEM 借出 chunk（lendGetSlice），再以 FLAG_LENT 描述符
 // 投递。daemon 侧 is_inside 直提路径零拷贝提交到 NIC，消除
@@ -341,7 +342,7 @@ pub fn sendIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, conn_i
 // 借出池耗尽时回退到普通 send（拷贝路径），保证能力不回归。
 // NOTE: 依赖 app 已 mmap daemon 共享的 UMEM（见 ipc_client 初始化时
 // 从 register 响应获取的 lend 几何信息）。
-// ==========================================================================
+// ============================================================================
 pub fn sendLentIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, conn_id: u64, buf: []const u8) !usize {
     const c = conn.getConnCachedIn(conn_ctx, conn_id) orelse return error.BadFd;
     // 首次调用时懒加载 UMEM 共享映射；失败则回退拷贝路径。
@@ -365,7 +366,7 @@ pub fn sendLentIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, co
         _ = shm.lendReturnChunkForQueueWithGen(shm_ctx, queue_id, chunk, gen);
         return error.WouldBlock;
     }
-    // P0-TASK14/15 修复: FLAG_LENT 描述符已入 TX 环，必须通知 daemon 消费，
+    // 历史任务14/15 修复: FLAG_LENT 描述符已入 TX 环，必须通知 daemon 消费，
     // 否则 daemon 阻塞在 app_tx_eventfd 上时零拷贝包将滞留。走 notifyTxFd
     // 批量聚合（阈值 64 或 waitOn 循环边界 flush），消除逐包 eventfd write。
     if (c.tx_eventfd >= 0) notifyTxFdIn(conn_ctx, c.tx_eventfd);
@@ -605,7 +606,7 @@ pub fn close(conn_id: u64) !void {
     }
     if (tx_fd >= 0 and tx_fd != ipc.default_ipc.app_tx_eventfd) _ = std.os.linux.close(tx_fd);
 
-    // P0-TASK9: 连接对象回收到池并完整释放未消费与局部描述符（partial_desc + rx_descs）
+    // 历史任务9: 连接对象回收到池并完整释放未消费与局部描述符（partial_desc + rx_descs）
     conn.releaseConn(c);
 }
 
@@ -695,16 +696,16 @@ pub fn sendBatchMultiIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableConte
     for (reqs[0..max_batch]) |req| {
         const c = conn.getConnCachedIn(conn_ctx, req.conn_id) orelse {
             _ = stats.ipc_send_badfd.fetchAdd(1, .monotonic);
-            // The caller consumes the returned count as a successful prefix
-            // of reqs. Stop at the first invalid entry so a later success is
-            // never attributed to the wrong connection.
+            // 调用方将返回计数视为成功前缀
+            // 处理 reqs。遇到首个无效条目即停止，避免后续成功
+            // 被错误归属到别的连接。
             break;
         };
         c.mutex.lock();
         if (c.getState() == .closed) {
             c.mutex.unlock();
-            // Keep sendBatchMulti's prefix-count contract: the worker will
-            // requeue this and all following requests for the next round.
+            // 保持 sendBatchMulti 的前缀计数契约：worker 会在
+            // 下一轮重新排队此请求及其后的所有请求。
             break;
         }
 
