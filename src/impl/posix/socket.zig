@@ -624,7 +624,7 @@ fn resolveAddress(host: []const u8, port: u16) !PosixAddress {
         clean_host = clean_host["tcp://".len..];
     }
 
-    if (std.mem.eql(u8, clean_host, "localhost") or std.mem.eql(u8, clean_host, "127.0.0.1")) {
+    if (std.mem.eql(u8, clean_host, "localhost") or std.mem.eql(u8, clean_host, "127.0.0.1")) { // allow-hardcoded: 回环主机名/地址特判
         return PosixAddress{
             .ipv4 = .{
                 .family = std.posix.AF.INET,

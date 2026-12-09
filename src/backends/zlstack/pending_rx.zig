@@ -266,7 +266,7 @@ const PendingRxTestFixture = struct {
 
     fn init(allocator: std.mem.Allocator) !@This() {
         const self = @This(){
-            .pool = try zabi.shm_pool.ShmPool.createOrOpen("/dev/shm/zlcore_pending_rx_test", 64, 64, 16, true),
+            .pool = try zabi.shm_pool.ShmPool.createOrOpen("/dev/shm/zlcore_pending_rx_test", 64, 64, 16, true), // allow-hardcoded: 单元测试固定 SHM 名称
             .saved_shards = default_pending_rx.shards,
             .saved_header = shm.default_context.pool_header,
             .saved_ring = shm.default_context.rx_ring,
