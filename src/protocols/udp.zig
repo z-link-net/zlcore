@@ -190,6 +190,41 @@ test "udp: posix transmit batch sends the successful prefix" {
     try testing.expectEqualStrings("last", buffer[0..last.n]);
 }
 
+test "udp: posix GSO sends equal-size datagrams to same destination" {
+    if (comptime build_options.enable_zlstack) return error.SkipZigTest;
+    const testing = std.testing;
+    const receiver = try open(0);
+    const fd = socket_traits.HandleCodec.decodePosixFd(receiver).?;
+    defer _ = std.os.linux.close(fd);
+    const sender = try open(0);
+    const sfd = socket_traits.HandleCodec.decodePosixFd(sender).?;
+    defer _ = std.os.linux.close(sfd);
+    var addr: std.posix.sockaddr.in = undefined;
+    var addr_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
+    const rc = std.os.linux.getsockname(fd, @ptrCast(&addr), &addr_len);
+    try testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(rc));
+    const Destination = struct { family: enum { ipv4, ipv6 }, ip: u32, port: u16 };
+    const Datagram = struct { data: []const u8, len: usize, dst_addr: Destination };
+    const dst = Destination{ .family = .ipv4, .ip = 0x7f000001, .port = std.mem.bigToNative(u16, addr.port) };
+    var a = [_]u8{ 'a', 'b', 'c' };
+    var b = [_]u8{ 'd', 'e', 'f' };
+    const batch = [_]Datagram{
+        .{ .data = &a, .len = a.len, .dst_addr = dst },
+        .{ .data = &b, .len = b.len, .dst_addr = dst },
+    };
+    try testing.expectEqual(@as(usize, 2), sendTransmitBatch(sender, &batch));
+    var buf: [8]u8 = undefined;
+    const r1 = try recv(receiver, &buf);
+    if (r1.n == 6) {
+        // 接收端开启 UDP_GRO 后可能把两段合并为一次 recv。
+        try testing.expectEqualStrings("abcdef", buf[0..r1.n]);
+    } else {
+        try testing.expectEqualStrings("abc", buf[0..r1.n]);
+        const r2 = try recv(receiver, &buf);
+        try testing.expectEqualStrings("def", buf[0..r2.n]);
+    }
+}
+
 test "udp: posix batch submits IPv6 and IPv4 together on a dual stack socket" {
     if (comptime build_options.enable_zlstack) return error.SkipZigTest;
     const testing = std.testing;

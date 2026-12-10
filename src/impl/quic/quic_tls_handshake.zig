@@ -556,7 +556,7 @@ pub const QuicTlsHandshakeProvider = struct {
         tls_handshake.hashData(state.hash_kind, &.{}, state.empty_hash[0..hlen]);
         var derived_secret: [48]u8 = undefined;
         tls_handshake.expandLabel(state.hash_kind, early_secret[0..hlen], "derived", state.empty_hash[0..hlen], derived_secret[0..hlen]);
-        tls_handshake.hkdfExtract(state.hash_kind, derived_secret[0..hlen], &state.keys.shared_secret, state.handshake_secret[0..hlen]);
+        tls_handshake.hkdfExtract(state.hash_kind, derived_secret[0..hlen], state.keys.shared_secret[0..state.keys.shared_secret_len], state.handshake_secret[0..hlen]);
 
         var transcript_ch_sh: [48]u8 = undefined;
         var t_snapshot = state.keys.transcript;

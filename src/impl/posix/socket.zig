@@ -4,12 +4,11 @@ const socket_traits = @import("../../traits/socket.zig");
 const zabi = @import("zlstack_abi");
 const Mutex = @import("../../utils/mutex.zig").Mutex;
 const swallowed = @import("../../utils/swallowed.zig");
-
+const udp_gro = @import("udp_gro.zig");
 const SocketEvent = socket_traits.SocketEvent;
 const WorkerConfig = socket_traits.WorkerConfig;
 const SendRequest = socket_traits.SendRequest;
 const HandleCodec = socket_traits.HandleCodec;
-
 pub const BufferView = socket_traits.BufferView;
 pub const ZcBuffer = BufferView;
 pub const UdpHandle = u64;
@@ -20,6 +19,8 @@ pub const UdpRecv = struct {
     remote_port: u16 = 0,
     remote_ip6: [16]u8 = [_]u8{0} ** 16,
     is_ipv6: bool = false,
+    /// UDP GRO：非 0 表示 out 中是 gso_size 对齐的多个数据报。
+    gso_size: u16 = 0,
 };
 pub const ConnState = enum {
     init,
@@ -53,14 +54,12 @@ const sys_epoll_ctl = sysmod.sys_epoll_ctl;
 const sys_epoll_wait = sysmod.sys_epoll_wait;
 const sys_getsockopt = sysmod.sys_getsockopt;
 
-// ============================================================================
 // P2-9: epoll data 自描述标记
 // epoll_event.data 是 64 位联合体。把"该 fd 是否为 listener"编码进最高位、
 // 低 32 位存 fd，reapOn 便不再需要持全局 Registry 锁线性扫描 listener 表
 // （原实现每个就绪事件一次全局锁，多 Worker 下是明确的锁热点）。
 // 所有注册点必须走 listenerEventData()/connEventData() 写入完整 64 位：
 // 只写 .fd 字段时高 32 位是未定义残留，可能被误判为 listener。
-// ============================================================================
 const EPOLL_FD_MASK: u64 = 0xffff_ffff;
 const EPOLL_LISTENER_TAG: u64 = 1 << 63;
 
@@ -782,9 +781,7 @@ pub fn close(conn_id: u64) !void {
     sys_close(fd);
 }
 
-// ============================================================================
 // P4 异步外联（docs/08 §3.1/§7-P4）
-// ============================================================================
 // connectAsync/adoptOutgoingConn/serviceConnects 为反向代理建桥的 Net 契约：
 // zlstack 路径由 DecoupledSocketAdapter 以 shard 出站队列 + drain 实现；posix 后端
 // 用线程本地 pending 表 + worker 每轮 serviceConnects 轮询提供等价语义（纯事件
@@ -1063,24 +1060,23 @@ pub inline fn maxSendPayload() usize {
     return std.math.maxInt(usize);
 }
 
-// 批量发送多个请求
-pub fn sendBatchMulti(reqs: []const SendRequest) !usize {
-    var sent: usize = 0;
-    for (reqs) |req| {
-        const fd: std.posix.socket_t = HandleCodec.decodePosixFd(req.conn_id) orelse {
-            if (sent > 0) return sent;
-            return error.BadFd;
-        };
-        _ = sys_send(fd, req.buf, 0) catch |err| {
-            if (sent > 0) return sent;
-            return err;
-        };
-        sent += 1;
-    }
-    return sent;
+// 批量发送多个请求（io_uring 跨 fd 合批；不可用时回退逐 fd）
+pub const sendBatchMulti = @import("send_batch.zig").sendBatchMulti;
+
+/// 明文 TCP 零拷贝发送文件体：从已验证的 file_fd 直接 sendfile 到连接 fd。
+pub fn sendFile(conn_id: u64, file_fd: i32, offset: *u64, count: usize) !usize {
+    const fd: std.posix.socket_t = HandleCodec.decodePosixFd(conn_id) orelse return error.BadFd;
+    var off: i64 = @intCast(offset.*);
+    const rc = std.os.linux.sendfile(fd, file_fd, &off, count);
+    const err = std.os.linux.errno(rc);
+    if (err != .SUCCESS) return switch (err) {
+        .AGAIN => error.WouldBlock,
+        else => error.SystemResources,
+    };
+    offset.* = @intCast(off);
+    return rc;
 }
 
-// UDP 协议支持
 pub fn udpOpen(local_port: u16) !UdpHandle {
     // 优先尝试 IPv6 双栈 socket (IPV6_V6ONLY = 0)，可同时监听并收发 IPv4 与 IPv6 UDP
     if (sys_socket(std.posix.AF.INET6, std.posix.SOCK.DGRAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC, 0)) |fd| {
@@ -1091,6 +1087,7 @@ pub fn udpOpen(local_port: u16) !UdpHandle {
         _ = std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEPORT, &std.mem.toBytes(@as(c_int, 1))) catch {
             swallowed.note(.sockopt);
         };
+        udp_gro.enable(fd);
         _ = std.posix.setsockopt(fd, std.posix.IPPROTO.IPV6, std.posix.IPV6.V6ONLY, &std.mem.toBytes(@as(c_int, 0))) catch {
             swallowed.note(.sockopt);
         };
@@ -1123,6 +1120,7 @@ pub fn udpOpen(local_port: u16) !UdpHandle {
 
     try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, &std.mem.toBytes(@as(c_int, 1)));
     try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEPORT, &std.mem.toBytes(@as(c_int, 1)));
+    udp_gro.enable(fd);
 
     var addr = std.posix.sockaddr.in{
         .family = std.posix.AF.INET,
@@ -1195,6 +1193,7 @@ pub fn sendTransmitBatch(handle: UdpHandle, dgrams: anytype) usize {
     }
     const linux = std.os.linux;
     const fd = HandleCodec.decodePosixFd(handle) orelse return 0;
+    if (@import("udp_gso.zig").trySend(fd, dgrams)) |n| return n;
     const capacity = 64;
     const Address = extern union { v4: std.posix.sockaddr.in, v6: std.posix.sockaddr.in6 };
     var addresses: [capacity]Address = undefined;
@@ -1272,13 +1271,9 @@ pub fn udpSendTo6(handle: UdpHandle, dst_ip6: [16]u8, dst_port: u16, buf: []cons
 pub fn udpRecv(handle: UdpHandle, out: []u8) !UdpRecv {
     const fd = HandleCodec.decodePosixFd(handle) orelse return error.BadFd;
     var from_storage: std.posix.sockaddr.storage = undefined;
-    var addr_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
-    const rc = std.os.linux.recvfrom(fd, out.ptr, out.len, 0, @ptrCast(&from_storage), &addr_len);
-    const err = std.os.linux.errno(rc);
-    if (err != .SUCCESS) return switch (err) {
-        .AGAIN => error.WouldBlock,
-        else => error.SystemResources,
-    };
+    const res = try udp_gro.recvmsg(fd, out, &from_storage);
+    const rc = res.n;
+    const gso_size = res.gso_size;
     if (from_storage.family == std.posix.AF.INET6) {
         const from_in6: *const std.posix.sockaddr.in6 = @ptrCast(@alignCast(&from_storage));
         const is_v4_mapped = std.mem.eql(u8, from_in6.addr[0..12], &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff });
@@ -1291,6 +1286,7 @@ pub fn udpRecv(handle: UdpHandle, out: []u8) !UdpRecv {
                 .remote_port = std.mem.bigToNative(u16, from_in6.port),
                 .remote_ip6 = from_in6.addr,
                 .is_ipv6 = false,
+                .gso_size = gso_size,
             };
         } else {
             return UdpRecv{
@@ -1300,6 +1296,7 @@ pub fn udpRecv(handle: UdpHandle, out: []u8) !UdpRecv {
                 .remote_port = std.mem.bigToNative(u16, from_in6.port),
                 .remote_ip6 = from_in6.addr,
                 .is_ipv6 = true,
+                .gso_size = gso_size,
             };
         }
     } else {
@@ -1313,6 +1310,7 @@ pub fn udpRecv(handle: UdpHandle, out: []u8) !UdpRecv {
             .remote_port = std.mem.bigToNative(u16, from_in.port),
             .remote_ip6 = ip6,
             .is_ipv6 = false,
+            .gso_size = gso_size,
         };
     }
 }
@@ -1344,7 +1342,7 @@ pub fn recvUdpZc(handle: UdpHandle) !socket_traits.UdpDatagramView {
         .remote_port = res.remote_port,
         .local_port = 0,
         .lease_handle = null,
-        .gso_size = 0,
+        .gso_size = res.gso_size,
     };
 }
 

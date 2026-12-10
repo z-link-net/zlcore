@@ -151,7 +151,9 @@ pub const HandshakeKeys = struct {
     server_mlkem_ciphertext: [sm.MlKem768.ciphertext_length]u8 = [_]u8{0} ** sm.MlKem768.ciphertext_length,
     mlkem_shared_secret: [sm.MlKem768.shared_secret_length]u8 = [_]u8{0} ** sm.MlKem768.shared_secret_length,
 
-    shared_secret: [32]u8 = [_]u8{0} ** 32,
+    /// X25519MLKEM768 为 64B 拼接（mlkem_ss || x25519_ss），纯 X25519 为 32B。
+    shared_secret: [64]u8 = [_]u8{0} ** 64,
+    shared_secret_len: usize = 0,
 
     // 握手密钥（数组按最大哈希长度 48 分配；0x1302 用满 48B，其余套件用前 32B）
     handshake_tx_key: [48]u8 = [_]u8{0} ** 48,
@@ -295,13 +297,14 @@ pub fn processClientHello(keys: *HandshakeKeys, data: []const u8) !void {
             keys.server_mlkem_ciphertext = kem_res.ciphertext;
             keys.mlkem_shared_secret = kem_res.shared_secret;
 
-            // 混合共享密钥计算 (IETF PQC draft combiner: Sha256(mlkem_ss || x25519_ss))
-            var hybrid_input: [32 + 32]u8 = undefined;
-            @memcpy(hybrid_input[0..32], &keys.mlkem_shared_secret);
-            @memcpy(hybrid_input[32..64], &x25519_ss);
-            Sha256.hash(&hybrid_input, &keys.shared_secret, .{});
+            // RFC 10024 §4.3：X25519MLKEM768 共享密钥 = mlkem_ss || x25519_ss（64B），
+            // 直接作为 HKDF-Extract 的 IKM，不能再做 SHA-256，否则与 OpenSSL/Go 不互通。
+            @memcpy(keys.shared_secret[0..32], &keys.mlkem_shared_secret);
+            @memcpy(keys.shared_secret[32..64], &x25519_ss);
+            keys.shared_secret_len = 64;
         } else {
-            keys.shared_secret = x25519_ss;
+            @memcpy(keys.shared_secret[0..32], &x25519_ss);
+            keys.shared_secret_len = 32;
         }
     }
 }
@@ -565,7 +568,7 @@ fn deriveHandshakeCrypto(keys: *HandshakeKeys) ServerFlightCrypto {
     var derived_secret: [48]u8 = undefined;
     expandLabel(kind, early_secret[0..hlen], "derived", empty_hash[0..hlen], derived_secret[0..hlen]);
     var handshake_secret: [48]u8 = undefined;
-    hkdfExtract(kind, derived_secret[0..hlen], &keys.shared_secret, handshake_secret[0..hlen]);
+    hkdfExtract(kind, derived_secret[0..hlen], keys.shared_secret[0..keys.shared_secret_len], handshake_secret[0..hlen]);
 
     var transcript_ch_sh: [48]u8 = undefined;
     keys.transcript.final(transcript_ch_sh[0..hlen]);
@@ -1306,14 +1309,12 @@ test "tls_handshake: TLS 1.3 Post-Quantum Cryptography (ML-KEM-768 + X25519 hybr
     const client_decaps_mlkem_ss = try sm.MlKem768.decaps(&client_mlkem_kp.secret_key, &server_keys.server_mlkem_ciphertext);
     const client_calc_x25519_ss = try crypto.dh.X25519.scalarmult(client_x25519_kp.secret_key, server_keys.server_x25519_public);
 
-    var client_hybrid_input: [64]u8 = undefined;
-    @memcpy(client_hybrid_input[0..32], &client_decaps_mlkem_ss);
-    @memcpy(client_hybrid_input[32..64], &client_calc_x25519_ss);
-    var client_shared_secret: [32]u8 = undefined;
-    Sha256.hash(&client_hybrid_input, &client_shared_secret, .{});
+    var client_shared_secret: [64]u8 = undefined;
+    @memcpy(client_shared_secret[0..32], &client_decaps_mlkem_ss);
+    @memcpy(client_shared_secret[32..64], &client_calc_x25519_ss);
 
-    // 关键断言：客户端使用 ML-KEM-768 解封装和 X25519 算出的混合密钥与服务端 100% 相同！
-    try testing.expectEqualSlices(u8, &server_keys.shared_secret, &client_shared_secret);
+    // 关键断言：客户端 ML-KEM 解封装 + X25519 的 64B 拼接与服务端完全一致（RFC 10024）。
+    try testing.expectEqualSlices(u8, server_keys.shared_secret[0..server_keys.shared_secret_len], &client_shared_secret);
 
     // 6. 测试应用数据使用后量子协商出的密钥进行加解密往返
     const test_payload = "POST-QUANTUM RESISTANT HTTP/1.1 200 OK";
