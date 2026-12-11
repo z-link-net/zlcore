@@ -3,8 +3,9 @@
 ## 三层结构
 
 ```
-上层应用（zlwebserver / zlquic / zlink 集成方）
-        │ 只依赖 zlcore 暴露的门面命名空间（impl.socket / protocols.udp / zabi / quic）
+上层应用（zlwebserver 等）
+        │ 应用只依赖 zlcore 暴露的门面命名空间（impl.socket / protocols.udp / zabi / quic）
+        │ zlquic 不是 zlcore 的使用方；其 Provider 由 zlcore 实现并注入
         ▼
 ┌─ traits/ ───────────────── 契约层：12 项接口定义，接口面唯一真相源 ─┐
 │  socket runtime event_loop worker buffer_pool task_pool      │
@@ -24,7 +25,7 @@
                ▼
 ┌─ 外部契约面 ────────────────────────────────────────────────┐
 │ zlstack-abi（v1 ABI：Handle/Error/EventType/IPC/SHM 布局）    │
-│ zlquic（engine=hybrid；依赖方向反转，Provider 由 zlcore 注入）│
+│ zlquic（默认 engine=native，hybrid 可选；依赖方向反转，Provider 由 zlcore 注入）│
 └──────────────────────────────────────────────────────────────┘
 ```
 
@@ -53,7 +54,7 @@ src/
 zlcore
 ├── zlstack-abi（编译时依赖，build.zig.zon 本地路径 ../zlstack-abi）
 │   └── 提供：Handle, Error, EventType, Config, ipc/shm_pool 布局类型, TlsCryptoInfo
-├── zlquic（编译时依赖，本地路径 ../zlquic，engine=hybrid）
+├── zlquic（编译时依赖，本地路径 ../zlquic，engine 默认 native、hybrid 可选）
 │   └── zlcore 实现其 CryptoProvider / TransportProvider / TlsHandshakeProvider 并注入
 ├── traits/（自包含，仅依赖 zlstack-abi 类型）
 ├── impl/（依赖 traits/ + utils/）

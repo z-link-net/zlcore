@@ -205,7 +205,7 @@ pub const WorkerConfig = struct {
 
 ### 作为依赖引入
 
-上层项目（zlwebserver / zlquic 集成方）：
+上层项目（如 zlwebserver；zlquic 由 zlcore 拉入，不反向依赖 zlcore）：
 
 ```zig
 // build.zig

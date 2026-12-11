@@ -18,7 +18,7 @@ GitHub Actions CI 在 `.github/workflows/ci.yml` 中自动 checkout 这三个仓
 
 ### Q2: 构建时报 ngtcp2 链接错误（undefined symbol）
 
-zlquic hybrid 引擎依赖 `libngtcp2`。CI 中自动安装 `libngtcp2-dev`（或从源码构建）；
+zlquic **仅 hybrid 路径**依赖 `libngtcp2`；默认 `-Dengine=native` 不链接 ngtcp2。CI 中自动安装 `libngtcp2-dev`（或从源码构建）；
 本地环境需手动安装：
 
 ```bash

@@ -15,7 +15,7 @@
 - `b.addLibrary("zlcore")` — 静态库 artifact（`link_libc = true`）
 - `b.addModule("zlcore")` — 供上层 `b.dependency("zlcore", ...).module("zlcore")` 引入
 - 内部自动注入两个本地路径依赖：`zlstack-abi`（v1 ABI 类型）与
-  `zlquic`（`.engine = "hybrid"`，依赖方向反转，见 [11](11-protocols-quic.md)）
+  `zlquic`（`engine` 默认 `native`、可选 `hybrid`；依赖方向反转，见 [11](11-protocols-quic.md)）
 
 > 历史遗留的 `"backends_zlstack"` 命名模块已删除——后端选择只驱动
 > `build_options.enable_zlstack`，具体实现在模块内以相对路径 `@import` 选择，

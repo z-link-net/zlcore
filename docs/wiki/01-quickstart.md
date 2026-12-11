@@ -29,7 +29,7 @@ else
 
 ## 作为依赖引入（上层项目视角）
 
-`build.zig.zon` 以本地路径暴露依赖；上层项目（zlwebserver / zlquic 集成方）：
+`build.zig.zon` 以本地路径暴露依赖；上层项目（如 zlwebserver；zlquic 由 zlcore 引用，不是 zlcore 的使用方）：
 
 ```zig
 // 你的 build.zig
@@ -44,7 +44,7 @@ your_mod.addImport("zlcore", zlcore_dep.module("zlcore"));
 },
 ```
 
-zlcore 内部会自行引入 `zlstack-abi`（v1 ABI 类型）与 `zlquic`（engine=hybrid），
+zlcore 内部会自行引入 `zlstack-abi`（v1 ABI 类型）与 `zlquic`（默认 engine=native，hybrid 可选），
 上层无需重复声明。
 
 ## 最小可运行示例（TCP 回显，posix 后端）

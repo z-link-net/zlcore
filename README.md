@@ -3,7 +3,7 @@
 [![Zig](https://img.shields.io/badge/Zig-0.16.0--dev-orange)](https://ziglang.org/)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
-**zlcore** 是 Z-Link-Net 生态的基础核心抽象与通用运行时框架。它为上层网络应用（如 `zlwebserver`、`zlquic`）与底层协议栈 / ABI（`zlstack`、`zlstack-abi`）之间提供高度解耦的统一契约面与高性能构件。
+**zlcore** 是 Z-Link-Net 生态的基础核心抽象与通用运行时框架。它为上层网络应用（如 `zlwebserver`）提供统一契约面，并实现、注入 `zlquic` 所需的 Provider；底层对接协议栈 / ABI（`zlstack`、`zlstack-abi`）。
 
 > 状态：（CURRENT，2026-12-11 源码核查）`src/` 94 个 `.zig`、30,418 行；顶层测试 270 项命名 + 3 项匿名（静态声明数）。Repo Wiki 共 19 页，入口 [docs/wiki/index.md](docs/wiki/index.md)。
 
@@ -17,7 +17,7 @@
 
 ```
 ┌────────────────────────────────────────────────────────┐
-│  应用层 (zlwebserver / zlquic / 用户自研应用)          │
+│  应用层 (zlwebserver / 用户自研应用)                   │
 └───────────────────────────┬────────────────────────────┘
                             │
 ┌────────────────────────────────────────────────────────┐
@@ -33,6 +33,9 @@
 │  底层平台与数据面 (zlstack-abi / zlstack / Linux 内核)  │
 └────────────────────────────────────────────────────────┘
 ```
+
+> 依赖方向：`zlcore ──引用──▶ zlquic`（Provider 由 zlcore 注入）；`zlwebserver` 只依赖 `zlcore`，
+> 经 `zlcore.quic` 间接使用 QUIC 类型与引擎，不声明也不链接 `zlquic`。
 
 ### 1. 契约层 (`traits`)
 - **`socket`**：统一网络套接字操作契约（`isSocketApi` 在编译期逐参数比对 23 项方法签名与返回类型，后端签名漂移即 `@compileError`；零开销静态单态化）。

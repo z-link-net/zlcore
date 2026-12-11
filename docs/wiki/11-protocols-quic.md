@@ -3,8 +3,9 @@
 ## 1. protocols 层设计目标
 
 zlcore 在 `impl` 之上再设一层 `protocols` 协议门面：上层应用
-（zlquic / zlwebserver）统一使用 `zlcore.protocols.*`，不直接触达
-`zlcore.impl.*` 或 `zlcore.backends.*`，未来替换实现不影响调用方。
+（如 zlwebserver）统一使用 `zlcore.protocols.*`，不直接触达
+`zlcore.impl.*` 或 `zlcore.backends.*`。**zlquic 不依赖 zlcore**；它只实现协议逻辑，
+UDP 传输等能力由 zlcore 通过 `TransportProvider` 注入。
 该约定来自 [`src/lib.zig`](../../src/lib.zig) 中 `protocols` 命名空间的注释契约。
 
 ## 2. protocols.udp — UDP 零拷贝数据报门面
@@ -74,7 +75,7 @@ zlquic 不感知 zlcore 的存在。zlquic 只实现 QUIC 协议逻辑
 （帧/流/拥塞/连接状态机），能力全部由 zlcore 注入：
 
 ```
-zlcore ──引用──▶ zlquic（engine = "hybrid"，build.zig 中传入）
+zlcore ──引用──▶ zlquic（engine 默认 native，hybrid 可选；build.zig 透传）
    │
    ├── 实现 CryptoProvider        ──▶ 注入加密原语（基于 traits.crypto）
    ├── 实现 TransportProvider     ──▶ 注入 UDP 传输（基于 protocols.udp）
