@@ -1,8 +1,11 @@
 # zlcore Wiki 首页
 
+> 状态：CURRENT（2026-12-11 源码核查）。`src/` 94 个 `.zig` 文件、30,418 行；
+> 顶层测试 270 项命名 + 3 项匿名（静态声明数）；本 Wiki 共 19 页，入口即本页。
+
 > zlcore 是 z-link-net 项目的**通用运行时基座层**：一套编译期单态化的契约（traits）
-> 与其高性能实现（POSIX / zlstack 双后端、纯 Zig TLS 1.3 软引擎、QUIC Providers）。
->
+> 与其实现（POSIX / zlstack 双后端、纯 Zig TLS 1.3 软引擎、QUIC Providers）。
+
 > 本 Wiki 基于当期源码撰写，按主题组织；每页底部标注编写依据。历史文档见 [docs/legacy/](../legacy/README.md)。
 
 ## 项目定位
@@ -35,6 +38,7 @@
 | 了解性能调优与压测经验 | [15 性能调优](15-performance.md) |
 | 排查运行时错误 / 门禁失败 | [16 错误排查](16-troubleshooting.md) |
 | 查构建选项 / 配置键 / 环境变量 | [17 配置参考](17-config-reference.md) |
+| 了解多实例上下文（ZlstackContext）的边界 | [18 多实例上下文](18-multi-instance-contexts.md) |
 
 ## 5 分钟速览
 
@@ -55,6 +59,20 @@ while (Socket.reapOn(queue_id)) |ev| { /* accept_ready / recv_ready / closed ...
 - TLS 软引擎提供服务端与阻塞式 TLS-over-TCP 客户端（`newClient` 由 `impl.tls_client` 提供）；
   Finished 校验通过前只允许 0.5-RTT 写出。
 
+## 2026-12 能力现状
+
+| 能力 | 位置 | 要点 |
+|------|------|------|
+| POSIX UDP GRO / GSO | `src/impl/posix/udp_gro.zig`、`udp_gso.zig` | GRO 用 `UDP_GRO` cmsg 输出 `gso_size`；GSO 用 `UDP_SEGMENT` 合并同目标等长报文，最多 64 段，内核不支持时静默禁用 |
+| io_uring 跨 fd 批量发送 | `src/impl/posix/send_batch.zig` | 多连接 SEND 合并进一次 enter；不可用时回退逐 fd send，保持「成功前缀」计数契约 |
+| X25519MLKEM768 | `src/impl/tls/tls_handshake.zig` | 共享密钥按 RFC 10024 拼接 `mlkem_ss \|\| x25519_ss`（64B），不再做 SHA-256，改善与 OpenSSL/Go 互通 |
+| TLS-over-TCP 客户端 | `src/impl/tls/tls_tcp_client.zig` | 纯 Zig 客户端，复用 zlquic 握手；支持 DoT/DoH 与 ML-DSA 策略 |
+| ML-DSA-65 证书/握手 | `src/impl/tls/tls_cert.zig` | 自签/链式校验、OCSP staple、CRL；不覆盖公共 CA 根与 CT |
+| 超时扫描快照 | `src/utils/shared_state.zig` | seqlock 快照避免与写入方互斥 |
+| Socket 阶段统计 | `src/backends/zlstack/stats.zig` | `SocketStageSnapshot` 六个阶段耗时；被删除能力对应字段保留为 0，兼容旧 ABI 观测 |
+| 能力位协商兼容 | `src/backends/zlstack/ipc_client.zig` | 只检查自身使用的位（`NEG_CAP_DNS_CONFIG`/`NEG_CAP_UDP_AUTO`/UDP ownership 组），其余未知位忽略 |
+| 文件缓存失效检测 | `src/utils/file_cache.zig` | 基于 `statx` 比较 inode / size / mtime / ctime 判断是否复用既有 mmap；旧映射退役但不立即 `munmap` |
+
 ## 代码地图（src/）
 
 | 目录 | 内容 | 详见 |
@@ -74,10 +92,10 @@ while (Socket.reapOn(queue_id)) |ev| { /* accept_ready / recv_ready / closed ...
 ```
 zlcore
 ├── zlstack-abi（本地路径 ../zlstack-abi，v1 ABI：Handle/Error/EventType/ipc 布局）→ [07](07-abi-v1.md)
-└── zlquic（本地路径 ../zlquic，engine=hybrid；依赖方向反转：zlcore 实现其 Provider 并注入）→ [11](11-protocols-quic.md)
+└── zlquic（本地路径 ../zlquic，默认 engine=native，hybrid 可选；依赖方向反转：zlcore 实现其 Provider 并注入）→ [11](11-protocols-quic.md)
 ```
 
-## Wiki 页面总览（17 页）
+## Wiki 页面总览（19 页，含本页）
 
 | 编号 | 标题 | 内容概述 |
 |------|------|----------|
@@ -98,6 +116,8 @@ zlcore
 | 15 | [性能调优](15-performance.md) | 缓存对齐、busy-poll、批量聚合等 |
 | 16 | [错误排查](16-troubleshooting.md) | 错误码全景、故障排查、吞错解读 |
 | 17 | [配置参考](17-config-reference.md) | 构建选项、环境变量、配置键、依赖 |
+| 18 | [多实例上下文](18-multi-instance-contexts.md) | ZlstackContext 显式上下文与进程级单例的差异 |
 
 ---
-> 编写依据：`src/lib.zig`、`build.zig`、`build.zig.zon` 源码核查 · 更新时间：2026-10-30
+> 编写依据：`src/lib.zig`、`src/impl/posix/`、`src/backends/zlstack/`、`build.zig`、`build.zig.zon`
+> 源码核查 · 状态：CURRENT（2026-12-11 源码核查）

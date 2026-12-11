@@ -39,9 +39,26 @@ else
 | `recv` | `(handle, out: []u8) !RecvResult` | `n` = 接收字节数 |
 | `recvZc` | `(handle) !ZcBuffer` | 必须 `releaseZcBuffer`，否则租约泄漏 |
 | `recvDatagramZc` | `(handle) !UdpDatagramView` | P1 结构化零拷贝接收 |
+| `sendTransmitBatch` | `(handle, dgrams) usize` | 返回已提交的数据报**前缀条数**，未提交的后缀归调用方 |
 | `releaseZcBuffer` | `(zc_handle: *anyopaque) void` | 归还零拷贝租约 |
 
-### 2.3 边界约束（门禁强制）
+### 2.3 POSIX UDP GRO / GSO（2026-12）
+
+POSIX 后端在 `src/impl/posix/` 下新增两个辅助模块，均**自动启用、无需配置**：
+
+| 能力 | 源文件 | 行为 |
+|------|--------|------|
+| UDP GRO 接收 | [`udp_gro.zig`](../../src/impl/posix/udp_gro.zig) | `udpOpen`（门面 `open`）建 socket 时 `setsockopt(UDP_GRO)`；`udpRecv` 走 `recvmsg` 解析 `UDP_GRO` cmsg，输出 `UdpRecv.gso_size`（0 表示未合包）。内核不支持时 `setsockopt` 静默失败，语义回退逐包 |
+| UDP GSO 发送 | [`udp_gso.zig`](../../src/impl/posix/udp_gso.zig) | `sendTransmitBatch` 先尝试 `UDP_SEGMENT`：仅对**同一目标地址、等长**的前导连续报文合批，最多 64 段、总载荷保守限制在 64KB 内；成功返回前缀条数，不适用或内核不支持（`EINVAL`/`EOPNOTSUPP`/`ENOPROTOOPT`/`EAFNOSUPPORT`）时置内部禁用标志并回退 `sendmmsg` 路径 |
+
+注意事项：
+
+- GRO 会改变接收边界（一次 `recv` 可能拿到多段拼接数据），消费方需按 `gso_size`
+  切分；`protocols/udp.zig` 的批量测试已接受「合并或分段」两种结果。
+- zlstack 后端不参与这两条路径（其批量为 SHM 环语义）。
+- 段长由首报文长度决定；混合长度或混合目的地址的批次不做 GSO。
+
+### 2.4 边界约束（门禁强制）
 
 - 禁止 `@import("zlink")`：[`scripts/ci_gate.sh`](../../scripts/ci_gate.sh) Step 2
   静态审计，违规即门禁失败。
@@ -99,5 +116,5 @@ ABI 类型（handle 编码、`EventType`、`Error`、ipc/shm_pool 布局），
 zlcore 保持唯一外部契约面，避免上层直接依赖 zlstack-abi。详见 [07 页](07-abi-v1.md)。
 
 ---
-> 编写依据：`src/protocols/udp.zig`、`src/impl/quic/`、`src/lib.zig`、`build.zig`、
-> `build.zig.zon` 源码核查 · 更新时间：2026-10-30
+> 编写依据：`src/protocols/udp.zig`、`src/impl/posix/udp_gro.zig`、`src/impl/posix/udp_gso.zig`、
+> `src/impl/quic/`、`src/lib.zig`、`build.zig`、`build.zig.zon` 源码核查 · 状态：CURRENT（2026-12-11 源码核查）

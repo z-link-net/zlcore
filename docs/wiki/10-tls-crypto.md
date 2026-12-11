@@ -91,6 +91,15 @@ initial → (processClientHello + buildServerHelloResponseWithCreds 成功)
 | SM3-HKDF | TLS 1.3 key schedule 变体 | `sm3HkdfExtract/Expand/ExpandLabel` |
 | ML-KEM-768 | 后量子 KEM（封装 std.crypto `MLKem768`） | pk 1184 / sk 2400 / ct 1088 / ss 32 |
 
+**X25519MLKEM768 共享密钥（2026-12 变更）**：按 RFC 10024 §4.3，混合套件 0xCCA8
+的共享密钥是 **64B 直接拼接 `mlkem_ss || x25519_ss`**，作为 HKDF-Extract 的 IKM；
+不再先对拼接结果做 SHA-256（旧做法导致与 OpenSSL/Go 无法互通）。纯 X25519 路径仍为
+32B。`HandshakeKeys.shared_secret` 定长 64B、`shared_secret_len` 记录实际长度，
+服务端在 `tls_handshake.processClientHello` 中拼接，客户端拼接位于 zlquic
+`src/client_tls.zig`（TLS-over-TCP 客户端复用该路径），两侧顺序一致；
+`tls_handshake.zig` 内嵌测试对服务端与模拟客户端的 64B 结果做等值断言。
+源码位置：`src/impl/tls/tls_handshake.zig`、`../zlquic/src/client_tls.zig`。
+
 **国密能力边界（源码注释明示）**：`tls_sm4_gcm_sm3` 仅**记录层** SM4-GCM
 符合国密；握手签名仍为 ECDSA P-256（非 SM2）、KDF/摘要沿用 SHA-256（非 SM3），
 与严格按 GB/T 38636-2020 实现的对端**无法互操作**，仅限内部闭环。
@@ -169,4 +178,4 @@ zig build test -- --test-filter "sm"
 ---
 > 编写依据：`src/impl/tls/`（sw_engine/tls_handshake/tls_record/tls_cert/sm_crypto/custom_bio）、
 > `src/impl/default/default_crypto.zig`、`src/traits/crypto.zig`、`src/traits/tls.zig`、
-> `src/impl/quic/quic_tls_handshake.zig` 源码核查 · 更新时间：2026-10-30
+> `src/impl/quic/quic_tls_handshake.zig` 源码核查 · 状态：CURRENT（2026-12-11 源码核查）

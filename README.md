@@ -5,6 +5,8 @@
 
 **zlcore** 是 Z-Link-Net 生态的基础核心抽象与通用运行时框架。它为上层网络应用（如 `zlwebserver`、`zlquic`）与底层协议栈 / ABI（`zlstack`、`zlstack-abi`）之间提供高度解耦的统一契约面与高性能构件。
 
+> 状态：（CURRENT，2026-12-11 源码核查）`src/` 94 个 `.zig`、30,418 行；顶层测试 270 项命名 + 3 项匿名（静态声明数）。Repo Wiki 共 19 页，入口 [docs/wiki/index.md](docs/wiki/index.md)。
+
 > 📖 **文档导航**：Repo Wiki 入口见 [docs/wiki/index.md](docs/wiki/index.md)（快速上手 / 架构 / API 契约 / 双后端 / TLS 与密码学 / 工具模块 / 扩展指南）；旧版编号文档已归档至 [docs/legacy/](docs/legacy/README.md)。
 
 ---
@@ -36,10 +38,13 @@
 - **`socket`**：统一网络套接字操作契约（`isSocketApi` 在编译期逐参数比对 23 项方法签名与返回类型，后端签名漂移即 `@compileError`；零开销静态单态化）。
 - **`runtime` & `worker`**：工作线程生命周期、CPU 亲和性绑核与任务调度抽象。
 - **`buffer_pool`**：零拷贝内存池抽象，支持预分配与 HugePage 大页管理。
-- **`tls` & `crypto`**：现代传输层安全与密码原语契约（AES-GCM、ChaCha20-Poly1305、国密 SM4/SM3、ML-KEM-768）。
+- **`tls` & `crypto`**：传输层安全与密码原语契约（AES-GCM、ChaCha20-Poly1305、国密 SM4/SM3、ML-KEM-768）；混合套件共享密钥按 RFC 10024 拼接 `mlkem_ss || x25519_ss`（64B，不再做 SHA-256），提升与 OpenSSL/Go 互通。
 
 ### 2. 实现层 (`impl`)
-- **`posix`**：基于 epoll 的零依赖 Linux 内核网络后端（支持 IPv4/IPv6 双栈）。
+- **`posix`**：基于 epoll 的零依赖 Linux 内核网络后端（支持 IPv4/IPv6 双栈）；
+  UDP 侧支持 GRO 接收（`UDP_GRO` cmsg，输出 `gso_size`）与 GSO 发送（`UDP_SEGMENT`，
+  同目标等长报文合批、最多 64 段，内核不支持时静默禁用）；TCP 侧支持 io_uring
+  跨 fd 批量发送，不可用时回退逐 fd `send` 并保持「成功前缀」计数契约。
 - **`tls`**：纯 Zig TLS 1.3 软引擎（服务端 + TLS-over-TCP 客户端），结合 Custom Memory BIO 消除堆分配。如下能力边界是刻意保留的：
   - 支持 RFC 8446 握手（ServerHello / EncryptedExtensions / Certificate / CertificateVerify / Finished）与客户端 Finished 校验；
   - 0x1301/0x1303/0xCCA8 使用 SHA-256 KDF，**0x1302 (AES-256-GCM-SHA384) 全链路使用 SHA-384 KDF 与 48 字节 Finished**；国密套件 0x00C6（SM4-GCM）仅记录层落地；
@@ -52,7 +57,7 @@
 - **`default`**：开箱即用的默认运行时、内存池与任务池实现。
 
 ### 3. 数据面后端与协议层 (`backends` / `protocols`)
-- **`backends/zlstack`**：与 `zlstackd` 协同的极速客户端运行时（UDS 控制面 + HugePage 共享内存 SPSC 环）。
+- **`backends/zlstack`**：与 `zlstackd` 协同的客户端运行时（UDS 控制面 + HugePage 共享内存 SPSC 环）。
 - **`protocols/udp`**：UDP 数据报视图与地址类型的共享定义（posix/zlstack 两端共用，自身不含收发实现）。
 
 ---
@@ -62,7 +67,7 @@
 ### 环境要求
 - [Zig](https://ziglang.org/) `0.16.0`
 
-### 本地严苛门禁（改动必跑）
+### 本地门禁（改动必跑）
 ```bash
 ./scripts/ci_gate.sh          # 唯一本地 Fail-Closed 门禁（双后端测试 + ReleaseFast 构建 + 边界审计）
 ```
@@ -105,6 +110,7 @@ zig build test                # 运行全量单元与集成测试（posix 与 zl
 | [15 性能调优](docs/wiki/15-performance.md) | 缓存对齐、busy-poll、批量聚合等 |
 | [16 错误排查](docs/wiki/16-troubleshooting.md) | 错误码全景、故障排查、吞错解读 |
 | [17 配置参考](docs/wiki/17-config-reference.md) | 构建选项、环境变量、配置键、依赖 |
+| [18 多实例上下文](docs/wiki/18-multi-instance-contexts.md) | ZlstackContext 显式上下文边界 |
 
 旧版文档（01-07 中英版）已归档至 [docs/legacy/](docs/legacy/README.md)，不再随代码维护。
 

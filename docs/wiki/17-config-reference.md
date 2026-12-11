@@ -38,6 +38,10 @@ zig build test -- --test-filter "sm"
 |------|------|------|------|
 | `ZLSTACK_IPC_PATH` | `/var/run/zlstack.sock` | zlstack 控制面 UDS 路径；空串视为未设置，回退默认 | `backends/zlstack/ipc_client.zig` |
 | `ZLSTACK_CONFIG_FILE` | — | zlstack 配置文件路径（可选，用于读取 worker/queue 数量） | `backends/zlstack/runtime.zig` |
+| `ZL_POSIX_URING` | 未设置（启用） | 取值为 `0` 时禁用 POSIX TCP 跨连接 io_uring 批量发送，强制逐 fd `send` | `impl/posix/send_batch.zig` |
+
+> UDP GRO / GSO 无开关：POSIX 后端在 `udpOpen` 时自动尝试开启，内核不支持时静默回退，
+> 不需要也不会读取任何环境变量（见 [11 页](11-protocols-quic.md) §2.3）。
 
 ### `ZLSTACK_IPC_PATH` 使用
 
@@ -175,8 +179,10 @@ pub const WorkerConfig = struct {
 | `MAX_IPC_CONNECTIONS` | 4 | 进程内最多 IPC 连接数 | `ipc_client.zig` |
 | `TX_NOTIFY_BATCH_THRESHOLD` | 64 | TX eventfd 批量聚合阈值 | `transfer.zig` |
 | `PENDING_RX_SHARDS` | 8 | pending_rx 分片锁数量 | `pending_rx.zig` |
-| `ACCEPT_BATCH_MAX` | — | 批量 accept 上限 | zlstack-abi |
+| `ACCEPT_BATCH_MAX` | 64 | 批量 accept 上限（zlstack-abi 合约） | `contract/zlstack-contract.json` |
 | `CLOSE_BATCH_MAX` | — | 批量 close 上限 | zlstack-abi |
+| `RING_ENTRIES` / `URING_MIN_BATCH` | 256 / 16 | io_uring 环条目数 / 启用批量的最小请求数 | `impl/posix/send_batch.zig` |
+| `MAX_GSO_DGRAMS` | 64 | UDP GSO 单次最多合并段数 | `impl/posix/udp_gso.zig` |
 | SHM 单 buffer | 2048B（默认） | 单条 send 最大载荷 | `shm.g_buffer_size` |
 | 握手超时 | 30s | TLS 握手超时 | `sw_engine.zig` |
 | wait futex 超时 | 100ms × 10s | worker 注册等待预算 | `posix/socket.zig` |
@@ -237,4 +243,5 @@ zlcore 内部自动引入 `zlstack-abi` 和 `zlquic`，上层无需重复声明�
 ---
 > 编写依据：`build.zig`、`build.zig.zon`、`src/traits/config.zig`、`src/traits/tls.zig`、
 > `src/traits/runtime.zig`、`src/backends/zlstack/`（ipc_client/transfer/pending_rx/shm/conn）、
-> `src/impl/tls/sw_engine.zig`、`.github/workflows/ci.yml` 源码核查 · 更新时间：2026-10-30
+> `src/impl/posix/send_batch.zig`、`src/impl/posix/udp_gso.zig`、
+> `src/impl/tls/sw_engine.zig`、`.github/workflows/ci.yml` 源码核查 · 状态：CURRENT（2026-12-11 源码核查）

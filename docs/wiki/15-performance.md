@@ -136,18 +136,50 @@ ReleaseFast 下需注意：
 - `connect` 支持 IPv4/IPv6 双栈（`PosixAddress` 联合体零堆分配）
 - 零拷贝接收使用 threadlocal 缓冲，`releaseZcBuffer` 为空操作
 
+### 7.1 UDP GRO / GSO
+
+| 能力 | 触发条件 | 收益 | 回退 |
+|------|----------|------|------|
+| UDP GRO 接收 | `udpOpen` 自动 | 内核把多段同流报文合成一次 `recvmsg`，`gso_size` 告知段长 | `setsockopt` 失败静默忽略，逐包语义不变 |
+| UDP GSO 发送 | `sendTransmitBatch` 检测到同目标、等长的前导连续报文 | 一次 `sendmmsg` 提交最多 64 段（总载荷 ≤64KB），减少系统调用 | 内核报 `EINVAL`/`EOPNOTSUPP` 时置禁用标志，回退 `sendmmsg` 逐条 |
+
+调优要点：GRO 只对**按 gso_size 切分**的消费方有利；若上层把一次 recv 当作一个
+完整数据报（如 HTTP/3 需要按 QUIC 包边界解析），必须先切分再处理，否则会破坏语义。
+
+### 7.2 TCP 跨连接批量发送（io_uring）
+
+[`src/impl/posix/send_batch.zig`](../../src/impl/posix/send_batch.zig) 把多个连接的
+SEND 合并到一次 `io_uring_enter`：线程局部环（256 条目），仅当待发请求 ≥16 条时启用，
+最多跟踪 1024 条；提交后按 CQE 顺序回收。
+
+| 条件 | 行为 |
+|------|------|
+| 正常完成 | 返回已成功条数，与逐 fd 路径的「成功前缀」计数契约一致 |
+| `io_uring_setup` 失败 / 容器禁用 / 小批量 | 回退逐 fd `send`，语义不变 |
+| `ZL_POSIX_URING=0` | 显式禁用 io_uring，强制逐 fd 路径 |
+
+失败映射：`EAGAIN`/`ENOBUFS` → `error.WouldBlock`，`EBADF` → `error.BadFd`，
+其余 → `error.SystemResources`；已成功的前缀不回滚。
+
 ## 8. 性能统计接口
 
-zlstack 后端 `stats.zig` 提供细粒度阶段化埋点：
+zlstack 后端 `stats.zig` 的 `SocketStageSnapshot`（`getSocketStageSnapshot()`）
+提供阶段化耗时与计数，覆盖 poll / 控制锁 / send 准备 / TX 入队 / runtime flush /
+ipc close 六个阶段，以及 accept 命中层、IPC 与 pending RX 计数：
 
 ```zig
 const stats = zlcore.impl.socket;  // zlstack 后端导出
-const snap = stats.getXdpDebugInfo();  // SocketStageSnapshot
+const snap = stats.getSocketStageSnapshot();
 // poll_sys_time_total_ns：epoll_wait 总耗时
 // ctrl_mutex_lock_max_ns：控制锁最大等待
 // tx_partial_writes / tx_truncated：部分写与截断计数
+// accept_from_control_ring / accept_from_uds：accept 命中层（AppControlShm 环 / UDS 批量命令）
 // ipc_close_lost：close 请求丢失（需告警）
 ```
+
+兼容性：`accept_from_shm_ring` 字段保留为 0（旧 SHM accept 环已删除），
+以免改变已发布 C ABI 观测结构的布局；新增能力用新字段表达（如
+`accept_from_control_ring`）。
 
 **关键告警指标**：
 - `ipc_close_lost > 0`：close 请求永久丢失（OOM + UDS 兜底失败）
@@ -155,20 +187,23 @@ const snap = stats.getXdpDebugInfo();  // SocketStageSnapshot
 - `pending_rx_mismatch > 0`：RX 描述符计数失配
 - `ctrl_mutex_lock_max_ns > 100ms`：控制锁竞争严重
 
-## 9. 不应修改的性能参数
+## 9. 影响吞吐的关键常量
 
-以下参数经过压测验证，当前值为最优配置：
+以下值直接来自源码（静态声明数），改动会改变稳态 syscall 频率，调整前后应各自
+跑一次基准再对比：
 
-| 参数 | 当前值 | 风险 |
-|------|--------|------|
-| `worker_idle_spin_count` | 16 | 调高（如 256）导致 QPS 下降 71% |
-| `worker_idle_sleep_min_us` | 100 | 调低（如 10）导致 QPS 下降 71% |
-| accept 水位线 | 85% | 调高至 92% 导致 QPS 塌陷 |
-| accept 批量 | 64 | 调高至 128 导致 QPS 塌陷 |
-| P0-FASTPATH shardReclaimSingleConn | 同步回收 | 移除导致 QPS 下降 23-30% |
+| 常量 | 当前值 | 来源 | 调大 / 调小的后果 |
+|------|--------|------|-------------------|
+| `busy_skip_quota` 阶梯 | 空轮询 1 次 → 1，2-3 次 → 3，≥4 次 → 7 | [`poll.zig`](../../src/backends/zlstack/poll.zig) | 配额越大 syscall 越少，延迟上界越长 |
+| `TX_NOTIFY_BATCH_THRESHOLD` | 64 | `transfer.zig` | 越大 eventfd 写越少，单次唤醒的数据量越大 |
+| `PENDING_RX_SHARDS` | 8 | `pending_rx.zig` | 分片越多锁竞争越低，内存占用越高 |
+| `ACCEPT_BATCH_MAX` | 64 | zlstack-abi 合约（`contract/zlstack-contract.json`） | 批量 accept 上限，受 IPC 响应缓冲尺寸约束 |
+| `RING_ENTRIES` / `URING_MIN_BATCH` | 256 / 16 | [`send_batch.zig`](../../src/impl/posix/send_batch.zig) | 环越小越易 SQ 满回退；批量阈值越低回退越少但单次开销占比升高 |
+| `MAX_GSO_DGRAMS` | 64 | [`udp_gso.zig`](../../src/impl/posix/udp_gso.zig) | GSO 单次最多合并段数 |
 
 ---
 > 编写依据：`src/backends/zlstack/poll.zig`、`src/backends/zlstack/transfer.zig`、
 > `src/backends/zlstack/shm.zig`、`src/backends/zlstack/pending_rx.zig`、`src/backends/zlstack/stats.zig`、
-> `src/impl/posix/socket.zig`、`src/utils/`（ring_buffer/cache_align/swallowed）、
-> `src/lib.zig` 源码核查 · 更新时间：2026-10-30
+> `src/impl/posix/socket.zig`、`src/impl/posix/udp_gro.zig`、`src/impl/posix/udp_gso.zig`、
+> `src/impl/posix/send_batch.zig`、`src/utils/`（ring_buffer/cache_align/swallowed）、
+> `src/lib.zig` 源码核查 · 状态：CURRENT（2026-12-11 源码核查）
