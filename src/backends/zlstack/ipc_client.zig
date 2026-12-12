@@ -905,6 +905,7 @@ test "ipc_client: registration waits within the remaining deadline" {
 
 pub fn testPrepareIpcPump(fd: i32, expected_type: IpcMsgType) void {
     worker_epoll.initTestWorkers();
+    event_queue.testResetPendingAccepts();
     ipc.default_ipc.uds_fd = fd;
     ipc.default_ipc.ipc_connected = true;
     ipc.default_ipc.queue_eventfd = -1;
@@ -930,6 +931,18 @@ pub fn testFinishIpcPump() void {
     releaseInFlight();
     ipc.default_ipc.uds_fd = -1;
     ipc.default_ipc.ipc_connected = false;
+    event_queue.testResetPendingAccepts();
+}
+
+/// 直接 UMEM 借出（零拷贝 TX）是 AF_XDP 专属能力：DPDK 后端使用自己的
+/// mempool/mbuf，没有共享 UMEM。启动脚本会设置 ZLSTACK_BACKEND；未设置时保持
+/// 旧行为（尝试启用，由 daemon 的 share_umem 返回真实能力）。
+/// 这里提前短路，避免 DPDK 每次 listen/发送都发起一次注定失败的 UDS 探测，
+/// 也避免把“后端不支持”误报成 error.BackendUnavailable。
+pub fn zeroCopyLendSupportedByBackend() bool {
+    const raw = std.c.getenv("ZLSTACK_BACKEND") orelse return true;
+    const backend = std.mem.span(raw);
+    return std.mem.eql(u8, backend, "af_xdp");
 }
 
 /// 请求 daemon 共享 UMEM memfd，mmap 后供直接 UMEM 借出零拷贝 TX（历史任务 15）。
@@ -937,6 +950,7 @@ pub fn testFinishIpcPump() void {
 /// sendLent 据此回退拷贝路径。必须在数据面就绪（bind 完成）后调用。
 pub fn enableZeroCopyTxIn(zlctx: *ZlstackContext) !void {
     if (zlctx.shm_ctx.hasUmemMapped()) return;
+    if (!zeroCopyLendSupportedByBackend()) return error.BackendUnsupported;
     if (!zlctx.ipc_ctx.ipc_connected or zlctx.ipc_ctx.uds_fd < 0) return error.NotConnected;
 
     runtime.lockControlMutexIn(zlctx.runtime_ctx, "enableZeroCopyTx");
@@ -1246,9 +1260,13 @@ pub fn listenOnAllShardsIn(zlctx: *ZlstackContext, port: u16) !u64 {
     const listener_id = try cacheBoundListener(resp.listener_id, &BoundListenerCacheOps{ .zlctx = zlctx });
 
     std.log.info("listenOnAllShards SUCCESS: port={} listener_id={}", .{ port, resp.listener_id });
-    enableZeroCopyTxLockedIn(zlctx) catch |err| {
-        std.log.warn("listenOnAllShards: enableZeroCopyTx auto-init warning: {any}", .{err});
-    };
+    if (zeroCopyLendSupportedByBackend()) {
+        enableZeroCopyTxLockedIn(zlctx) catch |err| {
+            std.log.warn("listenOnAllShards: enableZeroCopyTx auto-init warning: {any}", .{err});
+        };
+    } else {
+        std.log.info("listenOnAllShards: backend has no shared UMEM; TX uses copy path (zero-copy lend is AF_XDP-only)", .{});
+    }
     return listener_id;
 }
 

@@ -10,6 +10,7 @@ const conn = @import("conn.zig");
 const worker_epoll = @import("worker_epoll.zig");
 const pending_rx = @import("pending_rx.zig");
 const close_queue = @import("close_queue.zig");
+const event_queue = @import("event_queue.zig");
 const Mutex = @import("../../utils/mutex.zig").Mutex;
 const parent = @import("ipc_client.zig");
 const context = @import("context.zig");
@@ -84,7 +85,13 @@ fn issueAcceptConn(req: AcceptConnReq, rx_fd_out: *i32, tx_fd_out: *i32) !Accept
 }
 
 pub fn acceptIn(zlctx: *ZlstackContext, listener_id: u64) !u64 {
-    return acceptOnIn(zlctx, listener_id, conn.eventQueueProjectionIn(zlctx.conn_ctx, listener_id));
+    return acceptOnIn(zlctx, listener_id, conn.eventQueueProjectionIn(zlctx.conn_ctx, listener_id)) catch |err| {
+        // 单连接 accept 同样走位图领取：被锁竞争顶回时重新挂起，避免丢信号。
+        if (err == error.WouldBlock and hasPendingAcceptsIn(zlctx)) {
+            event_queue.markPendingAcceptIn(zlctx, listener_id);
+        }
+        return err;
+    };
 }
 
 pub fn accept(listener_id: u64) !u64 {
@@ -179,6 +186,7 @@ pub fn acceptOn(listener_id: u64, _worker_id: u16) !u64 {
 }
 
 pub inline fn hasPendingAcceptsIn(zlctx: *ZlstackContext) bool {
+    if (event_queue.pendingAcceptCount() > 0) return true;
     if (zlctx.shm_ctx.control_shm) |ctrl| {
         return ctrl.getAcceptDepth() > 0;
     }
@@ -268,7 +276,14 @@ fn acceptBatchImplIn(zlctx: *ZlstackContext, listener_id: u64, max_count: usize,
         // 保持共享 FIFO 队首路由到其所属监听器。批量
         // 通知只是唤醒提示；环条目才是权威。
         const popped = ctrl.popAcceptBatchForListener(listener_id, entries[0..want]);
-        if (popped == 0 and depth_before > 0) return error.ListenerMismatch;
+        if (popped == 0 and depth_before > 0) {
+            // 队首属于其他 listener：把该 listener 重新挂到 accept 位图，
+            // 避免当前 worker 对同一个队首反复空转，同时不让 backlog 滞留。
+            if (peekPendingAcceptListenerIdIn(zlctx)) |head_listener| {
+                if (head_listener != listener_id) event_queue.markPendingAcceptIn(zlctx, head_listener);
+            }
+            return error.ListenerMismatch;
+        }
         if (popped > 0) {
             var installed: usize = 0;
             for (entries[0..popped]) |e| {
@@ -290,7 +305,12 @@ fn acceptBatchImplIn(zlctx: *ZlstackContext, listener_id: u64, max_count: usize,
 
     if (!allow_ipc) return 0;
     const req = AcceptBatchReq{ .listener_id = listener_id, .max_count = want };
-    var record = try issueAcceptBatchIn(zlctx, req);
+    var record = issueAcceptBatchIn(zlctx, req) catch |err| {
+        // accept 池忙 / 连接重建等瞬时失败：位图已在领取时清除，若环上仍有
+        // 待取连接必须重新挂起，否则要等下一次 accept_ready 才能恢复。
+        if (hasPendingAcceptsIn(zlctx)) event_queue.markPendingAcceptIn(zlctx, listener_id);
+        return err;
+    };
     defer record.closeFds();
     if (record.payload_len != @sizeOf(AcceptBatchResp)) return error.InvalidResponse;
     const resp: *align(1) const AcceptBatchResp = @ptrCast(record.payload[0..@sizeOf(AcceptBatchResp)].ptr);
@@ -379,6 +399,10 @@ fn acceptBatchImplIn(zlctx: *ZlstackContext, listener_id: u64, max_count: usize,
     if (count > 0) {
         _ = stats.g_accept_from_uds.fetchAdd(count, .monotonic);
         runtime.recordAcceptActivityIn(zlctx.runtime_ctx);
+    } else if (hasPendingAcceptsIn(zlctx)) {
+        // 领取后环里仍有待取连接（例如本轮被其他 worker 抢先弹出）：
+        // 重新挂起该 listener，交给下一个 worker 领取，避免信号丢失。
+        event_queue.markPendingAcceptIn(zlctx, listener_id);
     }
     return count;
 }

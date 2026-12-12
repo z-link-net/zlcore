@@ -22,6 +22,115 @@ const ShmDescriptor = zabi.ipc.ShmDescriptor;
 pub var g_rx_queue_oom_count = std.atomic.Value(u64).init(0);
 pub var g_rx_error_fallback_count = std.atomic.Value(u64).init(0);
 
+/// accept_ready 的 per-listener 原子位图容量（位图一字 64 位，够单 App 的监听器量）。
+const MAX_PENDING_ACCEPT_LISTENERS = 64;
+
+/// 每个 bit 对应一个 listener_id；listener_id 一旦登记在槽位内即常驻
+/// （监听器是长生命周期对象），位图只翻转 armed 位，不做删除，避免 ABA。
+var g_pending_accept_slots: [MAX_PENDING_ACCEPT_LISTENERS]std.atomic.Value(u64) =
+    [_]std.atomic.Value(u64){std.atomic.Value(u64).init(0)} ** MAX_PENDING_ACCEPT_LISTENERS;
+/// 待领取 accept 的位图：1 表示该 listener 有待 accept，尚未被任何 worker 领取。
+var g_pending_accept_mask: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+var g_pending_accept_claim_rr: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+var g_pending_accept_wake_rr: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+/// 位图槽位耗尽的次数（仅用于观测；耗尽时回退旧广播路径，accept 不会丢）。
+pub var g_pending_accept_overflow: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+
+inline fn pendingAcceptHash(listener_id: u64) usize {
+    const mixed = listener_id *% 0x9E37_79B9_7F4A_7C15;
+    return @intCast((mixed >> 58) & (MAX_PENDING_ACCEPT_LISTENERS - 1));
+}
+
+/// 返回 listener 对应的位图槽位下标；槽位耗尽时返回 null。
+fn pendingAcceptSlotIndex(listener_id: u64) ?usize {
+    const start = pendingAcceptHash(listener_id);
+    var probe: usize = 0;
+    while (probe < MAX_PENDING_ACCEPT_LISTENERS) : (probe += 1) {
+        const idx = (start + probe) % MAX_PENDING_ACCEPT_LISTENERS;
+        const slot = &g_pending_accept_slots[idx];
+        const current = slot.load(.acquire);
+        if (current == listener_id) return idx;
+        if (current != 0) continue;
+        if (slot.cmpxchgStrong(0, listener_id, .acq_rel, .acquire)) |observed| {
+            if (observed == listener_id) return idx;
+            continue;
+        }
+        return idx;
+    }
+    return null;
+}
+
+fn wakeOneWorkerIn(zlctx: *ZlstackContext) void {
+    // 至少 1 个 worker：未注册时 wakeWorkerDirectIn 会回落到主控制面 eventfd。
+    const workers = @max(zlctx.runtime_ctx.registered_worker_count.load(.acquire), @max(zlctx.runtime_ctx.worker_count, 1));
+    const target: u16 = @intCast(g_pending_accept_wake_rr.fetchAdd(1, .monotonic) % @as(u32, @intCast(workers)));
+    wakeWorkerDirectIn(zlctx, target);
+}
+
+/// 标记某 listener 有 pending accept。
+/// 同一 listener 连续到达时按位合并（幂等），只有 0→1 翻转才唤醒一个 worker。
+pub fn markPendingAcceptIn(zlctx: *ZlstackContext, listener_id: u64) void {
+    if (listener_id == 0) return;
+    const idx = pendingAcceptSlotIndex(listener_id) orelse {
+        _ = g_pending_accept_overflow.fetchAdd(1, .monotonic);
+        swallowed.note(.event_enqueue);
+        // 槽位耗尽：回退旧的广播路径，保证 accept 不丢（只在极端监听器数量下发生）。
+        broadcastAcceptReadyIn(zlctx, listener_id);
+        return;
+    };
+    const bit = @as(u64, 1) << @intCast(idx);
+    const previous = g_pending_accept_mask.fetchOr(bit, .acq_rel);
+    if ((previous & bit) == 0) wakeOneWorkerIn(zlctx);
+}
+
+/// 单个 worker 领取一个 pending accept；同一 listener 的同一轮待处理只投递一次。
+fn claimPendingAcceptIn() ?u64 {
+    // 冲突出让：位图里同一轮通常只有 1~2 位；被其他 worker 抢先摘走时
+    // 直接返回 null 交给赢家处理，不在热路径上反复自旋。
+    var attempt: usize = 0;
+    while (attempt < 4) : (attempt += 1) {
+        const mask = g_pending_accept_mask.load(.acquire);
+        if (mask == 0) return null;
+        const start: usize = @intCast(g_pending_accept_claim_rr.fetchAdd(1, .monotonic) % MAX_PENDING_ACCEPT_LISTENERS);
+        var scan: usize = 0;
+        while (scan < MAX_PENDING_ACCEPT_LISTENERS) : (scan += 1) {
+            const idx = (start + scan) % MAX_PENDING_ACCEPT_LISTENERS;
+            const bit = @as(u64, 1) << @intCast(idx);
+            if ((mask & bit) == 0) continue;
+            const observed = g_pending_accept_mask.fetchAnd(~bit, .acq_rel);
+            if ((observed & bit) == 0) break; // 已被其他 worker 领取，重新取快照
+            const listener_id = g_pending_accept_slots[idx].load(.acquire);
+            if (listener_id != 0) return listener_id;
+            break;
+        }
+    }
+    return null;
+}
+
+/// 当前尚未被领取的 accept listener 数量（一次原子读 + popcount，热路径可用）。
+pub fn pendingAcceptCount() usize {
+    return @popCount(g_pending_accept_mask.load(.acquire));
+}
+
+/// 测试用：清空位图与槽位登记，避免跨用例串扰。
+pub fn testResetPendingAccepts() void {
+    g_pending_accept_mask.store(0, .release);
+    for (&g_pending_accept_slots) |*slot| slot.store(0, .release);
+}
+
+/// 旧广播路径，仅作为位图槽位耗尽时的兜底。
+fn broadcastAcceptReadyIn(zlctx: *ZlstackContext, listener_id: u64) void {
+    var worker_id: usize = 0;
+    while (worker_id < @min(zlctx.worker_ctx.states.len, @max(zlctx.runtime_ctx.worker_count, 16))) : (worker_id += 1) {
+        enqueueLocalEventIn(zlctx, @intCast(worker_id), .{
+            .typ = .accept_ready,
+            .listener_id = listener_id,
+        }) catch {
+            swallowed.note(.event_enqueue);
+        };
+    }
+}
+
 /// 追加一个描述符，或在 OOM 时终止连接。
 /// 返回 false 时调用方仍持有所有权，必须释放 `desc`。
 fn appendRxDescriptor(c: *conn.Connection, desc: ShmDescriptor, allocator: std.mem.Allocator) bool {
@@ -100,35 +209,48 @@ pub fn dequeueLocalEventBatchIn(zlctx: *ZlstackContext, worker_id: u16, out: []S
     const actual_id = runtime.getActualWorkerIdIn(zlctx.runtime_ctx, worker_id);
     const ws = &zlctx.worker_ctx.states[actual_id % zlctx.worker_ctx.states.len];
 
-    // Fast path: 无锁探测队列是否为空，且无 pending rx errors 时直接返回 0，消除空转互斥锁开销
+    // Fast path: 无锁探测队列是否为空，且无 pending rx errors / pending accept 时
+    // 直接返回 0，消除空转互斥锁开销。
     if (@as(*const volatile usize, &ws.event_head).* >= @as(*const volatile usize, &ws.event_queue.items.len).*) {
-        if (zlctx.conn_ctx.pending_rx_errors.load(.monotonic) == 0) return 0;
+        if (zlctx.conn_ctx.pending_rx_errors.load(.monotonic) == 0 and pendingAcceptCount() == 0) return 0;
     }
 
-    ws.mutex.lock();
-    defer ws.mutex.unlock();
+    var n: usize = 0;
+    {
+        ws.mutex.lock();
+        defer ws.mutex.unlock();
 
-    if (ws.event_head >= ws.event_queue.items.len) {
-        ws.event_head = 0;
-        ws.event_queue.clearRetainingCapacity();
-        const failed_id = conn.takePendingRxErrorIn(zlctx.conn_ctx, actual_id) orelse return 0;
-        out[0] = .{ .typ = .err, .conn_id = failed_id };
-        return 1;
-    }
+        if (ws.event_head >= ws.event_queue.items.len) {
+            ws.event_head = 0;
+            ws.event_queue.clearRetainingCapacity();
+            if (conn.takePendingRxErrorIn(zlctx.conn_ctx, actual_id)) |failed_id| {
+                out[0] = .{ .typ = .err, .conn_id = failed_id };
+                n = 1;
+            }
+        } else {
+            const available = ws.event_queue.items.len - ws.event_head;
+            n = @min(available, out.len);
+            @memcpy(out[0..n], ws.event_queue.items[ws.event_head .. ws.event_head + n]);
+            ws.event_head += n;
 
-    const available = ws.event_queue.items.len - ws.event_head;
-    const n = @min(available, out.len);
-    @memcpy(out[0..n], ws.event_queue.items[ws.event_head .. ws.event_head + n]);
-    ws.event_head += n;
-
-    // Compact: 当已消费超过一半时，将剩余元素移到前面
-    if (ws.event_head >= ws.event_queue.items.len / 2 and ws.event_head > 0) {
-        const remaining = ws.event_queue.items.len - ws.event_head;
-        if (remaining > 0) {
-            std.mem.copyForwards(SocketEvent, ws.event_queue.items[0..remaining], ws.event_queue.items[ws.event_head..ws.event_queue.items.len]);
+            // Compact: 当已消费超过一半时，将剩余元素移到前面
+            if (ws.event_head >= ws.event_queue.items.len / 2 and ws.event_head > 0) {
+                const remaining = ws.event_queue.items.len - ws.event_head;
+                if (remaining > 0) {
+                    std.mem.copyForwards(SocketEvent, ws.event_queue.items[0..remaining], ws.event_queue.items[ws.event_head..ws.event_queue.items.len]);
+                }
+                ws.event_queue.items.len = remaining;
+                ws.event_head = 0;
+            }
         }
-        ws.event_queue.items.len = remaining;
-        ws.event_head = 0;
+    }
+
+    // 位图领取：每个 armed 位只会被一个 worker 通过 fetchAnd 摘走，
+    // 因此同一 listener 的一轮 accept 信号恰好投递给一个 worker。
+    while (n < out.len) {
+        const listener_id = claimPendingAcceptIn() orelse break;
+        out[n] = .{ .typ = .accept_ready, .listener_id = listener_id };
+        n += 1;
     }
     return n;
 }
@@ -151,23 +273,14 @@ pub fn queueAsyncEventIn(zlctx: *ZlstackContext, record: *const ipc.IpcRecord) !
     if (record.payload_len != @sizeOf(AsyncEvent) or record.fd_count != 0) return error.InvalidAsyncEvent;
     const event: *align(1) const AsyncEvent = @ptrCast(record.payload[0..@sizeOf(AsyncEvent)].ptr);
     if (!std.mem.allEqual(u8, &event.reserved, 0) or event.event_type != .accept_ready or event.handle == 0) return error.InvalidAsyncEvent;
-    // P0-3 2026-09-02: accept_ready 是共享的全局信号（per-listener 布尔合并），
-    // 不是 per-conn 事件。原 round-robin 分发到单一 owner 存在映射错位：
-    // owner = mixed % g_worker_count，而 decouple 消费侧 shard = worker_id %
-    // zlstack_shards_count，两者不同源（且 many_to_many 下有 q_count 偏移），
-    // 导致大量 accept_ready 入队到无 worker 消费的槽位（实测 1006 事件仅 303
-    // 送达，丢 70%）。改为广播到所有 worker：任一 worker 的 reapOn 都能消费，
-    // 彻底消除错位丢失。accept_ready 事件本身极轻量（listener_id 布尔信号），
-    // 广播成本可忽略。
-    var worker_id: usize = 0;
-    while (worker_id < @min(zlctx.worker_ctx.states.len, @max(zlctx.runtime_ctx.worker_count, 16))) : (worker_id += 1) {
-        enqueueLocalEventIn(zlctx, @intCast(worker_id), .{
-            .typ = .accept_ready,
-            .listener_id = event.handle,
-        }) catch {
-            swallowed.note(.event_enqueue);
-        };
-    }
+    // accept_ready 是 per-listener 的布尔信号，不是 per-conn 事件。
+    // 早期实现把它广播到 max(worker_count,16) 个 worker 队列：任一 worker 都能
+    // 消费，但每个 accept 要付出 8~16 次入队 + eventfd 写；App worker 越多，
+    // acceptBatch 竞争越激烈（实测 worker 2/4/8 时 QPS 41.9k/25.0k/30.0k）。
+    // 现改为 per-listener 原子位图 + 单 worker 领取：同一 listener 的待处理
+    // 按位合并，0→1 只唤醒一个 worker，领取者用原子 fetchAnd 清除该位，
+    // 保证同一轮信号恰好投递给一个 worker，其余 worker 不参与竞争。
+    markPendingAcceptIn(zlctx, event.handle);
 }
 
 pub fn queueAsyncEvent(record: *const ipc.IpcRecord) !void {

@@ -109,7 +109,7 @@ test "socket: pumpIpc queues accept_ready before matching response" {
     try std.testing.expectEqual(@as(?u64, listener_id), event.listener_id);
 }
 
-test "socket: IPC event matrix routes async accepts around one response exactly once" {
+test "socket: accept_ready is claimed exactly once via per-listener bitmap" {
     const pair = try UdsPair.init();
     defer pair.deinit();
     defer socket.testFinishIpcPump();
@@ -127,23 +127,25 @@ test "socket: IPC event matrix routes async accepts around one response exactly 
     try socket.testPumpIpc();
     _ = try socket.testTakeResponse(zabi.ipc.BindPortResp);
 
-    // accept_ready 为全局广播信号，所有 Worker 均能按序收割到全部 listener 的事件
-    const ev1_w1 = socket.reapOn(1) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(zabi.EventType.accept_ready, ev1_w1.typ);
-    try std.testing.expectEqual(@as(?u64, first_listener), ev1_w1.listener_id);
-
-    const ev2_w1 = socket.reapOn(1) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(zabi.EventType.accept_ready, ev2_w1.typ);
-    try std.testing.expectEqual(@as(?u64, second_listener), ev2_w1.listener_id);
+    // 位图语义：每个 listener 的 accept_ready 只被一个 worker 领取一次，
+    // 不再广播给所有 worker；跨 worker 轮询直到两个 listener 都被投递。
+    var seen = [_]u64{0} ** 2;
+    var seen_count: usize = 0;
+    const workers = [_]u16{ 1, 4, 2, 3, 1, 4, 2, 3 };
+    for (workers) |worker| {
+        if (seen_count == seen.len) break;
+        const event = socket.reapOn(worker) orelse continue;
+        try std.testing.expectEqual(zabi.EventType.accept_ready, event.typ);
+        const listener = event.listener_id orelse return error.TestUnexpectedResult;
+        for (seen[0..seen_count]) |previous| {
+            try std.testing.expect(previous != listener);
+        }
+        seen[seen_count] = listener;
+        seen_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), seen_count);
+    try std.testing.expect(seen[0] != seen[1]);
     try std.testing.expect(socket.reapOn(1) == null);
-
-    const ev1_w4 = socket.reapOn(4) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(zabi.EventType.accept_ready, ev1_w4.typ);
-    try std.testing.expectEqual(@as(?u64, first_listener), ev1_w4.listener_id);
-
-    const ev2_w4 = socket.reapOn(4) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(zabi.EventType.accept_ready, ev2_w4.typ);
-    try std.testing.expectEqual(@as(?u64, second_listener), ev2_w4.listener_id);
     try std.testing.expect(socket.reapOn(4) == null);
 }
 

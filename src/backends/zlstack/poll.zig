@@ -83,13 +83,16 @@ fn waitOnImplIn(zlctx: *ZlstackContext, worker_id: u16, timeout_ms: i32, kernel_
         return fast_drained;
     }
 
-    // P0-PERF: 快速路径 2：若本地事件队列已有就绪事件（其他 Worker 投递），直接无锁快速返回
+    // P0-PERF: 快速路径 2：本地事件队列或 accept 位图有待处理项时直接无锁返回。
+    // accept_ready 不再广播进每个 worker 队列，而是 per-listener 位图 + 单 worker
+    // 领取；这里把待领取数量并入就绪判断，保证被 eventfd 唤醒的 worker 会走到 reap。
+    const pending_accepts = event_queue.pendingAcceptCount();
     const local_ready = if (ws.event_queue.items.len > ws.event_head) ws.event_queue.items.len - ws.event_head else 0;
-    if (local_ready > 0) {
+    if (local_ready > 0 or pending_accepts > 0) {
         ws.busy_empty_streak = 0;
         ws.busy_skip_quota = 0;
         zlctx.close_queue_ctx.flush();
-        return local_ready;
+        return local_ready + pending_accepts;
     }
 
     // 优化项 14：busy-poll 系统调用自适应消除
