@@ -1,0 +1,19 @@
+.{
+    .name = .zlcore,
+    .version = "0.1.0",
+    .fingerprint = 0xd704f1bb8ae2fed,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        // 只依赖 zlstack-abi（类型契约层）
+        // 不依赖 zlstack（通过接口抽象，编译时后端选择）
+        .zlstack_abi = .{ .path = "../zlstack-abi" },
+        // 引用 zlquic（依赖方向反转：zlcore 引用 zlquic）
+        // zlquic 只实现 QUIC 协议逻辑，加密和传输由 zlcore 注入
+        .zlquic = .{ .path = "../zlquic" },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}
