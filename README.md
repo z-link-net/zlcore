@@ -1,8 +1,5 @@
 # zlcore
 
-[![Zig](https://img.shields.io/badge/Zig-0.16.0--dev-orange)](https://ziglang.org/)
-[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
-
 **zlcore** 是 Z-Link-Net 生态的基础核心抽象与通用运行时框架。它为上层网络应用（如 `zlwebserver`）提供统一契约面，并实现、注入 `zlquic` 所需的 Provider；底层对接协议栈 / ABI（`zlstack`、`zlstack-abi`）。
 
 > 状态：（CURRENT，2026-12-11 源码核查）`src/` 94 个 `.zig`、30,418 行；顶层测试 270 项命名 + 3 项匿名（静态声明数）。Repo Wiki 共 19 页，入口 [docs/wiki/index.md](docs/wiki/index.md)。
@@ -38,12 +35,14 @@
 > 经 `zlcore.quic` 间接使用 QUIC 类型与引擎，不声明也不链接 `zlquic`。
 
 ### 1. 契约层 (`traits`)
+
 - **`socket`**：统一网络套接字操作契约（`isSocketApi` 在编译期逐参数比对 23 项方法签名与返回类型，后端签名漂移即 `@compileError`；零开销静态单态化）。
 - **`runtime` & `worker`**：工作线程生命周期、CPU 亲和性绑核与任务调度抽象。
 - **`buffer_pool`**：零拷贝内存池抽象，支持预分配与 HugePage 大页管理。
 - **`tls` & `crypto`**：传输层安全与密码原语契约（AES-GCM、ChaCha20-Poly1305、国密 SM4/SM3、ML-KEM-768）；混合套件共享密钥按 RFC 10024 拼接 `mlkem_ss || x25519_ss`（64B，不再做 SHA-256），提升与 OpenSSL/Go 互通。
 
 ### 2. 实现层 (`impl`)
+
 - **`posix`**：基于 epoll 的零依赖 Linux 内核网络后端（支持 IPv4/IPv6 双栈）；
   UDP 侧支持 GRO 接收（`UDP_GRO` cmsg，输出 `gso_size`）与 GSO 发送（`UDP_SEGMENT`，
   同目标等长报文合批、最多 64 段，内核不支持时静默禁用）；TCP 侧支持 io_uring
@@ -60,6 +59,7 @@
 - **`default`**：开箱即用的默认运行时、内存池与任务池实现。
 
 ### 3. 数据面后端与协议层 (`backends` / `protocols`)
+
 - **`backends/zlstack`**：与 `zlstackd` 协同的客户端运行时（UDS 控制面 + HugePage 共享内存 SPSC 环）。
 - **`protocols/udp`**：UDP 数据报视图与地址类型的共享定义（posix/zlstack 两端共用，自身不含收发实现）。
 
@@ -68,14 +68,17 @@
 ## 🛠️ 构建与测试
 
 ### 环境要求
+
 - [Zig](https://ziglang.org/) `0.16.0`
 
 ### 本地门禁（改动必跑）
+
 ```bash
 ./scripts/ci_gate.sh          # 唯一本地 Fail-Closed 门禁（双后端测试 + ReleaseFast 构建 + 边界审计）
 ```
 
 ### 常规构建
+
 ```bash
 zig build                     # 默认 POSIX 后端
 zig build -Dbackend=zlstack   # 启用 zlstack 后端
@@ -84,6 +87,7 @@ zig build -Denable_deprecated_direct=true  # 仅在需要兼容 direct/kernel �
 ```
 
 ### 单元测试
+
 ```bash
 zig build test                # 运行全量单元与集成测试（posix 与 zlstack 双后端分别统计，以 `--summary all` 输出为准）
 ```
@@ -94,28 +98,26 @@ zig build test                # 运行全量单元与集成测试（posix 与 zl
 
 入口：[docs/wiki/index.md](docs/wiki/index.md)
 
-| 页面 | 内容 |
-|------|------|
-| [01 快速上手](docs/wiki/01-quickstart.md) | 环境、后端选择、端到端示例 |
-| [02 构建·测试·门禁](docs/wiki/02-build-test-ci.md) | 构建选项、测试入口、ci_gate 五步 |
-| [03 架构总览](docs/wiki/03-architecture.md) | 三层结构、依赖拓扑、导出面 |
-| [04 设计原则](docs/wiki/04-design-principles.md) | 零开销抽象、并发约定、错误哲学 |
-| [05 Socket API 契约](docs/wiki/05-socket-api.md) | 23 项契约、HandleCodec、零拷贝租约 |
-| [06 Trait 全集](docs/wiki/06-trait-catalog.md) | 其余 11 项契约与 Default 实现 |
-| [07 v1 ABI 速查](docs/wiki/07-abi-v1.md) | 错误码 / 事件类型 / IPC 命令 |
-| [08 后端：POSIX](docs/wiki/08-backend-posix.md) | epoll 后端深度 |
-| [09 后端：zlstack](docs/wiki/09-backend-zlstack.md) | UDS 控制面 + SHM 数据面 |
-| [10 TLS 与密码学](docs/wiki/10-tls-crypto.md) | TLS 1.3 软引擎、国密、后量子、硬件卸载 |
-| [11 协议门面与 QUIC](docs/wiki/11-protocols-quic.md) | UDP 门面、Provider 注入 |
-| [12 工具模块](docs/wiki/12-utils.md) | 无锁环、时间轮、Prometheus 等 |
-| [13 扩展指南](docs/wiki/13-extending.md) | 新增后端 / Provider / 工程红线 |
-| [14 FAQ](docs/wiki/14-faq.md) | 常见问题与解答 |
-| [15 性能调优](docs/wiki/15-performance.md) | 缓存对齐、busy-poll、批量聚合等 |
-| [16 错误排查](docs/wiki/16-troubleshooting.md) | 错误码全景、故障排查、吞错解读 |
-| [17 配置参考](docs/wiki/17-config-reference.md) | 构建选项、环境变量、配置键、依赖 |
-| [18 多实例上下文](docs/wiki/18-multi-instance-contexts.md) | ZlstackContext 显式上下文边界 |
-
-旧版文档（01-07 中英版）已归档至 [docs/legacy/](docs/legacy/README.md)，不再随代码维护。
+| 页面                                                       | 内容                                   |
+| ---------------------------------------------------------- | -------------------------------------- |
+| [01 快速上手](docs/wiki/01-quickstart.md)                  | 环境、后端选择、端到端示例             |
+| [02 构建·测试·门禁](docs/wiki/02-build-test-ci.md)         | 构建选项、测试入口、ci_gate 五步       |
+| [03 架构总览](docs/wiki/03-architecture.md)                | 三层结构、依赖拓扑、导出面             |
+| [04 设计原则](docs/wiki/04-design-principles.md)           | 零开销抽象、并发约定、错误哲学         |
+| [05 Socket API 契约](docs/wiki/05-socket-api.md)           | 23 项契约、HandleCodec、零拷贝租约     |
+| [06 Trait 全集](docs/wiki/06-trait-catalog.md)             | 其余 11 项契约与 Default 实现          |
+| [07 v1 ABI 速查](docs/wiki/07-abi-v1.md)                   | 错误码 / 事件类型 / IPC 命令           |
+| [08 后端：POSIX](docs/wiki/08-backend-posix.md)            | epoll 后端深度                         |
+| [09 后端：zlstack](docs/wiki/09-backend-zlstack.md)        | UDS 控制面 + SHM 数据面                |
+| [10 TLS 与密码学](docs/wiki/10-tls-crypto.md)              | TLS 1.3 软引擎、国密、后量子、硬件卸载 |
+| [11 协议门面与 QUIC](docs/wiki/11-protocols-quic.md)       | UDP 门面、Provider 注入                |
+| [12 工具模块](docs/wiki/12-utils.md)                       | 无锁环、时间轮、Prometheus 等          |
+| [13 扩展指南](docs/wiki/13-extending.md)                   | 新增后端 / Provider / 工程红线         |
+| [14 FAQ](docs/wiki/14-faq.md)                              | 常见问题与解答                         |
+| [15 性能调优](docs/wiki/15-performance.md)                 | 缓存对齐、busy-poll、批量聚合等        |
+| [16 错误排查](docs/wiki/16-troubleshooting.md)             | 错误码全景、故障排查、吞错解读         |
+| [17 配置参考](docs/wiki/17-config-reference.md)            | 构建选项、环境变量、配置键、依赖       |
+| [18 多实例上下文](docs/wiki/18-multi-instance-contexts.md) | ZlstackContext 显式上下文边界          |
 
 ---
 
