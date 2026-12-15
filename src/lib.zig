@@ -89,8 +89,12 @@ pub const impl = struct {
     pub const custom_bio = @import("impl/tls/custom_bio.zig");
     pub const tls_record = @import("impl/tls/tls_record.zig");
     pub const tls_handshake = @import("impl/tls/tls_handshake.zig");
+    pub const tls_sni = @import("impl/tls/tls_sni.zig");
     /// 纯 Zig TLS 1.3 over TCP 客户端（DoT/DoH），支持 ML-DSA 等服务端证书策略。
     pub const tls_client = @import("impl/tls/tls_tcp_client.zig");
+    /// 缓冲驱动（非阻塞）TLS 1.3 over TCP 客户端，面向事件循环/代理回源。
+    pub const tls_client_async = @import("impl/tls/tls_tcp_client_async.zig");
+    pub const tls_client_auth = @import("impl/tls/tls_client_auth.zig");
     pub const sm_crypto = @import("impl/tls/sm_crypto.zig");
     pub const posix_socket = @import("impl/posix/socket.zig");
 
@@ -218,6 +222,8 @@ test {
     _ = @import("impl/tls/tls_record.zig");
     _ = @import("impl/tls/tls_handshake.zig");
     _ = @import("impl/tls/tls_tcp_client.zig");
+    _ = @import("impl/tls/tls_tcp_client_async.zig");
+    _ = @import("impl/tls/tls_client_auth.zig");
     _ = @import("impl/quic/quic_crypto.zig");
     _ = @import("impl/quic/quic_tls_handshake.zig");
     _ = @import("impl/quic/quic_transport.zig");

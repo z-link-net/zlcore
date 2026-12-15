@@ -19,6 +19,8 @@ const X25519 = crypto.dh.X25519;
 const EcdsaP256 = crypto.sign.ecdsa.EcdsaP256Sha256;
 
 const record = @import("tls_record.zig");
+const tls_sni = @import("tls_sni.zig");
+const tls_client_auth = @import("tls_client_auth.zig");
 const sm = @import("sm_crypto.zig");
 const tls_cert = @import("tls_cert.zig");
 const secure_random = @import("../../utils/secure_random.zig");
@@ -26,9 +28,9 @@ const secure_random = @import("../../utils/secure_random.zig");
 pub const CipherSuite = record.CipherSuite;
 
 /// 服务端加密握手飞行上限：ML-DSA-65 叶+CA 链 + OCSP staple 约 18 KiB。
-const MAX_ENCRYPTED_FLIGHT: usize = 32768;
+pub const MAX_ENCRYPTED_FLIGHT: usize = 32768;
 /// 单条 TLS 记录可承载的最大明文（RFC 8446 §5.2）。
-const MAX_RECORD_PLAIN: usize = 16000;
+pub const MAX_RECORD_PLAIN: usize = 16000;
 
 pub const tls_crypto = @import("tls_crypto.zig");
 pub const HashKind = tls_crypto.HashKind;
@@ -136,21 +138,22 @@ pub const HandshakeKeys = struct {
     client_offers_h3: bool = false,
     client_offers_dot: bool = false,
     client_offers_doq: bool = false,
+    /// mTLS：服务端要求客户端证书（发送 CertificateRequest）。
+    client_auth_required: bool = false,
 
+    /// ClientHello SNI（指向输入缓冲，仅在握手解析期间有效）；未提供时为 null。
+    sni: ?[]const u8 = null,
     // 协商选择的密钥交换 NamedGroup (例如 0x001d = X25519, 0x11ec = X25519MLKEM768, 0x6399 = X25519Kyber768Draft00)
     negotiated_group: u16 = 0x001d,
-
     // ECDHE
     server_x25519_secret: [32]u8 = [_]u8{0} ** 32,
     server_x25519_public: [32]u8 = [_]u8{0} ** 32,
     client_x25519_pubkey: [32]u8 = [_]u8{0} ** 32,
-
     // 后量子 ML-KEM-768 (PQC Hybrid)
     is_pqc_hybrid: bool = false,
     client_mlkem_pubkey: [sm.MlKem768.public_key_length]u8 = [_]u8{0} ** sm.MlKem768.public_key_length,
     server_mlkem_ciphertext: [sm.MlKem768.ciphertext_length]u8 = [_]u8{0} ** sm.MlKem768.ciphertext_length,
     mlkem_shared_secret: [sm.MlKem768.shared_secret_length]u8 = [_]u8{0} ** sm.MlKem768.shared_secret_length,
-
     /// X25519MLKEM768 为 64B 拼接（mlkem_ss || x25519_ss），纯 X25519 为 32B。
     shared_secret: [64]u8 = [_]u8{0} ** 64,
     shared_secret_len: usize = 0,
@@ -210,6 +213,7 @@ pub fn processClientHello(keys: *HandshakeKeys, data: []const u8) !void {
 
     if (ch_data.len < 4 + 2 + 32) return error.ClientHelloTooShort;
     if (ch_data[0] != 0x01) return error.NotClientHello;
+    keys.sni = tls_sni.extractFromClientHello(ch_data);
 
     // transcript 的哈希算法由协商后的密码套件决定，故在套件协商完成后统一初始化。
 
@@ -942,6 +946,7 @@ pub fn buildServerHelloResponseWithChain(keys: *HandshakeKeys, creds: *const Cer
     // ============================================================================
     var enc_plain: [MAX_ENCRYPTED_FLIGHT]u8 = undefined;
     var ep: usize = appendEncryptedExtensions(keys, &enc_plain);
+    if (keys.client_auth_required) ep = try tls_client_auth.appendCertificateRequest(keys, &enc_plain, ep);
     ep = try appendCertificateMessage(keys, creds, entries, &enc_plain, ep);
     ep = try appendCertificateVerify(keys, creds, &enc_plain, ep, flight.hlen);
     if (ep + 4 + flight.hlen + 1 > enc_plain.len) return error.HandshakeBufferTooSmall;

@@ -7,12 +7,16 @@ const record = @import("tls_record.zig");
 const tls_handshake = @import("tls_handshake.zig");
 
 const quic_tls = zlquic.client_tls;
+const tls_cert = @import("tls_cert.zig");
 
-const MAX_RECORD: usize = 5 + 16384 + 2048;
-const MAX_HANDSHAKE: usize = 32768;
-const MAX_PLAIN: usize = 16384;
-const CLIENT_PLAIN_CHUNK: usize = 16000;
-const tls_suite = record.CipherSuite.aes_128_gcm_sha256;
+pub const CertificateCredentials = tls_cert.CertificateCredentials;
+pub const ClientAuth = quic_tls.ClientAuth;
+
+pub const MAX_RECORD: usize = 5 + 16384 + 2048;
+pub const MAX_HANDSHAKE: usize = 32768;
+pub const MAX_PLAIN: usize = 16384;
+pub const CLIENT_PLAIN_CHUNK: usize = 16000;
+pub const tls_suite = record.CipherSuite.aes_128_gcm_sha256;
 
 const RecordView = struct {
     content_type: u8,
@@ -24,6 +28,8 @@ pub const Config = struct {
     server_name: []const u8,
     alpn: ?[]const u8 = null,
     ca_file: ?[]const u8 = null,
+    /// 预加载信任库；非 null 时握手不再读取 CA 文件（优先于 ca_file）。
+    trust: ?*const zlquic.client_peer_verify.TrustStore = null,
     min_rsa_bits: u16 = 2048,
     allow_rsa: bool = true,
     allow_ecdsa: bool = true,
@@ -32,6 +38,9 @@ pub const Config = struct {
     require_ocsp: bool = false,
     crl_file: ?[]const u8 = null,
     verify_tls: bool = true,
+    /// 回源 mTLS：服务端发送 CertificateRequest 时出示的客户端证书与签名回调。
+    /// `cert_chain` 须在客户端生命周期内有效（通常由启动期加载的凭据持有）。
+    client_auth: ?quic_tls.ClientAuth = null,
 };
 
 /// TLS-over-TCP 客户端状态。一个实例只承载一次连接交换。
@@ -83,7 +92,9 @@ pub const Client = struct {
         self.tls.include_alpn = alpn.len > 0;
         self.tls.require_transport_params = false;
         self.tls.require_alpn = false;
+        self.tls.trust = cfg.trust;
         self.tls.peer_name = cfg.server_name;
+        self.tls.client_auth = cfg.client_auth;
         self.tls.policy = .{
             .min_rsa_bits = cfg.min_rsa_bits,
             .allow_rsa = cfg.allow_rsa,
