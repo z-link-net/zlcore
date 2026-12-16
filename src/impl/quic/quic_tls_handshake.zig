@@ -1358,3 +1358,36 @@ test "quic_tls_handshake: QUIC TLS requires the offered P-256 signature scheme" 
     ch[pos + 1] = 0xfe; // extension absent
     try t.expect(!QuicTlsHandshakeProvider.clientOffersP256(ch[0..len]));
 }
+
+test "quic session cache: ticket single-use, early data config and replay rejection" {
+    const cache = try SessionCache.create(std.testing.allocator);
+    defer cache.destroy();
+
+    cache.configureEarlyData(true, 4096);
+    try std.testing.expect(cache.early_data_enabled);
+    try std.testing.expectEqual(@as(u32, 4096), cache.max_early_data);
+
+    const id = [_]u8{0xAB} ** 32;
+    const psk = [_]u8{0x11} ** 32;
+    cache.issue(&id, &psk, .aes_128_gcm_sha256, SessionCache.quic_early_data_max_advertised, 0x1234);
+
+    const offer = SessionCache.lookupPsk(cache, &id) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u8, 32), offer.psk_len);
+    try std.testing.expectEqualSlices(u8, psk[0..32], offer.psk[0..32]);
+    try std.testing.expectEqual(SessionCache.quic_early_data_max_advertised, offer.max_early_data);
+    try std.testing.expectEqual(@as(u32, 0x1234), offer.ticket_age_add);
+
+    // 票据单次使用：binder 校验通过后立即失效，重放查找不到。
+    try std.testing.expect(SessionCache.acceptPsk(cache, &id));
+    try std.testing.expect(SessionCache.lookupPsk(cache, &id) == null);
+    try std.testing.expect(!SessionCache.acceptPsk(cache, &id));
+
+    // 关闭 early data 后新票据不再开放 0-RTT。
+    cache.configureEarlyData(false, 4096);
+    try std.testing.expect(!cache.early_data_enabled);
+    try std.testing.expectEqual(@as(u32, 0), cache.max_early_data);
+
+    // 非法 identity 长度直接拒绝，不触碰缓存。
+    try std.testing.expect(SessionCache.lookupPsk(cache, id[0..31]) == null);
+    try std.testing.expect(!SessionCache.acceptPsk(cache, id[0..31]));
+}
