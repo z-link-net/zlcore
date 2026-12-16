@@ -37,7 +37,7 @@ pub fn appendCertificateRequest(keys: *HandshakeKeys, out: []u8, offset: usize) 
     p += 3;
     out[p] = 0; // certificate_request_context 为空（握手内请求）
     p += 1;
-    std.mem.writeInt(u16, out[p..][0..2], @intCast(2 + ext_len), .big);
+    std.mem.writeInt(u16, out[p..][0..2], @intCast(ext_len), .big);
     p += 2;
     std.mem.writeInt(u16, out[p..][0..2], 0x000d, .big); // signature_algorithms
     p += 2;
@@ -62,7 +62,7 @@ test "tls_client_auth: CertificateRequest encodes context and signature schemes"
     try std.testing.expectEqual(end - 4, body_len);
     try std.testing.expectEqual(@as(u8, 0), out[4]);
     const ext_total = std.mem.readInt(u16, out[5..7], .big);
-    try std.testing.expectEqual(@as(usize, 5 + ext_total), end);
+    try std.testing.expectEqual(@as(usize, 7 + ext_total), end);
     try std.testing.expectEqual(@as(u16, 0x000d), std.mem.readInt(u16, out[7..9], .big));
 }
 

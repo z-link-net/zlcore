@@ -131,6 +131,23 @@ pub const AlpnProtocol = enum {
     doq,
 };
 
+/// 会话票据查询结果（RFC 8446 §4.6.1；由上层会话缓存填充）。
+pub const PskOffer = struct {
+    psk: [48]u8 = [_]u8{0} ** 48,
+    psk_len: usize = 0,
+    cipher_suite: CipherSuite = .aes_128_gcm_sha256,
+    /// 票据允许的 0-RTT 早期数据上限（0 表示不支持 0-RTT）。
+    max_early_data: u32 = 0,
+    ticket_age_add: u32 = 0,
+    issued_at_ms: u64 = 0,
+    /// binder 校验通过后调用：票据消费回调；返回 false 表示重放/已消费，拒绝 PSK 回落完整握手。
+    accept_ctx: ?*anyopaque = null,
+    accept_fn: ?*const fn (ctx: ?*anyopaque, identity: []const u8) bool = null,
+};
+
+/// PSK 票据查询回调：返回 null 表示未知/过期票据，回落完整握手。
+pub const PskLookupFn = *const fn (ctx: ?*anyopaque, identity: []const u8) ?PskOffer;
+
 /// 握手密钥材料与状态
 pub const HandshakeKeys = struct {
     cipher_suite: CipherSuite = .aes_128_gcm_sha256,
@@ -194,6 +211,33 @@ pub const HandshakeKeys = struct {
 
     // 客户端 QUIC 传输参数 (RFC 9001 §8.2, extension 0x0039)
     client_transport_params: ?[]const u8 = null,
+
+    // RFC 8446 §4.2.11 / §4.6.1：会话恢复（PSK）与 NewSessionTicket
+    psk_resolver: ?PskLookupFn = null,
+    psk_ctx: ?*anyopaque = null,
+    psk_identity_buf: [128]u8 = [_]u8{0} ** 128,
+    psk_identity_len: usize = 0,
+    psk_binder_buf: [48]u8 = [_]u8{0} ** 48,
+    psk_binder_len: usize = 0,
+    psk_binder_start: usize = 0,
+    psk_age: u32 = 0,
+    psk_dhe_ke: bool = false,
+    psk_early_data_requested: bool = false,
+    psk_early_data_accepted: bool = false,
+    early_data_max: u32 = 0,
+    using_psk: bool = false,
+    psk: [48]u8 = [_]u8{0} ** 48,
+    psk_len: usize = 0,
+    master_secret: [48]u8 = [_]u8{0} ** 48,
+    master_secret_ready: bool = false,
+    resumption_master_secret: [48]u8 = [_]u8{0} ** 48,
+    resumption_ready: bool = false,
+
+    // 0-RTT early data（client_early_traffic_secret 派生）
+    early_data_secret: [48]u8 = [_]u8{0} ** 48,
+    early_data_key: [48]u8 = [_]u8{0} ** 48,
+    early_data_iv: [12]u8 = [_]u8{0} ** 12,
+    early_data_key_ready: bool = false,
 
     // Transcript 滚动哈希上下文 (RFC 8446 §4.4.1)
     // 0x1302 为 SHA-384，其余套件为 SHA-256，用 union 承载避免两套状态机。
@@ -281,6 +325,8 @@ pub fn processClientHello(keys: *HandshakeKeys, data: []const u8) !void {
         if (pos + extensions_len <= ch_data.len) {
             const extensions_data = ch_data[pos .. pos + extensions_len];
             extractKeyShare(keys, extensions_data);
+            extractPskMeta(keys, extensions_data, pos);
+            resolvePsk(keys, ch_data);
         }
     }
 
@@ -310,6 +356,112 @@ pub fn processClientHello(keys: *HandshakeKeys, data: []const u8) !void {
             @memcpy(keys.shared_secret[0..32], &x25519_ss);
             keys.shared_secret_len = 32;
         }
+    }
+    // psk_dhe_ke 必须同时具备 ECDHE 共享密钥，否则放弃 PSK 回落完整握手。
+    if (keys.using_psk and keys.shared_secret_len == 0) keys.using_psk = false;
+}
+
+/// 提取 PSK 相关扩展：pre_shared_key(41)、psk_key_exchange_modes(45)、early_data(42)。
+fn extractPskMeta(keys: *HandshakeKeys, extensions: []const u8, ext_abs_start: usize) void {
+    keys.psk_identity_len = 0;
+    keys.psk_binder_len = 0;
+    keys.psk_dhe_ke = false;
+    keys.psk_early_data_requested = false;
+    var pos: usize = 0;
+    while (pos + 4 <= extensions.len) {
+        const ext_type = std.mem.readInt(u16, extensions[pos..][0..2], .big);
+        const ext_len = std.mem.readInt(u16, extensions[pos + 2 ..][0..2], .big);
+        const data_start = pos + 4;
+        if (data_start + ext_len > extensions.len) break;
+        const ext_data = extensions[data_start .. data_start + ext_len];
+        switch (ext_type) {
+            0x002d => { // psk_key_exchange_modes
+                if (ext_data.len >= 1 and ext_data[0] >= 1 and 1 + ext_data[0] == ext_data.len) {
+                    for (ext_data[1..]) |mode| {
+                        if (mode == 1) keys.psk_dhe_ke = true; // psk_dhe_ke
+                    }
+                }
+            },
+            0x002a => { // early_data（ClientHello 为空扩展）
+                if (ext_data.len == 0) keys.psk_early_data_requested = true;
+            },
+            0x0029 => { // pre_shared_key
+                if (ext_data.len < 2) break;
+                const ids_len = std.mem.readInt(u16, ext_data[0..2], .big);
+                const binders_off = 2 + ids_len;
+                if (binders_off + 2 > ext_data.len) break;
+                if (ids_len >= 2) {
+                    const id_len = std.mem.readInt(u16, ext_data[2..4], .big);
+                    if (id_len > 0 and id_len <= 128 and 4 + id_len + 4 <= binders_off) {
+                        @memcpy(keys.psk_identity_buf[0..id_len], ext_data[4 .. 4 + id_len]);
+                        keys.psk_identity_len = id_len;
+                        keys.psk_age = std.mem.readInt(u32, ext_data[4 + id_len ..][0..4], .big);
+                    }
+                }
+                keys.psk_binder_start = ext_abs_start + data_start + binders_off;
+                if (binders_off + 3 <= ext_data.len) {
+                    const binder_len = ext_data[binders_off + 2];
+                    if (binder_len > 0 and binder_len <= 48 and binders_off + 3 + binder_len <= ext_data.len) {
+                        @memcpy(keys.psk_binder_buf[0..binder_len], ext_data[binders_off + 3 ..][0..binder_len]);
+                        keys.psk_binder_len = binder_len;
+                    }
+                }
+            },
+            else => {},
+        }
+        pos = data_start + ext_len;
+    }
+}
+
+/// 校验客户端 PSK 票据与 binder；失败静默回落完整握手。
+fn resolvePsk(keys: *HandshakeKeys, ch_data: []const u8) void {
+    keys.using_psk = false;
+    if (keys.client_auth_required) return;
+    if (keys.psk_identity_len == 0 or keys.psk_binder_len == 0 or !keys.psk_dhe_ke) return;
+    const resolver = keys.psk_resolver orelse return;
+    const offer = resolver(keys.psk_ctx, keys.psk_identity_buf[0..keys.psk_identity_len]) orelse return;
+    if (offer.cipher_suite != keys.cipher_suite) return;
+    const kind = hashKindFor(keys.cipher_suite);
+    const hlen = hashLenOf(kind);
+    if (offer.psk_len == 0 or offer.psk_len > 48) return;
+    if (keys.psk_binder_len != hlen or keys.psk_binder_start > ch_data.len) return;
+    var zeros: [48]u8 = [_]u8{0} ** 48;
+    var empty_hash: [48]u8 = undefined;
+    hashData(kind, &.{}, empty_hash[0..hlen]);
+    var early_secret: [48]u8 = undefined;
+    hkdfExtract(kind, zeros[0..hlen], offer.psk[0..offer.psk_len], early_secret[0..hlen]);
+    var binder_key: [48]u8 = undefined;
+    expandLabel(kind, early_secret[0..hlen], "res binder", empty_hash[0..hlen], binder_key[0..hlen]);
+    var finished_key: [48]u8 = undefined;
+    expandLabel(kind, binder_key[0..hlen], "finished", &.{}, finished_key[0..hlen]);
+    var prefix_hash: [48]u8 = undefined;
+    hashData(kind, ch_data[0..keys.psk_binder_start], prefix_hash[0..hlen]);
+    var expected: [48]u8 = undefined;
+    hmacDigest(kind, finished_key[0..hlen], prefix_hash[0..hlen], expected[0..hlen]);
+    defer crypto.secureZero(u8, &expected);
+    if (!constantTimeEql(keys.psk_binder_buf[0..hlen], expected[0..hlen])) return;
+    // 单次票据消费：binder 校验通过后才核销，重放/并发第二连接回落完整握手。
+    if (offer.accept_fn) |accept| {
+        if (!accept(offer.accept_ctx, keys.psk_identity_buf[0..keys.psk_identity_len])) return;
+    }
+    keys.using_psk = true;
+    keys.psk = offer.psk;
+    keys.psk_len = offer.psk_len;
+    keys.early_data_max = offer.max_early_data;
+    keys.psk_early_data_accepted = offer.max_early_data > 0 and keys.psk_early_data_requested;
+    // 只要使用 PSK 且客户端请求了 0-RTT，就派生 early traffic 密钥用于解密/丢弃早期记录。
+    if (keys.psk_early_data_requested) {
+        const key_len: usize = switch (keys.cipher_suite) {
+            .aes_256_gcm_sha384, .chacha20_poly1305_sha256 => 32,
+            else => 16,
+        };
+        var ch_hash: [48]u8 = undefined;
+        keys.transcript.final(ch_hash[0..hlen]);
+        expandLabel(kind, early_secret[0..hlen], "c e traffic", ch_hash[0..hlen], keys.early_data_secret[0..hlen]);
+        expandLabel(kind, keys.early_data_secret[0..hlen], "key", &.{}, keys.early_data_key[0..key_len]);
+        @memset(keys.early_data_iv[0..], 0);
+        expandLabel(kind, keys.early_data_secret[0..hlen], "iv", &.{}, &keys.early_data_iv);
+        keys.early_data_key_ready = true;
     }
 }
 
@@ -526,6 +678,16 @@ fn writeServerHelloRecord(keys: *HandshakeKeys, out: []u8) !usize {
         tx_p += 32;
     }
 
+    // pre_shared_key（0x0029）：会话恢复选中 identity 0（ServerHello 最后一个扩展）
+    if (keys.using_psk) {
+        std.mem.writeInt(u16, out[tx_p..][0..2], 0x0029, .big);
+        tx_p += 2;
+        std.mem.writeInt(u16, out[tx_p..][0..2], 2, .big);
+        tx_p += 2;
+        std.mem.writeInt(u16, out[tx_p..][0..2], 0, .big);
+        tx_p += 2;
+    }
+
     const sh_ext_len = tx_p - sh_ext_start;
     std.mem.writeInt(u16, out[sh_ext_len_pos..][0..2], @intCast(sh_ext_len), .big);
 
@@ -568,7 +730,12 @@ fn deriveHandshakeCrypto(keys: *HandshakeKeys) ServerFlightCrypto {
     hashData(kind, &.{}, empty_hash[0..hlen]);
 
     var early_secret: [48]u8 = undefined;
-    hkdfExtract(kind, zeros[0..hlen], zeros[0..hlen], early_secret[0..hlen]);
+    if (keys.using_psk) {
+        // RFC 8446 §7.1：PSK 恢复路径 Early Secret = HKDF-Extract(0, PSK)
+        hkdfExtract(kind, zeros[0..hlen], keys.psk[0..keys.psk_len], early_secret[0..hlen]);
+    } else {
+        hkdfExtract(kind, zeros[0..hlen], zeros[0..hlen], early_secret[0..hlen]);
+    }
     var derived_secret: [48]u8 = undefined;
     expandLabel(kind, early_secret[0..hlen], "derived", empty_hash[0..hlen], derived_secret[0..hlen]);
     var handshake_secret: [48]u8 = undefined;
@@ -712,6 +879,21 @@ fn appendEncryptedExtensions(keys: *HandshakeKeys, enc_plain: []u8) usize {
             enc_plain[ep + 5] = 0x00; // extensions length = 0
             ep += 6;
         },
+    }
+    if (keys.psk_early_data_accepted and ep + 4 <= enc_plain.len) {
+        const old_body: usize = (@as(usize, enc_plain[ee_start + 1]) << 16) |
+            (@as(usize, enc_plain[ee_start + 2]) << 8) | enc_plain[ee_start + 3];
+        const old_ext = std.mem.readInt(u16, enc_plain[ee_start + 4 .. ee_start + 6][0..2], .big);
+        enc_plain[ep] = 0x00;
+        enc_plain[ep + 1] = 0x2a;
+        enc_plain[ep + 2] = 0x00;
+        enc_plain[ep + 3] = 0x00;
+        ep += 4;
+        const new_body = old_body + 4;
+        enc_plain[ee_start + 1] = @intCast((new_body >> 16) & 0xff);
+        enc_plain[ee_start + 2] = @intCast((new_body >> 8) & 0xff);
+        enc_plain[ee_start + 3] = @intCast(new_body & 0xff);
+        std.mem.writeInt(u16, enc_plain[ee_start + 4 .. ee_start + 6][0..2], old_ext + 4, .big);
     }
     keys.transcript.update(enc_plain[ee_start..ep]);
     return ep;
@@ -884,6 +1066,10 @@ fn deriveApplicationCrypto(keys: *HandshakeKeys, flight: *const ServerFlightCryp
     @memcpy(&keys.app_rx_iv, &c_ap_iv);
     keys.app_rx_secret = c_ap_traffic;
     keys.app_tx_secret = s_ap_traffic;
+    @memset(keys.master_secret[0..], 0);
+    @memcpy(keys.master_secret[0..hlen], master_secret[0..hlen]);
+    keys.master_secret_ready = true;
+    crypto.secureZero(u8, &master_secret);
 }
 
 fn updateApplicationTraffic(suite: CipherSuite, secret: *[48]u8, key: *[48]u8, iv: *[12]u8) void {
@@ -946,9 +1132,11 @@ pub fn buildServerHelloResponseWithChain(keys: *HandshakeKeys, creds: *const Cer
     // ============================================================================
     var enc_plain: [MAX_ENCRYPTED_FLIGHT]u8 = undefined;
     var ep: usize = appendEncryptedExtensions(keys, &enc_plain);
-    if (keys.client_auth_required) ep = try tls_client_auth.appendCertificateRequest(keys, &enc_plain, ep);
-    ep = try appendCertificateMessage(keys, creds, entries, &enc_plain, ep);
-    ep = try appendCertificateVerify(keys, creds, &enc_plain, ep, flight.hlen);
+    if (!keys.using_psk) {
+        if (keys.client_auth_required) ep = try tls_client_auth.appendCertificateRequest(keys, &enc_plain, ep);
+        ep = try appendCertificateMessage(keys, creds, entries, &enc_plain, ep);
+        ep = try appendCertificateVerify(keys, creds, &enc_plain, ep, flight.hlen);
+    }
     if (ep + 4 + flight.hlen + 1 > enc_plain.len) return error.HandshakeBufferTooSmall;
     ep = appendServerFinished(keys, &enc_plain, ep, flight.kind, flight.hlen, flight.s_finished_key[0..flight.hlen]);
 
@@ -995,60 +1183,167 @@ pub fn buildServerHelloResponseWithChain(keys: *HandshakeKeys, creds: *const Cer
     return tx_p;
 }
 
-/// 验证客户端 Finished 报文
+/// 验证客户端 Finished 报文（支持 0-RTT 的 EndOfEarlyData 前缀消息）
 pub fn verifyClientFinished(keys: *HandshakeKeys, data: []const u8) !usize {
-    var pos: usize = 0;
-    // 跳过可选的 ChangeCipherSpec (0x14 ...)
-    while (pos + 5 <= data.len and data[pos] == 0x14) {
-        const ccs_len = std.mem.readInt(u16, data[pos + 3 .. pos + 5][0..2], .big);
-        if (pos + 5 + ccs_len > data.len) return error.IncompleteRecord;
-        pos += 5 + ccs_len;
-    }
-    if (data.len < pos + 5) return error.IncompleteRecord;
-    if (data[pos] != 0x17) return error.ExpectedEncryptedRecord;
-
-    const rec_len = std.mem.readInt(u16, data[pos + 3 .. pos + 5][0..2], .big);
-    if (data.len < pos + 5 + rec_len) return error.IncompleteRecord;
-    const aad = data[pos .. pos + 5];
-    const ct = data[pos + 5 .. pos + 5 + rec_len];
-    if (ct.len < 16 + 1) return error.RecordTooShort;
-
-    var plain_buf: [4096]u8 = undefined;
+    const kind = hashKindFor(keys.cipher_suite);
+    const hlen = hashLenOf(kind);
     const hs_key_len: usize = switch (keys.cipher_suite) {
         .aes_256_gcm_sha384, .chacha20_poly1305_sha256 => 32,
         else => 16,
     };
-    const decrypted_slice = try record.decryptRecordWithAad(
-        keys.cipher_suite,
-        keys.handshake_rx_key[0..hs_key_len],
-        &keys.handshake_rx_iv,
-        0,
-        ct,
-        aad,
-        &plain_buf,
-    );
-    const plain_len = decrypted_slice.len;
+    var pos: usize = 0;
+    var rec_seq: u64 = 0;
+    var plain_buf: [4096]u8 = undefined;
+    var transcript = keys.transcript;
+    while (true) {
+        // 跳过可选的 ChangeCipherSpec (0x14 ...)
+        while (pos + 5 <= data.len and data[pos] == 0x14) {
+            const ccs_len = std.mem.readInt(u16, data[pos + 3 .. pos + 5][0..2], .big);
+            if (pos + 5 + ccs_len > data.len) return error.IncompleteRecord;
+            pos += 5 + ccs_len;
+        }
+        if (data.len < pos + 5) return error.IncompleteRecord;
+        if (data[pos] != 0x17) return error.ExpectedEncryptedRecord;
 
-    if (plain_buf[plain_len - 1] != 0x16) return error.InnerTypeNotHandshake;
-    if (plain_buf[0] != 0x14) return error.NotFinishedMsg;
+        const rec_len = std.mem.readInt(u16, data[pos + 3 .. pos + 5][0..2], .big);
+        if (data.len < pos + 5 + rec_len) return error.IncompleteRecord;
+        const aad = data[pos .. pos + 5];
+        const ct = data[pos + 5 .. pos + 5 + rec_len];
+        if (ct.len < 16 + 1) return error.RecordTooShort;
 
-    // Finished 的 verify_data 长度恒等于 Hash.length，长度不符即协议违规
+        const decrypted_slice = try record.decryptRecordWithAad(
+            keys.cipher_suite,
+            keys.handshake_rx_key[0..hs_key_len],
+            &keys.handshake_rx_iv,
+            rec_seq,
+            ct,
+            aad,
+            &plain_buf,
+        );
+        rec_seq += 1;
+        const plain_len = decrypted_slice.len;
+        if (plain_buf[plain_len - 1] != 0x16) return error.InnerTypeNotHandshake;
+
+        // 单条 record 内可连续承载 EndOfEarlyData + Finished，逐消息解析。
+        const msg_end = plain_len - 1;
+        var mp: usize = 0;
+        var saw_finished = false;
+        while (mp + 4 <= msg_end) {
+            const msg_type = plain_buf[mp];
+            const body_len: usize = (@as(usize, plain_buf[mp + 1]) << 16) |
+                (@as(usize, plain_buf[mp + 2]) << 8) | plain_buf[mp + 3];
+            if (mp + 4 + body_len > msg_end) return error.RecordTooShort;
+            if (msg_type == 0x05) { // EndOfEarlyData
+                if (!keys.psk_early_data_accepted or body_len != 0) return error.NotFinishedMsg;
+                transcript.update(plain_buf[mp .. mp + 4]);
+                mp += 4;
+                continue;
+            }
+            if (msg_type != 0x14) return error.NotFinishedMsg;
+            if (body_len != hlen) return error.FinishedLengthMismatch;
+            var expected_cf_verify: [48]u8 = undefined;
+            var th: [48]u8 = undefined;
+            transcript.final(th[0..hlen]);
+            hmacDigest(kind, keys.c_finished_key[0..hlen], th[0..hlen], expected_cf_verify[0..hlen]);
+            // P3-16: 常量时间比较，避免逐字节短路泄漏。
+            if (!constantTimeEql(plain_buf[mp + 4 .. mp + 4 + hlen], expected_cf_verify[0..hlen])) {
+                return error.ClientVerifyDataMismatch;
+            }
+            transcript.update(plain_buf[mp .. mp + 4 + hlen]);
+            mp += 4 + hlen;
+            if (mp != msg_end) return error.NotFinishedMsg;
+            saw_finished = true;
+            break;
+        }
+        if (saw_finished) {
+            keys.transcript = transcript;
+            keys.client_finished_processed = true;
+            // NewSessionTicket 的 resumption_master_secret 需要包含 Client Finished 的 transcript。
+            if (keys.master_secret_ready) {
+                var th: [48]u8 = undefined;
+                keys.transcript.final(th[0..hlen]);
+                expandLabel(kind, keys.master_secret[0..hlen], "res master", th[0..hlen], keys.resumption_master_secret[0..hlen]);
+                keys.resumption_ready = true;
+            }
+            return pos + 5 + rec_len;
+        }
+        pos += 5 + rec_len;
+    }
+}
+
+/// 由 resumption_master_secret + ticket_nonce 派生 PSK（RFC 8446 §4.6.1）。
+pub fn deriveResumptionPsk(keys: *const HandshakeKeys, nonce: []const u8, out: *[48]u8) usize {
     const kind = hashKindFor(keys.cipher_suite);
     const hlen = hashLenOf(kind);
-    if (plain_len < 4 + hlen) return error.RecordTooShort;
-    const fin_body_len = (@as(usize, plain_buf[1]) << 16) | (@as(usize, plain_buf[2]) << 8) | @as(usize, plain_buf[3]);
-    if (fin_body_len != hlen) return error.FinishedLengthMismatch;
+    expandLabel(kind, keys.resumption_master_secret[0..hlen], "resumption", nonce, out[0..hlen]);
+    return hlen;
+}
 
-    var expected_cf_verify: [48]u8 = undefined;
-    hmacDigest(kind, keys.c_finished_key[0..hlen], keys.transcript_after_sf[0..hlen], expected_cf_verify[0..hlen]);
-    // P3-16: 即使 verify_data 由公开 transcript 派生，逐字节短路比较仍会泄漏
-    // "前 N 字节匹配"的时序信息（对在线爆破/侧信道是有用信号），改为常量时间比较。
-    if (!constantTimeEql(plain_buf[4 .. 4 + hlen], expected_cf_verify[0..hlen])) {
-        return error.ClientVerifyDataMismatch;
+/// 构造加密的 NewSessionTicket 后握手记录（应用流量密钥，inner content type=0x16）。
+/// 调用方负责在发送成功后推进 keys.tx_seq。
+pub fn buildNewSessionTicketRecord(
+    keys: *const HandshakeKeys,
+    ticket: []const u8,
+    nonce: []const u8,
+    lifetime_secs: u32,
+    age_add: u32,
+    max_early_data: u32,
+    seq: u64,
+    out: []u8,
+) !usize {
+    if (ticket.len == 0 or ticket.len > 0xffff or nonce.len > 255) return error.InvalidTicketParams;
+    var msg: [512]u8 = undefined;
+    var mp: usize = 0;
+    msg[mp] = 0x04; // NewSessionTicket
+    mp += 4; // reserve handshake length
+    const body_start = mp;
+    std.mem.writeInt(u32, msg[mp..][0..4], lifetime_secs, .big);
+    mp += 4;
+    std.mem.writeInt(u32, msg[mp..][0..4], age_add, .big);
+    mp += 4;
+    msg[mp] = @intCast(nonce.len);
+    mp += 1;
+    @memcpy(msg[mp..][0..nonce.len], nonce);
+    mp += nonce.len;
+    std.mem.writeInt(u16, msg[mp..][0..2], @intCast(ticket.len), .big);
+    mp += 2;
+    @memcpy(msg[mp..][0..ticket.len], ticket);
+    mp += ticket.len;
+    const ext_len: u16 = if (max_early_data > 0) 8 else 0;
+    std.mem.writeInt(u16, msg[mp..][0..2], ext_len, .big);
+    mp += 2;
+    if (max_early_data > 0) {
+        std.mem.writeInt(u16, msg[mp..][0..2], 0x002a, .big);
+        mp += 2;
+        std.mem.writeInt(u16, msg[mp..][0..2], 4, .big);
+        mp += 2;
+        std.mem.writeInt(u32, msg[mp..][0..4], max_early_data, .big);
+        mp += 4;
     }
-
-    keys.client_finished_processed = true;
-    return pos + 5 + rec_len;
+    const body_len = mp - body_start;
+    msg[1] = @intCast((body_len >> 16) & 0xff);
+    msg[2] = @intCast((body_len >> 8) & 0xff);
+    msg[3] = @intCast(body_len & 0xff);
+    if (out.len < 5 + mp + 1 + 16) return error.BufferTooSmall;
+    const ct_len = mp + 1 + 16;
+    out[0] = 0x17;
+    out[1] = 0x03;
+    out[2] = 0x03;
+    std.mem.writeInt(u16, out[3..5][0..2], @intCast(ct_len), .big);
+    var inner: [513]u8 = undefined;
+    @memcpy(inner[0..mp], msg[0..mp]);
+    inner[mp] = 0x16;
+    _ = try record.encryptRecordWithAad(
+        keys.cipher_suite,
+        keys.app_tx_key[0..],
+        &keys.app_tx_iv,
+        seq,
+        inner[0 .. mp + 1],
+        out[0..5],
+        out,
+        5,
+    );
+    return 5 + ct_len;
 }
 
 /// 常量时间比较：长度不等直接返回 false，否则累积全部字节差异后一次性判定。

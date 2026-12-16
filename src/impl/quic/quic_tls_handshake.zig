@@ -16,12 +16,14 @@ const crypto = std.crypto;
 const EcdsaP256 = crypto.sign.ecdsa.EcdsaP256Sha256;
 
 const tls_handshake = @import("../tls/tls_handshake.zig");
+const tls_client_auth = @import("../tls/tls_client_auth.zig");
 const sm = @import("../tls/sm_crypto.zig");
 const secure_random = @import("../../utils/secure_random.zig");
 
 // 导入 zlquic 的 TlsHandshakeProvider 接口定义
 const zlquic = @import("zlquic");
 const tp = zlquic.tls_provider;
+const peer_verify = zlquic.client_peer_verify;
 
 /// QUIC TLS 握手提供者 — 基于 zlcore 的 TLS 1.3 原语实现
 pub const QuicTlsHandshakeProvider = struct {
@@ -30,6 +32,32 @@ pub const QuicTlsHandshakeProvider = struct {
     alpn: tls_handshake.AlpnProtocol = .h3,
     /// 编码后的 TLS CertificateEntry 列表，由 provider 拥有。
     cert_entries: ?[]u8 = null,
+    /// QUIC mTLS 客户端认证配置（启动期设置；对通过 SNI 选中的 provider 生效）。
+    client_auth_required: bool = false,
+    client_ca_buf: [std.fs.max_path_bytes]u8 = undefined,
+    client_ca_len: usize = 0,
+    client_trust: ?*peer_verify.TrustStore = null,
+
+    /// 配置客户端证书认证：required 时预加载 client_ca_file 信任库。
+    pub fn setClientAuth(self: *QuicTlsHandshakeProvider, required: bool, ca_file: []const u8) !void {
+        if (self.client_trust) |t| {
+            t.deinit();
+            self.allocator.destroy(t);
+            self.client_trust = null;
+        }
+        self.client_auth_required = required;
+        const n = @min(ca_file.len, self.client_ca_buf.len);
+        if (n > 0) @memcpy(self.client_ca_buf[0..n], ca_file[0..n]);
+        self.client_ca_len = n;
+        if (required) {
+            if (n == 0) return error.ClientCaRequired;
+            const trust = try self.allocator.create(peer_verify.TrustStore);
+            errdefer self.allocator.destroy(trust);
+            const io = std.Io.Threaded.global_single_threaded.io();
+            trust.* = try peer_verify.loadTrust(io, self.allocator, self.client_ca_buf[0..n]);
+            self.client_trust = trust;
+        }
+    }
 
     pub fn create(allocator: std.mem.Allocator) !*QuicTlsHandshakeProvider {
         const self = try allocator.create(QuicTlsHandshakeProvider);
@@ -94,6 +122,11 @@ pub const QuicTlsHandshakeProvider = struct {
     pub fn destroy(self: *QuicTlsHandshakeProvider) void {
         if (self.creds) |*c| c.deinit();
         if (self.cert_entries) |entries| self.allocator.free(entries);
+        if (self.client_trust) |t| {
+            t.deinit();
+            self.allocator.destroy(t);
+            self.client_trust = null;
+        }
         self.allocator.destroy(self);
     }
 
@@ -520,6 +553,7 @@ pub const QuicTlsHandshakeProvider = struct {
         const state = try allocator.create(HandshakeState);
         errdefer allocator.destroy(state);
         state.* = .{};
+        state.keys.client_auth_required = self_provider.client_auth_required;
         try tls_handshake.processClientHello(&state.keys, ch_data);
         const offered = switch (self_provider.alpn) {
             .h3 => state.keys.client_offers_h3,
@@ -581,6 +615,9 @@ pub const QuicTlsHandshakeProvider = struct {
 
         // fp 由以下 helper 链式推进
         var fp: usize = buildQuicEncryptedExtensions(state, flight_buf, transport_params);
+        if (self_provider.client_auth_required) {
+            fp = try tls_client_auth.appendCertificateRequest(&state.keys, flight_buf, fp);
+        }
         fp = appendQuicCertificateMessage(state, creds, self_provider.cert_entries, flight_buf, fp);
         fp = try appendQuicCertificateVerify(state, creds, flight_buf, fp, hlen);
         fp = appendQuicServerFinished(state, flight_buf, fp, hlen, s_finished_key[0..hlen]);
@@ -608,33 +645,98 @@ pub const QuicTlsHandshakeProvider = struct {
     // Client Finished 验证 + 1-RTT 密钥派生
     // ============================================================================
 
+    /// 校验 mTLS 客户端握手飞行：Certificate → CertificateVerify → Finished。
+    fn verifyClientAuthFlight(
+        self_provider: *QuicTlsHandshakeProvider,
+        hs: *HandshakeState,
+        flight: []const u8,
+        hlen: usize,
+    ) ![]const u8 {
+        if (flight.len < 4 or flight[0] != 0x0b) return error.NotCertificate;
+        const cert_body_len = (@as(usize, flight[1]) << 16) | (@as(usize, flight[2]) << 8) | flight[3];
+        if (4 + cert_body_len > flight.len) return error.InvalidCertificateMessage;
+        const cert_msg = flight[0 .. 4 + cert_body_len];
+        if (cert_msg.len < 5 or cert_msg[4] != 0) return error.UnsupportedCertificateRequestContext;
+        var pos: usize = 4 + cert_body_len;
+
+        if (pos + 4 > flight.len) return error.NotCertificateVerify;
+        if (flight[pos] != 0x0f) return error.NotCertificateVerify;
+        const cv_body_len = (@as(usize, flight[pos + 1]) << 16) | (@as(usize, flight[pos + 2]) << 8) | flight[pos + 3];
+        if (pos + 4 + cv_body_len > flight.len) return error.NotCertificateVerify;
+        const cv_msg = flight[pos .. pos + 4 + cv_body_len];
+        pos += 4 + cv_body_len;
+
+        if (pos + 4 > flight.len) return error.NotFinished;
+        if (flight[pos] != 0x14) return error.NotFinishedMsg;
+        const fin_len = (@as(usize, flight[pos + 1]) << 16) | (@as(usize, flight[pos + 2]) << 8) | flight[pos + 3];
+        if (fin_len != hlen) return error.FinishedBadLength;
+        if (pos + 4 + hlen > flight.len) return error.FinishedTooShort;
+        const fin_msg = flight[pos .. pos + 4 + hlen];
+
+        hs.keys.transcript.update(cert_msg);
+        var digest: [48]u8 = undefined;
+        {
+            var snap = hs.keys.transcript;
+            snap.final(digest[0..hlen]);
+        }
+        const io = std.Io.Threaded.global_single_threaded.io();
+        if (peer_verify.clientLeafIsMlDsa(cert_msg[4..])) {
+            const ca_opt: ?[]const u8 = if (self_provider.client_ca_len > 0) self_provider.client_ca_buf[0..self_provider.client_ca_len] else null;
+            try peer_verify.verifyClient(io, self_provider.allocator, ca_opt, cert_msg[4..], cv_msg[4..], digest[0..hlen], .{ .allow_mldsa = true });
+        } else if (self_provider.client_trust) |trust| {
+            const now = std.Io.Clock.real.now(io);
+            const now_sec: i64 = @intCast(@divTrunc(now.nanoseconds, std.time.ns_per_s));
+            try peer_verify.verifyClientTrusted(trust, cert_msg[4..], cv_msg[4..], digest[0..hlen], now_sec, .{});
+        } else {
+            const ca_opt: ?[]const u8 = if (self_provider.client_ca_len > 0) self_provider.client_ca_buf[0..self_provider.client_ca_len] else null;
+            try peer_verify.verifyClient(io, self_provider.allocator, ca_opt, cert_msg[4..], cv_msg[4..], digest[0..hlen], .{});
+        }
+        hs.keys.transcript.update(cv_msg);
+        var fin_digest: [48]u8 = undefined;
+        {
+            var snap = hs.keys.transcript;
+            snap.final(fin_digest[0..hlen]);
+        }
+        var expected: [48]u8 = undefined;
+        tls_handshake.hmacDigest(hs.hash_kind, hs.c_finished_key[0..hlen], fin_digest[0..hlen], expected[0..hlen]);
+        var diff: u8 = 0;
+        for (fin_msg[4 .. 4 + hlen], expected[0..hlen]) |a, b| diff |= a ^ b;
+        if (diff != 0) return error.ClientVerifyDataMismatch;
+        hs.keys.transcript.update(fin_msg);
+        return fin_msg;
+    }
+
     fn processClientFinished(
         ptr: *anyopaque,
         _: std.mem.Allocator,
         state: *anyopaque,
         finished_data: []const u8,
     ) anyerror!tp.AppSecrets {
-        _ = ptr;
         const hs: *HandshakeState = @ptrCast(@alignCast(state));
+        const self_provider: *QuicTlsHandshakeProvider = @ptrCast(@alignCast(ptr));
 
         // P1-4: Finished verify_data 长度 = Hash.length（SHA-256=32 / SHA-384=48）。
         const hlen = tls_handshake.hashLenOf(hs.hash_kind);
+        if (self_provider.client_auth_required or (finished_data.len > 0 and finished_data[0] == 0x0b)) {
+            if (!self_provider.client_auth_required) return error.UnexpectedClientCertificate;
+            _ = try verifyClientAuthFlight(self_provider, hs, finished_data, hlen);
+        } else {
+            // 解析客户端 Finished（原始握手消息 0x14 + 3-byte len + hlen-byte verify_data）
+            if (finished_data.len < 4 + hlen) return error.FinishedTooShort;
+            if (finished_data[0] != 0x14) return error.NotFinishedMsg;
+            const fin_len = (@as(usize, finished_data[1]) << 16) | (@as(usize, finished_data[2]) << 8) | finished_data[3];
+            if (fin_len != hlen or finished_data.len < 4 + hlen) return error.FinishedBadLength;
 
-        // 解析客户端 Finished（原始握手消息 0x14 + 3-byte len + hlen-byte verify_data）
-        if (finished_data.len < 4 + hlen) return error.FinishedTooShort;
-        if (finished_data[0] != 0x14) return error.NotFinishedMsg;
-        const fin_len = (@as(usize, finished_data[1]) << 16) | (@as(usize, finished_data[2]) << 8) | finished_data[3];
-        if (fin_len != hlen or finished_data.len < 4 + hlen) return error.FinishedBadLength;
-
-        // 验证 verify_data = HMAC(transcript_after_sf, c_finished_key)
-        // P0-1: 常量时间比较——不用 std.mem.eql（首字节失配即短路返回，泄漏时序信息），
-        // 改为逐字节累积差异后一次性判定，与 tls_handshake.zig 的 constantTimeEql 语义一致。
-        var expected_verify: [48]u8 = undefined;
-        tls_handshake.hmacDigest(hs.hash_kind, hs.c_finished_key[0..hlen], hs.transcript_after_sf[0..hlen], expected_verify[0..hlen]);
-        var verify_diff: u8 = 0;
-        for (finished_data[4 .. 4 + hlen], expected_verify[0..hlen]) |a, b| verify_diff |= a ^ b;
-        if (verify_diff != 0) {
-            return error.ClientVerifyDataMismatch;
+            // 验证 verify_data = HMAC(transcript_after_sf, c_finished_key)
+            // P0-1: 常量时间比较——不用 std.mem.eql（首字节失配即短路返回，泄漏时序信息），
+            // 改为逐字节累积差异后一次性判定，与 tls_handshake.zig 的 constantTimeEql 语义一致。
+            var expected_verify: [48]u8 = undefined;
+            tls_handshake.hmacDigest(hs.hash_kind, hs.c_finished_key[0..hlen], hs.transcript_after_sf[0..hlen], expected_verify[0..hlen]);
+            var verify_diff: u8 = 0;
+            for (finished_data[4 .. 4 + hlen], expected_verify[0..hlen]) |a, b| verify_diff |= a ^ b;
+            if (verify_diff != 0) {
+                return error.ClientVerifyDataMismatch;
+            }
         }
 
         // P1-4: 派生 1-RTT 应用流量密钥 (RFC 8446 §7.1 & RFC 9001 §5.1)
