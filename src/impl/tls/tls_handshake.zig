@@ -249,8 +249,8 @@ pub fn processClientHello(keys: *HandshakeKeys, data: []const u8) !void {
     keys.client_offers_h3 = false;
     var ch_data = data;
     if (data.len >= 5 and data[0] == 0x16 and data[1] == 0x03) {
-        const rec_len = std.mem.readInt(u16, data[3..5][0..2], .big);
-        if (data.len >= 5 + rec_len) {
+        const rec_len: usize = std.mem.readInt(u16, data[3..5][0..2], .big);
+        if (rec_len <= data.len - 5) {
             ch_data = data[5 .. 5 + rec_len];
         }
     }

@@ -5,11 +5,11 @@ const std = @import("std");
 /// 只接受单个 host_name 条目；格式非法时返回 null。
 pub fn parseExtension(ext_data: []const u8) ?[]const u8 {
     if (ext_data.len < 5) return null;
-    const list_len = std.mem.readInt(u16, ext_data[0..2], .big);
+    const list_len: usize = std.mem.readInt(u16, ext_data[0..2], .big);
     if (list_len + 2 != ext_data.len) return null;
     if (ext_data[2] != 0) return null;
-    const name_len = std.mem.readInt(u16, ext_data[3..5], .big);
-    if (name_len == 0 or 5 + name_len != ext_data.len) return null;
+    const name_len: usize = std.mem.readInt(u16, ext_data[3..5], .big);
+    if (name_len == 0 or name_len + 5 != ext_data.len) return null;
     return ext_data[5..][0..name_len];
 }
 
@@ -18,8 +18,8 @@ pub fn parseExtension(ext_data: []const u8) ?[]const u8 {
 pub fn extractFromClientHello(data: []const u8) ?[]const u8 {
     var msg = data;
     if (data.len >= 5 and data[0] == 0x16 and data[1] == 0x03) {
-        const rec_len = std.mem.readInt(u16, data[3..5], .big);
-        if (data.len < 5 + rec_len) return null;
+        const rec_len: usize = std.mem.readInt(u16, data[3..5], .big);
+        if (rec_len > data.len - 5) return null;
         msg = data[5 .. 5 + rec_len];
     }
     if (msg.len < 4 + 2 + 32 or msg[0] != 0x01) return null;
@@ -68,4 +68,6 @@ test "tls_sni: parse host_name and reject malformed extensions" {
     try std.testing.expectEqualStrings(host, parseExtension(&ext).?);
     try std.testing.expect(parseExtension(&.{}) == null);
     try std.testing.expect(parseExtension(&[_]u8{ 0, 3, 0, 0, 0 }) == null);
+    try std.testing.expect(parseExtension(&[_]u8{ 0xFF, 0xFF, 0, 0xFF, 0xFF }) == null);
+    try std.testing.expect(parseExtension(&[_]u8{ 0x00, 0x05, 0, 0xFF, 0xFF, 'a', 'b' }) == null);
 }
