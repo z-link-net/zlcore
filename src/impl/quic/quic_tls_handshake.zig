@@ -1398,7 +1398,7 @@ test "quic client/server: NewSessionTicket issued and PSK resumption handshake c
 
     var cache = try SessionCache.create(testing.allocator);
     defer cache.destroy();
-    cache.configureEarlyData(false, 4096);
+    cache.configureEarlyData(true, 4096);
 
     var provider = try QuicTlsHandshakeProvider.create(testing.allocator);
     defer provider.destroy();
@@ -1431,6 +1431,7 @@ test "quic client/server: NewSessionTicket issued and PSK resumption handshake c
     // 第二次握手：ClientHello 携带 PSK，服务端选 PSK 并省略 Certificate。
     var client2 = try QuicClientTls.init(testing.io, testing.allocator, null, false);
     client2.alpn = "h3";
+    client2.enable_early_data = true;
     client2.session_ticket = client1.session_ticket;
     var ch2_buf: [4096]u8 = undefined;
     const ch2_len = try client2.buildClientHello(&ch2_buf, "localhost", &.{});
@@ -1439,13 +1440,19 @@ test "quic client/server: NewSessionTicket issued and PSK resumption handshake c
     defer QuicTlsHandshakeProvider.freeFlight(self_ptr, testing.allocator, &flight2);
     // ServerHello 必须带 pre_shared_key（0x0029 selected_identity=0）。
     try testing.expect(std.mem.indexOf(u8, flight2.server_hello, &.{ 0x00, 0x29, 0x00, 0x02, 0x00, 0x00 }) != null);
+    try testing.expect(flight2.early_data_accepted);
     try client2.processServerHello(flight2.server_hello);
     try testing.expect(client2.using_psk);
     const cf2 = try client2.processHandshakeFlight(flight2.handshake_flight);
+    try testing.expect(client2.early_data_accepted);
     var app2 = try QuicTlsHandshakeProvider.processClientFinished(self_ptr, testing.allocator, flight2.state.?, cf2);
     defer tls_prov.freeSecrets(testing.allocator, &app2);
 
     // 双方派生的握手流量密钥一致（方向相反）。
     try testing.expectEqualSlices(u8, flight2.hs_tx_key[0..16], client2.hs_rx.key[0..16]);
     try testing.expectEqualSlices(u8, flight2.hs_rx_key[0..16], client2.hs_tx.key[0..16]);
+    // 0-RTT：客户端 early tx 与服务器 early rx 一致。
+    try testing.expectEqualSlices(u8, flight2.early_rx_key[0..16], &client2.early_tx.key);
+    try testing.expectEqualSlices(u8, flight2.early_rx_iv[0..12], &client2.early_tx.iv);
+    try testing.expectEqualSlices(u8, flight2.early_rx_hp[0..16], &client2.early_tx.hp);
 }
