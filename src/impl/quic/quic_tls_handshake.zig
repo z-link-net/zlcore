@@ -1391,3 +1391,61 @@ test "quic session cache: ticket single-use, early data config and replay reject
     try std.testing.expect(SessionCache.lookupPsk(cache, id[0..31]) == null);
     try std.testing.expect(!SessionCache.acceptPsk(cache, id[0..31]));
 }
+
+test "quic client/server: NewSessionTicket issued and PSK resumption handshake completes" {
+    const testing = std.testing;
+    const QuicClientTls = zlquic.client_tls.QuicClientTls;
+
+    var cache = try SessionCache.create(testing.allocator);
+    defer cache.destroy();
+    cache.configureEarlyData(false, 4096);
+
+    var provider = try QuicTlsHandshakeProvider.create(testing.allocator);
+    defer provider.destroy();
+    provider.attachSessionCache(cache);
+    const self_ptr: *anyopaque = @ptrCast(provider);
+    const tls_prov = provider.provider();
+
+    // 首次完整握手：签发 NewSessionTicket。
+    var client1 = try QuicClientTls.init(testing.io, testing.allocator, null, false);
+    client1.alpn = "h3";
+    var ch1_buf: [4096]u8 = undefined;
+    const ch1_len = try client1.buildClientHello(&ch1_buf, "localhost", &.{});
+    try testing.expect(!client1.offered_psk_valid);
+    var flight1 = try QuicTlsHandshakeProvider.processClientHello(self_ptr, testing.allocator, ch1_buf[0..ch1_len], &.{});
+    defer QuicTlsHandshakeProvider.freeFlight(self_ptr, testing.allocator, &flight1);
+    try client1.processServerHello(flight1.server_hello);
+    try testing.expect(!client1.using_psk);
+    const cf1 = try client1.processHandshakeFlight(flight1.handshake_flight);
+    var app1 = try QuicTlsHandshakeProvider.processClientFinished(self_ptr, testing.allocator, flight1.state.?, cf1);
+    defer tls_prov.freeSecrets(testing.allocator, &app1);
+    try testing.expect(app1.new_session_ticket.len > 0);
+    var ticket_buf: [2048]u8 = undefined;
+    const ticket_len = app1.new_session_ticket.len;
+    try testing.expect(ticket_len <= ticket_buf.len);
+    @memcpy(ticket_buf[0..ticket_len], app1.new_session_ticket);
+
+    try client1.processPostHandshakeCrypto(ticket_buf[0..ticket_len]);
+    try testing.expect(client1.hasUsableTicket());
+
+    // 第二次握手：ClientHello 携带 PSK，服务端选 PSK 并省略 Certificate。
+    var client2 = try QuicClientTls.init(testing.io, testing.allocator, null, false);
+    client2.alpn = "h3";
+    client2.session_ticket = client1.session_ticket;
+    var ch2_buf: [4096]u8 = undefined;
+    const ch2_len = try client2.buildClientHello(&ch2_buf, "localhost", &.{});
+    try testing.expect(client2.offered_psk_valid);
+    var flight2 = try QuicTlsHandshakeProvider.processClientHello(self_ptr, testing.allocator, ch2_buf[0..ch2_len], &.{});
+    defer QuicTlsHandshakeProvider.freeFlight(self_ptr, testing.allocator, &flight2);
+    // ServerHello 必须带 pre_shared_key（0x0029 selected_identity=0）。
+    try testing.expect(std.mem.indexOf(u8, flight2.server_hello, &.{ 0x00, 0x29, 0x00, 0x02, 0x00, 0x00 }) != null);
+    try client2.processServerHello(flight2.server_hello);
+    try testing.expect(client2.using_psk);
+    const cf2 = try client2.processHandshakeFlight(flight2.handshake_flight);
+    var app2 = try QuicTlsHandshakeProvider.processClientFinished(self_ptr, testing.allocator, flight2.state.?, cf2);
+    defer tls_prov.freeSecrets(testing.allocator, &app2);
+
+    // 双方派生的握手流量密钥一致（方向相反）。
+    try testing.expectEqualSlices(u8, flight2.hs_tx_key[0..16], client2.hs_rx.key[0..16]);
+    try testing.expectEqualSlices(u8, flight2.hs_rx_key[0..16], client2.hs_tx.key[0..16]);
+}
