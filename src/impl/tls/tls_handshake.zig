@@ -330,6 +330,9 @@ pub fn processClientHello(keys: *HandshakeKeys, data: []const u8) !void {
         }
     }
 
+    if (allZeros(&keys.client_x25519_pubkey)) return error.InvalidClientPublicKey;
+    if (keys.is_pqc_hybrid and allZeros(&keys.client_mlkem_pubkey)) return error.InvalidClientPublicKey;
+
     // 服务端 ECDHE 密钥对生成 (X25519)
     var server_seed: [32]u8 = undefined;
     try secure_random.getRandomBytes(&server_seed);
@@ -338,27 +341,24 @@ pub fn processClientHello(keys: *HandshakeKeys, data: []const u8) !void {
     keys.server_x25519_public = server_kp.public_key;
 
     // 计算 shared_secret
-    if (!allZeros(&keys.client_x25519_pubkey)) {
-        const x25519_ss = crypto.dh.X25519.scalarmult(server_kp.secret_key, keys.client_x25519_pubkey) catch return error.InvalidClientPublicKey;
-        if (keys.is_pqc_hybrid and !allZeros(&keys.client_mlkem_pubkey)) {
-            var kem_seed: [32]u8 = undefined;
-            try secure_random.getRandomBytes(&kem_seed);
-            const kem_res = try sm.MlKem768.encapsDeterministic(&keys.client_mlkem_pubkey, kem_seed);
-            keys.server_mlkem_ciphertext = kem_res.ciphertext;
-            keys.mlkem_shared_secret = kem_res.shared_secret;
+    const x25519_ss = crypto.dh.X25519.scalarmult(server_kp.secret_key, keys.client_x25519_pubkey) catch return error.InvalidClientPublicKey;
+    if (keys.is_pqc_hybrid) {
+        var kem_seed: [32]u8 = undefined;
+        try secure_random.getRandomBytes(&kem_seed);
+        const kem_res = try sm.MlKem768.encapsDeterministic(&keys.client_mlkem_pubkey, kem_seed);
+        keys.server_mlkem_ciphertext = kem_res.ciphertext;
+        keys.mlkem_shared_secret = kem_res.shared_secret;
 
-            // RFC 10024 §4.3：X25519MLKEM768 共享密钥 = mlkem_ss || x25519_ss（64B），
-            // 直接作为 HKDF-Extract 的 IKM，不能再做 SHA-256，否则与 OpenSSL/Go 不互通。
-            @memcpy(keys.shared_secret[0..32], &keys.mlkem_shared_secret);
-            @memcpy(keys.shared_secret[32..64], &x25519_ss);
-            keys.shared_secret_len = 64;
-        } else {
-            @memcpy(keys.shared_secret[0..32], &x25519_ss);
-            keys.shared_secret_len = 32;
-        }
+        // RFC 10024 §4.3：X25519MLKEM768 共享密钥 = mlkem_ss || x25519_ss（64B），
+        // 直接作为 HKDF-Extract 的 IKM，不能再做 SHA-256，否则与 OpenSSL/Go 不互通。
+        @memcpy(keys.shared_secret[0..32], &keys.mlkem_shared_secret);
+        @memcpy(keys.shared_secret[32..64], &x25519_ss);
+        keys.shared_secret_len = 64;
+    } else {
+        @memcpy(keys.shared_secret[0..32], &x25519_ss);
+        keys.shared_secret_len = 32;
     }
-    // psk_dhe_ke 必须同时具备 ECDHE 共享密钥，否则放弃 PSK 回落完整握手。
-    if (keys.using_psk and keys.shared_secret_len == 0) keys.using_psk = false;
+    if (keys.shared_secret_len == 0) return error.InvalidClientPublicKey;
 }
 
 /// 提取 PSK 相关扩展：pre_shared_key(41)、psk_key_exchange_modes(45)、early_data(42)。
@@ -1453,6 +1453,60 @@ test "tls_handshake: tls 1.3 process client hello and build server hello respons
     try testing.expect(!allZeros(&keys.handshake_tx_key));
     try testing.expect(!allZeros(&keys.app_tx_key));
     try testing.expect(!allZeros(&keys.app_rx_key));
+}
+
+test "tls_handshake: reject missing and all-zero key_share" {
+    const testing = std.testing;
+    var ch = [_]u8{0} ** 128;
+    var pos: usize = 0;
+    ch[pos] = 0x01;
+    pos += 4;
+    ch[pos] = 0x03;
+    ch[pos + 1] = 0x03;
+    pos += 2;
+    @memset(ch[pos .. pos + 32], 0x42);
+    pos += 32;
+    ch[pos] = 0;
+    pos += 1;
+    std.mem.writeInt(u16, ch[pos..][0..2], 2, .big);
+    pos += 2;
+    std.mem.writeInt(u16, ch[pos..][0..2], 0x1301, .big);
+    pos += 2;
+    ch[pos] = 1;
+    pos += 1;
+    ch[pos] = 0;
+    pos += 1;
+    const ext_len_pos = pos;
+    std.mem.writeInt(u16, ch[pos..][0..2], 0, .big);
+    pos += 2;
+    var body_len = pos - 4;
+    ch[1] = @intCast((body_len >> 16) & 0xFF);
+    ch[2] = @intCast((body_len >> 8) & 0xFF);
+    ch[3] = @intCast(body_len & 0xFF);
+
+    var keys: HandshakeKeys = .{};
+    try testing.expectError(error.InvalidClientPublicKey, processClientHello(&keys, ch[0..pos]));
+
+    pos = ext_len_pos;
+    std.mem.writeInt(u16, ch[pos..][0..2], 4 + 2 + 2 + 2 + 32, .big);
+    pos += 2;
+    std.mem.writeInt(u16, ch[pos..][0..2], 0x0033, .big);
+    pos += 2;
+    std.mem.writeInt(u16, ch[pos..][0..2], 2 + 2 + 32, .big);
+    pos += 2;
+    std.mem.writeInt(u16, ch[pos..][0..2], 2 + 2 + 32, .big);
+    pos += 2;
+    std.mem.writeInt(u16, ch[pos..][0..2], 0x001d, .big);
+    pos += 2;
+    std.mem.writeInt(u16, ch[pos..][0..2], 32, .big);
+    pos += 2;
+    pos += 32;
+    body_len = pos - 4;
+    ch[1] = @intCast((body_len >> 16) & 0xFF);
+    ch[2] = @intCast((body_len >> 8) & 0xFF);
+    ch[3] = @intCast(body_len & 0xFF);
+    var keys2: HandshakeKeys = .{};
+    try testing.expectError(error.InvalidClientPublicKey, processClientHello(&keys2, ch[0..pos]));
 }
 
 test "tls_handshake: TLS 1.3 ALPN negotiation h2 and http/1.1" { // 构造带 ALPN 扩展 (h2 + http/1.1) 的 ClientHello
