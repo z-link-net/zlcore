@@ -413,17 +413,35 @@ pub fn accept(listener_id: u64) !u64 {
     return HandleCodec.encodePosixFd(conn_fd);
 }
 
-/// WAF：返回 TCP 连接对端 IPv4。仅 AF_INET 有效；IPv6/未知/非 fd → null。
+/// WAF：返回 TCP 连接对端 IPv4/IPv6。AF_INET 填 ip4；AF_INET6 中 IPv4-mapped
+/// 归一为 IPv4，原生 IPv6 填 ip6 并标记 family=AF_INET6。未知/非 fd → null。
 /// 每连接至多在 accept 后调用一次（非数据面热路径）：惰性 getpeername，无缓存/无生命周期负担。
 pub fn peerAddr(conn_id: u64) ?socket_traits.PeerAddr {
     const fd: std.posix.socket_t = HandleCodec.decodePosixFd(conn_id) orelse return null;
-    var sa: std.posix.sockaddr = undefined;
-    var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr);
-    std.posix.getpeername(fd, &sa, &len) catch return null;
-    if (sa.family != std.posix.AF.INET) return null; // 一期仅 IPv4
-    // sockaddr(family u16 + data[14]=16B) 与 sockaddr.in(16B) 位布局一致
-    const in: std.posix.sockaddr.in = @bitCast(sa);
-    return .{ .ip4 = in.addr, .port = in.port, .family = sa.family, .generation = 0 };
+    // 监听 socket 为 IPv6 双栈（IPV6_V6ONLY=0），IPv4 客户端以 ::ffff:a.b.c.d 形式出现；
+    // 必须用 storage 尺寸接收地址，否则 IPv6 sockaddr 会被截断。
+    var raw: [@sizeOf(std.posix.sockaddr.storage)]u8 align(@alignOf(std.posix.sockaddr.storage)) = undefined;
+    var len: std.posix.socklen_t = @intCast(raw.len);
+    std.posix.getpeername(fd, @ptrCast(&raw), &len) catch return null;
+    const family = std.mem.readInt(u16, raw[0..2], @import("builtin").cpu.arch.endian());
+    if (family == std.posix.AF.INET) {
+        var in: std.posix.sockaddr.in = undefined;
+        @memcpy(std.mem.asBytes(&in), raw[0..@sizeOf(std.posix.sockaddr.in)]);
+        return .{ .ip4 = in.addr, .port = in.port, .family = family, .generation = 0 };
+    }
+    if (family == std.posix.AF.INET6) {
+        var in6: std.posix.sockaddr.in6 = undefined;
+        @memcpy(std.mem.asBytes(&in6), raw[0..@sizeOf(std.posix.sockaddr.in6)]);
+        // IPv4-mapped（::ffff:a.b.c.d）归一为 IPv4；原生 IPv6 保留 16 字节地址。
+        const is_mapped = std.mem.allEqual(u8, in6.addr[0..10], 0) and in6.addr[10] == 0xff and in6.addr[11] == 0xff;
+        if (is_mapped) {
+            const ip_bytes: [4]u8 = in6.addr[12..16].*;
+            const ip4 = std.mem.readInt(u32, &ip_bytes, @import("builtin").cpu.arch.endian());
+            return .{ .ip4 = ip4, .port = in6.port, .family = std.posix.AF.INET, .generation = 0 };
+        }
+        return .{ .ip6 = in6.addr, .port = in6.port, .family = std.posix.AF.INET6, .generation = 0 };
+    }
+    return null;
 }
 
 pub fn acceptOn(listener_id: u64, worker_id: u16) !u64 {
@@ -1015,11 +1033,13 @@ pub fn reapOn(worker_id: u16) ?SocketEvent {
     }
 
     const typ: zabi.EventType = blk: {
-        if (ev.events & std.os.linux.EPOLL.ERR != 0 or ev.events & std.os.linux.EPOLL.HUP != 0) {
-            break :blk .err;
-        }
+        // 可读优先于 HUP/ERR：AF_UNIX 对端发送数据后立即关闭时内核会同时置
+        // EPOLLIN|EPOLLHUP，若先判 HUP 会丢弃已到达缓冲区的响应（随后再按 EOF 收敛）。
         if (ev.events & std.os.linux.EPOLL.IN != 0) {
             break :blk .recv_ready;
+        }
+        if (ev.events & std.os.linux.EPOLL.ERR != 0 or ev.events & std.os.linux.EPOLL.HUP != 0) {
+            break :blk .err;
         }
         if (ev.events & std.os.linux.EPOLL.RDHUP != 0) {
             break :blk .closed;
