@@ -28,7 +28,7 @@
 | 步骤 | 根模块 | 覆盖面 |
 |------|--------|--------|
 | 主测试 | `src/lib.zig`（专用测试编译单元，`enable_tls_test_stub=true`） | traits 契约断言、posix/zlstack 后端单测（`socket_test.zig`）、TLS/国密单测（`tls_test.zig`）、default 实现单测、ABI layout 测试 |
-| 后端契约测试 | `src/zlstack_backend_tests.zig` | 传输契约测试（本地 fake provider + SHM fixture），posix 与 zlstack 双后端下都发现这些用例 |
+| 后端契约测试 | `src/zlstack_backend_test.zig` | 传输契约测试（本地 fake provider + SHM fixture），posix 与 zlstack 双后端下都发现这些用例 |
 
 ```bash
 zig build test                          # 全量（双后端分别统计，以 --summary all 输出为准）
@@ -69,4 +69,4 @@ zig build test -Dbackend=zlstack        # zlstack 后端视角
 | `ZLSTACK_IPC_PATH` | `/var/run/zlstack.sock` | zlstack 控制面 UDS 路径；空串视为未设置，回退默认值（`backends/zlstack/ipc_client.zig` 的 `ipcSocketPath()`） |
 
 ---
-> 编写依据：`build.zig`、`scripts/ci_gate.sh`、`src/zlstack_backend_tests.zig` 及各 `_test.zig` 源码核查 · 更新时间：2026-10-30
+> 编写依据：`build.zig`、`scripts/ci_gate.sh`、`src/zlstack_backend_test.zig` 及各 `_test.zig` 源码核查 · 更新时间：2026-10-30

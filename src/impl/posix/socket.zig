@@ -1080,8 +1080,13 @@ pub inline fn maxSendPayload() usize {
     return std.math.maxInt(usize);
 }
 
-// 批量发送多个请求（io_uring 跨 fd 合批；不可用时回退逐 fd）
-pub const sendBatchMulti = @import("send_batch.zig").sendBatchMulti;
+const send_batch = @import("send_batch.zig");
+
+/// 批量发送多个请求（io_uring 跨 fd 合批；不可用时回退逐 fd）。
+/// 薄转发而非重导出：保持 SocketApi 契约要求的 sendBatchMulti 声明。
+pub fn sendBatchMulti(reqs: []const SendRequest) !usize {
+    return send_batch.sendBatchMulti(reqs);
+}
 
 /// 明文 TCP 零拷贝发送文件体：从已验证的 file_fd 直接 sendfile 到连接 fd。
 pub fn sendFile(conn_id: u64, file_fd: i32, offset: *u64, count: usize) !usize {

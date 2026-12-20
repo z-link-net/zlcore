@@ -45,7 +45,7 @@ src/
 ├── backends/zlstack/       # 16 个子模块（详见 09 页模块地图）
 ├── protocols/udp.zig       # UDP 门面（详见 11 页）
 ├── utils/                  # 12 个工具模块（详见 12 页）
-└── zlstack_backend_tests.zig # 传输契约测试根（fake provider + SHM fixture）
+└── zlstack_backend_test.zig # 传输契约测试根（fake provider + SHM fixture）
 ```
 
 ## 依赖拓扑

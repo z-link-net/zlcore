@@ -91,4 +91,3 @@ pub fn sys_getsockopt(fd: i32, level: i32, optname: u32, optval: []u8, optlen: *
     const err = std.os.linux.errno(rc);
     if (err != .SUCCESS) return error.SystemResources;
 }
-

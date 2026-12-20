@@ -292,7 +292,7 @@ pub fn flushPendingTxNotify() void {
 }
 
 // 本文件默认不在编译图内（需 -Denable_deprecated_direct=true）。下面的用例只碰
-// 纯函数 classify*，由 src/zlstack_backend_tests.zig 显式引入后才参与编译，
+// 纯函数 classify*，由 src/zlstack_backend_test.zig 显式引入后才参与编译，
 // 不依赖任何 zl_* C 符号，也不改变默认构建图。
 const testing = std.testing;
 
