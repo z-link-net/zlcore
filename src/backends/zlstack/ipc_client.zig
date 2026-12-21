@@ -212,7 +212,7 @@ fn registerAppOnFdIn(zlctx: *ZlstackContext, fd: i32, pid: i32, worker_count: u3
         // 事件（Accept/Close）。daemon 协商器会将 capacity 向上对齐到 2 的幂且
         // 不超过 131072；旧版 daemon（仅支持 v1）会忽略此字段并回退到 32768。
         .min_ring_capacity = 131072,
-        .requested_abi_version = 2,
+        .requested_abi_version = zabi.ipc.ABI_VERSION_REQUEST_PEER_PASSTHROUGH_V2,
     };
     return issueIpcCommandWithDeadlineIn(zlctx, fd, RegisterAppResp, .register_app, req, &zlctx.ipc_ctx.app_rx_eventfd, &zlctx.ipc_ctx.app_tx_eventfd, deadline_ms);
 }
@@ -287,11 +287,6 @@ fn closeIpcConnectionWithCauseIn(zlctx: *ZlstackContext, cause: CloseCause) void
     // 命令所有者在自己的 defer 中丢弃待处理响应。
     // 在此访问该线程栈会与其完成过程竞争。
     _ = shm.shmDrainLocalMagazine();
-    if (zlctx.shm_ctx.udp_ownership_mapping) |*mapping| {
-        mapping.deinit();
-        zlctx.shm_ctx.udp_ownership_mapping = null;
-        zlctx.shm_ctx.udp_ownership_table = null;
-    }
 }
 
 fn closeIpcConnectionWithCause(cause: CloseCause) void {
@@ -367,11 +362,6 @@ pub const RegisteredPoolMapping = struct {
     memory: []align(std.heap.page_size_min) u8,
     regions: zabi.shm_pool.ShmPool.PoolRegionOffsets,
 };
-
-pub fn requireUdpOwnershipCapabilities(capabilities: u64) !void {
-    const required = zabi.ipc.NEG_CAP_UDP_OWNERSHIP_PREPARE | zabi.ipc.NEG_CAP_UDP_OWNERSHIP_ACTIVATE;
-    if ((capabilities & required) != required) return error.UnsupportedUdpOwnershipProtocol;
-}
 
 // 映射与校验完成前不发布全局指针；失败由本函数撤销映射和 fd，
 // 上层 initRuntime 的回滚负责关闭 UDS，使 daemon 能撤销本次注册。
@@ -515,10 +505,6 @@ pub fn initRuntimeWithRegistrationDeadlineIn(zlctx: *ZlstackContext, deadline_ms
         return error.RegisterAppFailed;
     }
 
-    // 所有组件都使用所有权协议。在映射或发布任何共享池指针之前，
-    // 拒绝尚未完成的协商。
-    try requireUdpOwnershipCapabilities(resp.negotiated_capabilities);
-
     worker_epoll.registerAppRxEventfdInWorkerEpollsIn(zlctx.worker_ctx);
 
     const mapped = try mapRegisteredPool(resp);
@@ -549,27 +535,7 @@ pub fn initRuntimeWithRegistrationDeadlineIn(zlctx: *ZlstackContext, deadline_ms
 
     zlctx.ipc_ctx.dns_config_supported.store(resp.negotiated_capabilities & zabi.ipc.NEG_CAP_DNS_CONFIG != 0, .release);
     zlctx.ipc_ctx.udp_auto_supported.store(resp.negotiated_capabilities & zabi.ipc.NEG_CAP_UDP_AUTO != 0, .release);
-    const ownership_caps = zabi.ipc.NEG_CAP_UDP_OWNERSHIP_PREPARE | zabi.ipc.NEG_CAP_UDP_OWNERSHIP_ACTIVATE;
-    const ownership_supported = (resp.negotiated_capabilities & ownership_caps) == ownership_caps;
-    zlctx.ipc_ctx.udp_ownership_prepare_supported.store(ownership_supported, .release);
-
-    if (ownership_supported) {
-        const mapping = prepareUdpOwnershipInternalIn(zlctx) catch |err| {
-            std.log.warn("prepareUdpOwnership failed during init: {any}", .{err});
-            rollbackPreReadyInitIn(zlctx);
-            return err;
-        };
-        zlctx.shm_ctx.udp_ownership_mapping = mapping;
-        zlctx.shm_ctx.udp_ownership_table = mapping.table;
-        activateUdpOwnershipInternalIn(zlctx, mapping.table.header.pool_incarnation) catch |err| {
-            std.log.warn("activateUdpOwnership failed during init: {any}", .{err});
-            if (zlctx.shm_ctx.udp_ownership_mapping) |*m| m.deinit();
-            zlctx.shm_ctx.udp_ownership_mapping = null;
-            zlctx.shm_ctx.udp_ownership_table = null;
-            rollbackPreReadyInitIn(zlctx);
-            return err;
-        };
-    }
+    zlctx.ipc_ctx.peer_passthrough_supported.store(resp.negotiated_capabilities & zabi.ipc.NEG_CAP_PEER_PASSTHROUGH_V2 != 0, .release);
     zlctx.shm_ctx.registered_pool_memory = mapped.memory;
     zlctx.runtime_ctx.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
     // Task 5.1: 记录协商后的控制环 ABI 信息，便于运维诊断容量是否匹配预期
@@ -737,8 +703,23 @@ pub fn waitForIpcResponseOnConn(c: *ipc.IpcConnection, pending: *PendingCommand)
 pub fn decodeCommandResponse(comptime Resp: type, msg_type: IpcMsgType, record: *ipc.IpcRecord, rx_fd_out: ?*i32, tx_fd_out: ?*i32) !Resp {
     if (rx_fd_out) |out| out.* = -1;
     if (tx_fd_out) |out| out.* = -1;
-    if (record.payload_len != @sizeOf(Resp)) return error.InvalidResponse;
-    const response: *align(1) const Resp = @ptrCast(record.payload[0..@sizeOf(Resp)].ptr);
+    var legacy_storage: Resp = undefined;
+    var response_storage: Resp = undefined;
+    const is_legacy = record.payload_len != @sizeOf(Resp);
+    if (is_legacy) {
+        const accepted = if (comptime Resp == zabi.ipc.AcceptConnResp)
+            (record.payload_len == zabi.ipc.ACCEPT_CONN_RESP_LEGACY_SIZE)
+        else if (comptime Resp == zabi.ipc.AcceptBatchResp)
+            (record.payload_len == zabi.ipc.ACCEPT_BATCH_RESP_LEGACY_SIZE)
+        else
+            false;
+        if (!accepted) return error.InvalidResponse;
+        legacy_storage = std.mem.zeroes(Resp);
+        @memcpy(std.mem.asBytes(&legacy_storage)[0..record.payload_len], record.payload[0..record.payload_len]);
+    } else {
+        response_storage = @as(*align(1) const Resp, @ptrCast(record.payload[0..@sizeOf(Resp)].ptr)).*;
+    }
+    const response: *const Resp = if (is_legacy) &legacy_storage else &response_storage;
     if (msg_type == .register_app) {
         if (comptime Resp != RegisterAppResp) return error.InvalidResponse;
         // 旧版注册可以合法地使用每连接 eventfd。
@@ -1328,13 +1309,6 @@ pub fn testCacheBoundListener(listener_id: u64, ops: anytype) !u64 {
 const ipc_client_ext = @import("ipc_client_ext.zig");
 pub const getDnsConfig = ipc_client_ext.getDnsConfig;
 pub const getDnsConfigIn = ipc_client_ext.getDnsConfigIn;
-pub const prepareUdpOwnershipInternal = ipc_client_ext.prepareUdpOwnershipInternal;
-pub const prepareUdpOwnershipInternalIn = ipc_client_ext.prepareUdpOwnershipInternalIn;
-pub const prepareUdpOwnership = ipc_client_ext.prepareUdpOwnership;
-pub const activateUdpOwnershipInternal = ipc_client_ext.activateUdpOwnershipInternal;
-pub const activateUdpOwnershipInternalIn = ipc_client_ext.activateUdpOwnershipInternalIn;
-pub const activateUdpOwnership = ipc_client_ext.activateUdpOwnership;
-pub const decodePreparedUdpOwnership = ipc_client_ext.decodePreparedUdpOwnership;
 pub const supportsUdpAuto = ipc_client_ext.supportsUdpAuto;
 pub const supportsUdpAutoIn = ipc_client_ext.supportsUdpAutoIn;
 

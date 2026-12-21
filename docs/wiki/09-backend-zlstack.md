@@ -86,7 +86,7 @@ pub fn releaseZcBuffer(handle: *anyopaque) void;   // 归还环形游标——�
 
 | 模块 | 职责 |
 |------|------|
-| `socket.zig` | 门面：聚合各子模块导出，契约断言；`peerAddr` 一期恒 `null` |
+| `socket.zig` | 门面：聚合各子模块导出，契约断言；`peerAddr` 返回 accept 缓存的 IPv4/IPv6 + generation（协商 `NEG_CAP_PEER_PASSTHROUGH_V2` 时），旧 daemon 返回 `null` |
 | `runtime.zig` | 连接生命周期状态机（§5） |
 | `ipc.zig` / `ipc_client.zig` / `ipc_client_conn.zig` | UDS 控制面三件套 |
 | `shm.zig` | SHM 池映射与环形区访问、need_wakeup、worker 线程绑定 |

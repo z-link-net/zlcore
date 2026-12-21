@@ -142,6 +142,9 @@ pub fn acceptOnIn(zlctx: *ZlstackContext, listener_id: u64, _worker_id: u16) !u6
     c.mutex = .{};
     c.ipc_owned = true;
     c.owner_worker_id = conn_owner;
+    if (zlctx.ipc_ctx.peer_passthrough_supported.load(.acquire)) {
+        c.setPeerFromAbi(resp.peer_family, resp.peer_ip4, resp.peer_port, resp.peer_ip6, resp.generation);
+    }
 
     if (rx_fd < 0 or tx_fd < 0) {
         std.log.warn("ZLCORE accept: missing eventfds for conn_id={} rx_fd={} tx_fd={}", .{ resp.conn_id, rx_fd, tx_fd });
@@ -212,7 +215,9 @@ pub inline fn peekPendingAcceptListenerId() ?u64 {
 /// 路径共用）。所有失败路径统一以 enqueuePendingClose 补偿：daemon 侧连接
 /// 已弹出且不会有人再本地承载，不投递 close 就会成为无人清理的孤儿连接。
 /// 返回安装是否成功；调用方只把成功的 conn_id 压实写入 out_conns 并计入返回值。
-inline fn installShmAcceptedConnIn(zlctx: *ZlstackContext, conn_id: u64, queue_id: u16) bool {
+inline fn installShmAcceptedConnIn(zlctx: *ZlstackContext, entry: zabi.shm_control.AppAcceptEntry) bool {
+    const conn_id = entry.conn_id;
+    const queue_id = entry.queue_id;
     var mixed = zlctx.runtime_ctx.conn_owner_counter.fetchAdd(1, .monotonic) ^ 0x9E3779B97F4A7C15;
     mixed ^= mixed >> 17;
     mixed ^= mixed >> 31;
@@ -232,6 +237,14 @@ inline fn installShmAcceptedConnIn(zlctx: *ZlstackContext, conn_id: u64, queue_i
     c.ipc_owned = true;
     c.owner_worker_id = conn_owner;
     c.queue_id = @intCast(queue_id);
+    if (zlctx.ipc_ctx.peer_passthrough_supported.load(.acquire)) {
+        switch (entry.remote_addr.family) {
+            .inet => if (entry.remote_addr.addr.v4 != 0)
+                c.setPeerFromAbi(2, entry.remote_addr.addr.v4, entry.remote_addr.port, [_]u8{0} ** 16, entry.peerGeneration()),
+            .inet6 => c.setPeerFromAbi(10, 0, entry.remote_addr.port, entry.remote_addr.addr.v6, entry.peerGeneration()),
+            else => {},
+        }
+    }
     conn.putConnCachedIn(zlctx.conn_ctx, conn_id, c) catch {
         conn.releaseConnIn(zlctx.conn_ctx, c);
         // 此前只 releaseConn：本地不再持有该连接，daemon 侧连接成为无主孤儿。
@@ -289,7 +302,7 @@ fn acceptBatchImplIn(zlctx: *ZlstackContext, listener_id: u64, max_count: usize,
             for (entries[0..popped]) |e| {
                 // 只有安装成功才写入 out_conns：失败槽位已被补偿 close，
                 // 绝不进入返回值（此前返回 popped 会把失败连接上报为成功）。
-                if (installShmAcceptedConnIn(zlctx, e.conn_id, e.queue_id)) {
+                if (installShmAcceptedConnIn(zlctx, e)) {
                     out_conns[installed] = e.conn_id;
                     installed += 1;
                 }
@@ -312,8 +325,14 @@ fn acceptBatchImplIn(zlctx: *ZlstackContext, listener_id: u64, max_count: usize,
         return err;
     };
     defer record.closeFds();
-    if (record.payload_len != @sizeOf(AcceptBatchResp)) return error.InvalidResponse;
-    const resp: *align(1) const AcceptBatchResp = @ptrCast(record.payload[0..@sizeOf(AcceptBatchResp)].ptr);
+    var resp_storage: AcceptBatchResp = undefined;
+    if (record.payload_len == @sizeOf(AcceptBatchResp)) {
+        resp_storage = @as(*align(1) const AcceptBatchResp, @ptrCast(record.payload[0..@sizeOf(AcceptBatchResp)].ptr)).*;
+    } else if (record.payload_len == zabi.ipc.ACCEPT_BATCH_RESP_LEGACY_SIZE) {
+        resp_storage = std.mem.zeroes(AcceptBatchResp);
+        @memcpy(std.mem.asBytes(&resp_storage)[0..record.payload_len], record.payload[0..record.payload_len]);
+    } else return error.InvalidResponse;
+    const resp: *const AcceptBatchResp = &resp_storage;
     if (resp.status != 0) return parent.mapIpcError(resp.status);
     const count: usize = @min(@as(usize, resp.count), @min(want, zabi.ipc.ACCEPT_BATCH_MAX));
     const is_shared_channel = (record.fd_count == 0 and zlctx.ipc_ctx.app_rx_eventfd >= 0);
@@ -374,6 +393,10 @@ fn acceptBatchImplIn(zlctx: *ZlstackContext, listener_id: u64, max_count: usize,
         c.ipc_owned = true;
         c.owner_worker_id = conn_owner;
         c.queue_id = resp.queue_ids[i];
+        if (zlctx.ipc_ctx.peer_passthrough_supported.load(.acquire)) {
+            const family: u16 = if (resp.peer_ip4[i] != 0) 2 else if (std.mem.eql(u8, &[_]u8{0} ** 16, &resp.peer_ip6[i])) 0 else 10;
+            c.setPeerFromAbi(family, resp.peer_ip4[i], resp.peer_port[i], resp.peer_ip6[i], resp.generation[i]);
+        }
         if (!is_shared_channel) {
             if (rx_fd < 0 or tx_fd < 0) {
                 std.log.warn("ZLCORE acceptBatch: missing eventfds for conn_id={} rx_fd={} tx_fd={}", .{ conn_id, rx_fd, tx_fd });

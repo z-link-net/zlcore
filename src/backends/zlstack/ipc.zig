@@ -72,7 +72,7 @@ pub const IpcContext = struct {
     /// 与会话 daemon 协商的能力集。
     dns_config_supported: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     udp_auto_supported: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    udp_ownership_prepare_supported: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    peer_passthrough_supported: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// 多连接 IPC 池：每个连接独立处理 IPC 消息，实现并行 accept_conn 处理。
     ipc_connections: [MAX_IPC_CONNECTIONS]IpcConnection = [_]IpcConnection{.{}} ** MAX_IPC_CONNECTIONS,
     ipc_connection_count: usize = 0,
@@ -288,8 +288,6 @@ fn decodeIpcMsgType(raw: u8) ?zabi.ipc.IpcMsgType {
         @intFromEnum(zabi.ipc.IpcMsgType.bind_udp_port) => .bind_udp_port,
         @intFromEnum(zabi.ipc.IpcMsgType.get_dns_config) => .get_dns_config,
         @intFromEnum(zabi.ipc.IpcMsgType.bind_udp_auto) => .bind_udp_auto,
-        @intFromEnum(zabi.ipc.IpcMsgType.prepare_udp_ownership) => .prepare_udp_ownership,
-        @intFromEnum(zabi.ipc.IpcMsgType.activate_udp_ownership) => .activate_udp_ownership,
         @intFromEnum(zabi.ipc.IpcMsgType.register_worker) => .register_worker,
         @intFromEnum(zabi.ipc.IpcMsgType.handoff_takeover) => .handoff_takeover,
         @intFromEnum(zabi.ipc.IpcMsgType.share_umem) => .share_umem,
@@ -464,10 +462,6 @@ pub fn recvIpcRecordNonBlocking(fd: i32) !?IpcRecord {
     // 批量 accept 在共享通道模式返回 0 个 fd，旧模式返回 2*count 个 fd。
     if (record.header.msg_type == .register_app) {
         if (record.fd_count != 2 and record.fd_count != 0) return error.UnexpectedFdCount;
-    } else if (record.header.msg_type == .prepare_udp_ownership) {
-        const status = std.mem.readInt(i32, record.payload[0..@sizeOf(i32)], .little);
-        const expected: u8 = if (status == 0) 1 else 0;
-        if (record.fd_count != expected) return error.UnexpectedFdCount;
     } else if (record.header.msg_type == .share_umem) {
         // 历史任务15: 成功时 1 个 UMEM memfd，失败时 0 个。
         if (record.fd_count > 1) return error.UnexpectedFdCount;
@@ -534,21 +528,6 @@ test "ipc: empty and short responses close SCM_RIGHTS descriptors" {
         if (fd_status == .BADF) candidate_open = false;
         try std.testing.expectEqual(std.os.linux.E.BADF, fd_status);
     }
-}
-
-test "ipc: ownership response requires one fd only on success" {
-    var sockets: [2]i32 = undefined;
-    if (std.os.linux.errno(std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.SEQPACKET, 0, &sockets)) != .SUCCESS) return error.TestSocketPairFailed;
-    defer _ = std.os.linux.close(sockets[0]);
-    defer _ = std.os.linux.close(sockets[1]);
-    var response = zabi.ipc.PrepareUdpOwnershipResp{};
-    try sendIpcRecord(sockets[0], .prepare_udp_ownership, std.mem.asBytes(&response));
-    try std.testing.expectError(error.UnexpectedFdCount, recvIpcRecordNonBlocking(sockets[1]));
-    response.status = @intFromEnum(zabi.Error.INVALID);
-    try sendIpcRecord(sockets[0], .prepare_udp_ownership, std.mem.asBytes(&response));
-    var record = (try recvIpcRecordNonBlocking(sockets[1])) orelse return error.TestUnexpectedResult;
-    defer record.closeFds();
-    try std.testing.expectEqual(@as(u8, 0), record.fd_count);
 }
 
 test "ipc: unexpected credentials do not leak following SCM_RIGHTS" {

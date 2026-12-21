@@ -93,8 +93,6 @@ pub const ShmContext = struct {
     control_shm: ?*zabi.AppControlShm = null,
     close_ring: ?[*]ShmCloseSlot = null,
     udp_rx_ring: ?[*]zabi.shm_pool.ShmUdpDesc = null,
-    udp_ownership_mapping: ?zabi.udp_ownership.Mapping = null,
-    udp_ownership_table: ?zabi.udp_ownership.Table = null,
 
     /// 本上下文拥有的本地映射。放在此处（而非 IPC
     /// 客户端），使拆除时 unmap 顺序有唯一真相源。
@@ -121,11 +119,6 @@ pub const ShmContext = struct {
     /// 调用方可在部分初始化或已清理状态上调用。
     /// `release_mappings=false` 为 fork 子进程丢弃指针但不 munmap。
     pub fn deinit(self: *ShmContext, release_mappings: bool) void {
-        if (self.udp_ownership_mapping) |*mapping| {
-            mapping.deinit();
-            self.udp_ownership_mapping = null;
-        }
-        self.udp_ownership_table = null;
         if (release_mappings) {
             for (&self.umem_memory) |*mapping| {
                 if (mapping.*) |memory| std.posix.munmap(memory);
@@ -468,10 +461,6 @@ pub const ShmContext = struct {
 
 /// 默认单例上下文（SHM 映射与环形缓冲的唯一真源）
 pub var default_context: ShmContext = .{};
-
-pub fn setUdpOwnershipTable(table: ?zabi.udp_ownership.Table) void {
-    default_context.udp_ownership_table = table;
-}
 
 pub fn clearUmemMaps() void {
     default_context.umem_maps = [_]?[*]u8{null} ** MAX_AF_XDP_QUEUES;
@@ -982,14 +971,10 @@ fn poolUdpRxForPortImplIn(ctx: *ShmContext, lease_ctx: *@import("udp_lease.zig")
             const desc = ring[index];
             try validateUdpDescriptor(desc, ctx.buffer_count);
             if (out) |dest| {
-                const maybe_gen: ?u62 = if (ctx.udp_ownership_table != null)
-                    zabi.udp_ownership.descriptorGeneration(&desc) catch return error.InvalidUdpDescriptor
-                else
-                    null;
                 switch (mode) {
                     .none => {},
-                    .leased => lease.* = try @import("udp_lease.zig").claimWithGenerationIn(lease_ctx, desc.slot_id, maybe_gen),
-                    .reserved => try @import("udp_lease.zig").reserveWithGenerationIn(lease_ctx, desc.slot_id, maybe_gen),
+                    .leased => lease.* = try @import("udp_lease.zig").claimIn(lease_ctx, desc.slot_id),
+                    .reserved => try @import("udp_lease.zig").reserveIn(lease_ctx, desc.slot_id),
                 }
                 dest.* = desc;
                 var move = offset;
@@ -1053,11 +1038,7 @@ pub fn poolUdpRxClearPort(port: u16) !usize {
                         release_error = err;
                     };
                     const udp_lease = @import("udp_lease.zig");
-                    const maybe_gen: ?u62 = if (default_context.udp_ownership_table != null)
-                        zabi.udp_ownership.descriptorGeneration(&desc) catch null
-                    else
-                        null;
-                    if (release_error == null) udp_lease.reserveWithGenerationIn(&udp_lease.default_lease_context, desc.slot_id, maybe_gen) catch |err| {
+                    if (release_error == null) udp_lease.reserveIn(&udp_lease.default_lease_context, desc.slot_id) catch |err| {
                         release_error = err;
                     };
                     if (release_error == null) udp_lease.releaseReservedRetainedIn(&udp_lease.default_lease_context, desc.slot_id) catch |err| {

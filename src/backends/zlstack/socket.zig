@@ -74,14 +74,15 @@ pub const accept = ipc_client.accept;
 pub const acceptOn = ipc_client.acceptOn;
 pub const acceptBatch = ipc_client.acceptBatch;
 
-/// 一期桩：zlstack（AF_XDP 用户态栈）后端暂未透传对端地址——需 daemon + ABI v2
-/// 供数（见 zlstack/docs/waf-peer-passthrough-abii-plan.md）。返回 null → WAF 按“身份未知”放行，
-/// 不误杀。posix 后端则返回真实 IPv4。对于显式 POSIX 句柄直接透传 posix.peerAddr。
+/// zlstack 后端对端地址：来自 Accept 响应/控制环（协商 NEG_CAP_PEER_PASSTHROUGH_V2
+/// 时由 daemon 填充 IPv4 + generation）。旧 daemon 未协商时返回 null → WAF 按“身份未知”
+/// 处理；当前 IPv6 连接仍返回 null（二期扩展）。显式 POSIX 句柄直通 posix.peerAddr。
 pub fn peerAddr(conn_id: u64) ?socket_traits.PeerAddr {
     if (socket_traits.HandleCodec.isExplicitPosixFd(conn_id)) {
         return posix.peerAddr(conn_id);
     }
-    return null;
+    const c = conn.getConnCached(conn_id) orelse return null;
+    return c.peer;
 }
 pub const hasPendingAccepts = ipc_client.hasPendingAccepts;
 pub const peekPendingAcceptListenerId = ipc_client.peekPendingAcceptListenerId;

@@ -29,7 +29,7 @@ pub const PeerAddr = struct {
     ip6: [16]u8 = [_]u8{0} ** 16, // IPv6 16 字节网络序
     port: u16 = 0, // 网络端口（网络序）
     family: u16 = 0, // 地址族：2=AF_INET，10=AF_INET6
-    generation: u64 = 0, // 连接代际（防 conn_id 复用 ABA）；一期后端恒 0
+    generation: u64 = 0, // 连接代际（防 conn_id 复用 ABA）；zlstack v2 填 daemon 代际，posix 为 0
 };
 
 /// Worker 配置信息

@@ -35,7 +35,7 @@ zlcore.impl.socket.destroyWithContext(&ctx, true);
 
 ## 2. 已按实例隔离的状态
 
-- SHM 池与 UMEM 映射、lend 栈、UDP ownership 表
+- SHM 池与 UMEM 映射、lend 栈、本地下发租约表
 - 线程本地 buffer magazine（按 `ShmContext` owner 标记，跨实例自动绕过）
 - IPC fd、in-flight slot、close mutex、retired primary fd、能力位、accept 轮询/批量锁
 - runtime 状态、worker epoll/event 队列、连接表与本地连接缓存（缓存键含表实例）

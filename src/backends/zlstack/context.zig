@@ -54,7 +54,7 @@ pub const ContextMetrics = struct {
     accept_rr: u32,
     dns_config_supported: bool,
     udp_auto_supported: bool,
-    udp_ownership_prepare_supported: bool,
+    peer_passthrough_supported: bool,
 };
 
 pub fn snapshotMetrics(zlctx: *const ZlstackContext) ContextMetrics {
@@ -76,7 +76,7 @@ pub fn snapshotMetrics(zlctx: *const ZlstackContext) ContextMetrics {
         .accept_rr = zlctx.ipc_ctx.accept_conn_rr.load(.monotonic),
         .dns_config_supported = zlctx.ipc_ctx.dns_config_supported.load(.acquire),
         .udp_auto_supported = zlctx.ipc_ctx.udp_auto_supported.load(.acquire),
-        .udp_ownership_prepare_supported = zlctx.ipc_ctx.udp_ownership_prepare_supported.load(.acquire),
+        .peer_passthrough_supported = zlctx.ipc_ctx.peer_passthrough_supported.load(.acquire),
     };
 }
 

@@ -70,7 +70,7 @@ while (Socket.reapOn(queue_id)) |ev| { /* accept_ready / recv_ready / closed ...
 | ML-DSA-65 证书/握手 | `src/impl/tls/tls_cert.zig` | 自签/链式校验、OCSP staple、CRL；不覆盖公共 CA 根与 CT |
 | 超时扫描快照 | `src/utils/shared_state.zig` | seqlock 快照避免与写入方互斥 |
 | Socket 阶段统计 | `src/backends/zlstack/stats.zig` | `SocketStageSnapshot` 六个阶段耗时；被删除能力对应字段保留为 0，兼容旧 ABI 观测 |
-| 能力位协商兼容 | `src/backends/zlstack/ipc_client.zig` | 只检查自身使用的位（`NEG_CAP_DNS_CONFIG`/`NEG_CAP_UDP_AUTO`/UDP ownership 组），其余未知位忽略 |
+| 能力位协商兼容 | `src/backends/zlstack/ipc_client.zig` | 只检查自身使用的位（`NEG_CAP_DNS_CONFIG`/`NEG_CAP_UDP_AUTO`），其余未知位忽略 |
 | 文件缓存失效检测 | `src/utils/file_cache.zig` | 基于 `statx` 比较 inode / size / mtime / ctime 判断是否复用既有 mmap；旧映射退役但不立即 `munmap` |
 
 ## 代码地图（src/）

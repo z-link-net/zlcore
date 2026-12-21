@@ -7,6 +7,7 @@ const worker_epoll = @import("worker_epoll.zig");
 const ipc = @import("ipc.zig");
 const shm = @import("shm.zig");
 const stats = @import("stats.zig");
+const socket_traits = @import("../../traits/socket.zig");
 
 const ShmDescriptor = zabi.ipc.ShmDescriptor;
 
@@ -60,6 +61,28 @@ pub const Connection = struct {
     direct_mode: bool = false,
     owner_worker_id: u16 = 0,
     queue_id: u8 = 0,
+    /// Accept 响应/控制环透传的对端地址与代际（zlstack peer passthrough v2）。
+    peer: ?socket_traits.PeerAddr = null,
+
+    pub inline fn setPeerFromAbi(self: *Connection, family: u16, ip4: u32, port: u16, ip6: [16]u8, generation: u64) void {
+        if (family == 2 and ip4 != 0) {
+            self.peer = .{
+                .ip4 = ip4,
+                .port = port,
+                .family = 2,
+                .generation = generation,
+            };
+        } else if (family == 10) {
+            self.peer = .{
+                .ip6 = ip6,
+                .port = port,
+                .family = 10,
+                .generation = generation,
+            };
+        } else {
+            self.peer = null;
+        }
+    }
 
     pub inline fn setState(self: *Connection, new_state: ConnState) void {
         @atomicStore(ConnState, &self.state, new_state, .monotonic);
@@ -243,6 +266,7 @@ pub inline fn allocConnIn(table: *ConnTableContext) !*Connection {
         c.direct_mode = false;
         c.owner_worker_id = 0;
         c.queue_id = 0;
+        c.peer = null;
         c.free_next = null;
         return c;
     }
@@ -286,6 +310,7 @@ pub inline fn releaseConnIn(table: *ConnTableContext, c: *Connection) void {
     }
     c.rx_descs.clearRetainingCapacity();
     c.rx_head = 0;
+    c.peer = null;
     connPoolPutIn(table, c);
 }
 
@@ -669,6 +694,8 @@ test "conn: pooled connection resets ownership and worker state" {
     original.rx_error_worker_id = 3;
     original.rx_eventfd = 123;
     original.tx_eventfd = 124;
+    original.setPeerFromAbi(2, std.mem.nativeToBig(u32, 0xC0A80164), std.mem.nativeToBig(u16, 8080), [_]u8{0} ** 16, 99);
+    try std.testing.expect(original.peer != null);
     releaseConn(original);
     const reused = try allocConn();
     defer releaseConn(reused);
@@ -681,6 +708,18 @@ test "conn: pooled connection resets ownership and worker state" {
     try std.testing.expectEqual(@as(u16, 0), reused.rx_error_worker_id);
     try std.testing.expectEqual(@as(i32, -1), reused.rx_eventfd);
     try std.testing.expectEqual(@as(i32, -1), reused.tx_eventfd);
+    try std.testing.expect(reused.peer == null);
+    reused.setPeerFromAbi(2, 0x0100007F, 0x5000, [_]u8{0} ** 16, 7);
+    try std.testing.expectEqual(@as(u32, 0x0100007F), reused.peer.?.ip4);
+    try std.testing.expectEqual(@as(u16, 0x5000), reused.peer.?.port);
+    try std.testing.expectEqual(@as(u64, 7), reused.peer.?.generation);
+    reused.setPeerFromAbi(0, 0, 0, [_]u8{0} ** 16, 0);
+    try std.testing.expect(reused.peer == null);
+    const ip6 = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    reused.setPeerFromAbi(10, 0, 0x5000, ip6, 8);
+    try std.testing.expectEqual(@as(u16, 10), reused.peer.?.family);
+    try std.testing.expectEqualSlices(u8, &ip6, &reused.peer.?.ip6);
+    try std.testing.expectEqual(@as(u64, 8), reused.peer.?.generation);
 }
 
 test "conn: independent ConnTableContext instances isolate state" {
