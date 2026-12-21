@@ -660,6 +660,9 @@ pub fn poolRxConsumeForWorkerIn(shm_ctx: *ShmContext, caller_worker_id: ?u16, co
         }
         sub_ring.read_index.store(r +% accepted, .release);
         total += accepted;
+        // 优先消费本 worker 归属的 subring：本环已有数据时不跨环抢锁，
+        // 避免 4/8 worker 在同一 drain_lock 上互相 CAS 失败而增加尾延迟。
+        if (caller_worker_id != null and step == 0 and accepted > 0) break;
     }
     return total;
 }
@@ -709,6 +712,7 @@ pub fn poolRxPopBatchForWorker(caller_worker_id: ?u16, out_descs: []ShmDescripto
         }
         sub_ring.read_index.store(r + to_pop, .release);
         total_popped += to_pop;
+        if (caller_worker_id != null and step == 0) break;
     }
     return total_popped;
 }

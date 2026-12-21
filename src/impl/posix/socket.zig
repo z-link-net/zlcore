@@ -1371,6 +1371,111 @@ pub fn recvUdpZc(handle: UdpHandle) !socket_traits.UdpDatagramView {
     };
 }
 
+// 内核 UDP 批量接收（recvmmsg + UDP_GRO cmsg）。
+// 批量视图各自指向线程本地池内的独立 64KiB 缓冲，生命周期到下一次
+// recvUdpBatchZc 调用为止（与 recvUdpZc 的线程本地缓冲契约一致）。
+// 单批上限 32：把每包一次 recvmsg 摊薄为 1/32 次 syscall，同时控制每线程
+// 池内存为 2MiB（8 worker ≈ 16MiB）。
+const UDP_BATCH_CAP = 32;
+const UDP_BATCH_BUF_SIZE = 65536;
+const UDP_GRO_OPT: i32 = 104;
+const IPPROTO_UDP_OPT: i32 = 17;
+
+const UdpBatchPool = struct {
+    const State = struct {
+        bufs: [UDP_BATCH_CAP][]u8 = undefined,
+        ready: bool = false,
+    };
+    threadlocal var state: State = .{};
+};
+
+fn ensureUdpBatchPool() bool {
+    if (UdpBatchPool.state.ready) return true;
+    var filled: usize = 0;
+    while (filled < UDP_BATCH_CAP) : (filled += 1) {
+        UdpBatchPool.state.bufs[filled] = std.heap.page_allocator.alloc(u8, UDP_BATCH_BUF_SIZE) catch {
+            for (0..filled) |i| std.heap.page_allocator.free(UdpBatchPool.state.bufs[i]);
+            return false;
+        };
+    }
+    UdpBatchPool.state.ready = true;
+    return true;
+}
+
+pub fn recvUdpBatchZc(handle: UdpHandle, out: []socket_traits.UdpDatagramView) usize {
+    if (out.len == 0) return 0;
+    const fd = HandleCodec.decodePosixFd(handle) orelse return 0;
+    if (!ensureUdpBatchPool()) return 0;
+    const cap = @min(out.len, UDP_BATCH_CAP);
+
+    var mmsgs: [UDP_BATCH_CAP]std.os.linux.mmsghdr = undefined;
+    var iovecs: [UDP_BATCH_CAP]std.posix.iovec = undefined;
+    var sa_storage: [UDP_BATCH_CAP]std.posix.sockaddr.storage = undefined;
+    var control: [UDP_BATCH_CAP][64]u8 align(8) = undefined;
+
+    for (0..cap) |i| {
+        const buf = UdpBatchPool.state.bufs[i];
+        iovecs[i] = .{ .base = buf.ptr, .len = buf.len };
+        control[i] = [_]u8{0} ** 64;
+        mmsgs[i] = .{
+            .hdr = .{
+                .name = @ptrCast(&sa_storage[i]),
+                .namelen = @sizeOf(std.posix.sockaddr.storage),
+                .iov = @ptrCast(&iovecs[i]),
+                .iovlen = 1,
+                .control = @ptrCast(&control[i]),
+                .controllen = control[i].len,
+                .flags = 0,
+            },
+            .len = 0,
+        };
+    }
+
+    // socket 以 SOCK_NONBLOCK 打开：批量取走当前队列中已就绪的数据报，
+    // 空队列返回 EAGAIN，按“本轮收完”返回 0。
+    const rc = std.os.linux.recvmmsg(fd, &mmsgs, @intCast(cap), 0, null);
+    if (std.os.linux.errno(rc) != .SUCCESS) return 0;
+    const received: usize = @intCast(rc);
+    if (received == 0) return 0;
+
+    var produced: usize = 0;
+    for (0..received) |i| {
+        const clipped = @min(@as(usize, mmsgs[i].len), @as(usize, UDP_BATCH_BUF_SIZE));
+        var gso_size: u16 = 0;
+        if (mmsgs[i].hdr.controllen >= @sizeOf(std.os.linux.cmsghdr) + @sizeOf(u16)) {
+            const c: *const std.os.linux.cmsghdr = @ptrCast(@alignCast(&control[i][0]));
+            if (c.level == IPPROTO_UDP_OPT and c.type == UDP_GRO_OPT and c.len >= @sizeOf(std.os.linux.cmsghdr) + @sizeOf(u16)) {
+                const seg: *const u16 = @ptrCast(@alignCast(@as([*]const u8, @ptrCast(c)) + @sizeOf(std.os.linux.cmsghdr)));
+                gso_size = seg.*;
+            }
+        }
+        const data = UdpBatchPool.state.bufs[i][0..clipped];
+        if (sa_storage[i].family == std.posix.AF.INET6) {
+            const from_in6: *const std.posix.sockaddr.in6 = @ptrCast(@alignCast(&sa_storage[i]));
+            const is_v4_mapped = std.mem.eql(u8, from_in6.addr[0..12], &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff });
+            const ip: u32 = if (is_v4_mapped) std.mem.readInt(u32, from_in6.addr[12..16], .native) else 0;
+            out[produced] = .{
+                .data = data,
+                .remote_ip = ip,
+                .remote_port = std.mem.bigToNative(u16, from_in6.port),
+                .local_port = 0,
+                .gso_size = gso_size,
+            };
+        } else {
+            const from_in: *const std.posix.sockaddr.in = @ptrCast(@alignCast(&sa_storage[i]));
+            out[produced] = .{
+                .data = data,
+                .remote_ip = from_in.addr,
+                .remote_port = std.mem.bigToNative(u16, from_in.port),
+                .local_port = 0,
+                .gso_size = gso_size,
+            };
+        }
+        produced += 1;
+    }
+    return produced;
+}
+
 pub fn releaseZcBuffer(zc_handle: *anyopaque) void {
     _ = zc_handle;
 }

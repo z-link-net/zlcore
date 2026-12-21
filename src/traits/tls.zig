@@ -85,7 +85,7 @@ pub const TlsConfig = struct {
     session_timeout: u32 = 86400, // 会话超时时间（秒），默认 24 小时
     max_sessions: usize = 10000, // 最大会话缓存数量
 
-    enable_0rtt: bool = false, // 是否启用 0-RTT 快速握手
+    enable_0rtt: bool = true, // 是否启用 0-RTT 快速握手（票据单次消费防重放）
     max_early_data: u32 = 0, // 最大早期数据大小
 };
 
