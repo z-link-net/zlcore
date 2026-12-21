@@ -47,7 +47,7 @@ pub const SessionCache = struct {
         id: [32]u8 = [_]u8{0} ** 32,
         psk: [48]u8 = [_]u8{0} ** 48,
         psk_len: u8 = 0,
-        cipher: tls_handshake.CipherSuite = .aes_128_gcm_sha256,
+        cipher: tls_handshake.CipherSuite = .mlkem768_x25519_sha256,
         expires_ns: u64 = 0,
         max_early_data: u32 = 0,
         age_add: u32 = 0,
@@ -175,6 +175,12 @@ pub const QuicTlsHandshakeProvider = struct {
     client_trust: ?*peer_verify.TrustStore = null,
     /// 会话票据缓存（PSK 恢复 + 0-RTT）；为 null 时不签发/不恢复票据。
     session_cache: ?*SessionCache = null,
+    /// 服务端首选密码套件：默认后量子混合 0xCCA8，经典套件仅显式配置启用。
+    cipher_suite: tls_handshake.CipherSuite = .mlkem768_x25519_sha256,
+
+    pub fn setCipherSuite(self: *QuicTlsHandshakeProvider, suite: tls_handshake.CipherSuite) void {
+        self.cipher_suite = suite;
+    }
 
     pub fn attachSessionCache(self: *QuicTlsHandshakeProvider, cache: ?*SessionCache) void {
         self.session_cache = cache;
@@ -718,6 +724,7 @@ pub const QuicTlsHandshakeProvider = struct {
         const state = try allocator.create(HandshakeState);
         errdefer allocator.destroy(state);
         state.* = .{ .owner = self_provider };
+        state.keys.cipher_suite = self_provider.cipher_suite;
         state.keys.client_auth_required = self_provider.client_auth_required;
         if (self_provider.session_cache) |cache| {
             state.keys.psk_resolver = &SessionCache.lookupPsk;

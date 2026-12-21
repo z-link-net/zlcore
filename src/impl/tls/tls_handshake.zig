@@ -135,7 +135,7 @@ pub const AlpnProtocol = enum {
 pub const PskOffer = struct {
     psk: [48]u8 = [_]u8{0} ** 48,
     psk_len: usize = 0,
-    cipher_suite: CipherSuite = .aes_128_gcm_sha256,
+    cipher_suite: CipherSuite = .mlkem768_x25519_sha256,
     /// 票据允许的 0-RTT 早期数据上限（0 表示不支持 0-RTT）。
     max_early_data: u32 = 0,
     ticket_age_add: u32 = 0,
@@ -150,7 +150,7 @@ pub const PskLookupFn = *const fn (ctx: ?*anyopaque, identity: []const u8) ?PskO
 
 /// 握手密钥材料与状态
 pub const HandshakeKeys = struct {
-    cipher_suite: CipherSuite = .aes_128_gcm_sha256,
+    cipher_suite: CipherSuite = .mlkem768_x25519_sha256,
     negotiated_alpn: AlpnProtocol = .none,
     client_offers_h3: bool = false,
     client_offers_dot: bool = false,

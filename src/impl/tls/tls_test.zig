@@ -47,12 +47,12 @@ test "tls: software tls engine to abi hardware offload handshake bridge" { // �
 
     // 握手完成后，导出对称密钥，检验与 zlstack-abi 的二进制一致性
     const tx_info = conn.keys.toAbiCryptoInfo(zabi.TLS_TX);
-    try testing.expectEqual(zabi.TlsCipherType.aes_gcm_128, tx_info.cipher_type);
+    try testing.expectEqual(zabi.TlsCipherType.mlkem768_x25519, tx_info.cipher_type);
     try testing.expectEqual(@as(u16, zabi.TLS_TX), tx_info.direction);
     try testing.expectEqual(@as(u16, 16), tx_info.key_len);
 
     const rx_info = conn.keys.toAbiCryptoInfo(zabi.TLS_RX);
-    try testing.expectEqual(zabi.TlsCipherType.aes_gcm_128, rx_info.cipher_type);
+    try testing.expectEqual(zabi.TlsCipherType.mlkem768_x25519, rx_info.cipher_type);
     try testing.expectEqual(@as(u16, zabi.TLS_RX), rx_info.direction);
     try testing.expectEqual(@as(u16, 16), rx_info.key_len);
 
@@ -486,7 +486,7 @@ test "tls: software tls newClient wires impl client and rejects empty host" {
     var client = try tls.newClient();
     defer client.close();
     try testing.expect(client.getSession() == null);
-    try testing.expectEqual(traits.CipherSuite.tls_aes_128_gcm_sha256, client.getNegotiatedCipherSuite());
+    try testing.expectEqual(traits.CipherSuite.tls_mlkem768_x25519_sha256, client.getNegotiatedCipherSuite());
     var out: [64]u8 = undefined;
     try testing.expectError(error.InvalidPeerName, client.connect("", 443, &out));
 }

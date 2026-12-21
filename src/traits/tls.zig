@@ -72,12 +72,12 @@ pub const TlsConfig = struct {
     min_version: TlsVersion = .tls_1_3, // 最低 TLS 版本
     max_version: TlsVersion = .tls_1_3, // 最高 TLS 版本
 
-    cipher_suites: []const CipherSuite = &.{ // 支持的加密套件列表
+    cipher_suites: []const CipherSuite = &.{ // 支持的加密套件列表（后量子默认，经典仅作显式可选）
+        .tls_mlkem768_x25519_sha256,
         .tls_aes_128_gcm_sha256,
         .tls_aes_256_gcm_sha384,
         .tls_chacha20_poly1305_sha256,
         .tls_sm4_gcm_sm3,
-        .tls_mlkem768_x25519_sha256,
     },
 
     alpn_protocols: ?[]const []const u8 = null, // ALPN 协议列表

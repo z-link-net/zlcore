@@ -531,8 +531,13 @@ const SoftwareClientConn = struct {
     }
 
     fn clientGetCipherSuite(ctx: *anyopaque) traits.CipherSuite {
-        _ = ctx;
-        return .tls_aes_128_gcm_sha256;
+        const self: *SoftwareClientConn = @ptrCast(@alignCast(ctx));
+        if (!self.connected) return .tls_mlkem768_x25519_sha256;
+        return switch (self.client.tls.negotiated_suite) {
+            0xCCA8 => .tls_mlkem768_x25519_sha256,
+            0x1301 => .tls_aes_128_gcm_sha256,
+            else => .tls_mlkem768_x25519_sha256,
+        };
     }
 
     fn clientGetSession(ctx: *anyopaque) ?*traits.TlsSession {
@@ -635,9 +640,9 @@ pub const SoftwareTls = struct {
     fn tlsNewServer(ctx: *anyopaque) anyerror!traits.TlsServer {
         const self: *SoftwareTls = @ptrCast(@alignCast(ctx));
         const cipher = if (self.config) |cfg|
-            if (cfg.cipher_suites.len > 0) cfg.cipher_suites[0] else .tls_aes_128_gcm_sha256
+            if (cfg.cipher_suites.len > 0) cfg.cipher_suites[0] else .tls_mlkem768_x25519_sha256
         else
-            .tls_aes_128_gcm_sha256;
+            .tls_mlkem768_x25519_sha256;
 
         const conn = try self.allocator.create(SoftwareServerConn);
         conn.* = SoftwareServerConn.init(self.allocator, cipher);
@@ -690,7 +695,7 @@ test "sw_engine: software tls engine initialization and handshake" { // 该用�
     var server = try tls_mod.newServer();
     defer server.close();
 
-    try testing.expectEqual(traits.CipherSuite.tls_aes_128_gcm_sha256, server.getNegotiatedCipherSuite());
+    try testing.expectEqual(traits.CipherSuite.tls_mlkem768_x25519_sha256, server.getNegotiatedCipherSuite());
 
     var out_buf: [128]u8 = undefined;
     const res = try server.handshake("CLIENT_HELLO", &out_buf);
@@ -701,7 +706,7 @@ test "sw_engine: software tls engine initialization and handshake" { // 该用�
 
     // 验证密钥导出契约，检查是否能正确生成 ABI 层的 TlsCryptoInfo
     const tx_crypto = conn.keys.toAbiCryptoInfo(zabi.TLS_TX);
-    try testing.expectEqual(zabi.TlsCipherType.aes_gcm_128, tx_crypto.cipher_type);
+    try testing.expectEqual(zabi.TlsCipherType.mlkem768_x25519, tx_crypto.cipher_type);
     try testing.expectEqual(@as(u16, zabi.TLS_TX), tx_crypto.direction);
     try testing.expectEqual(@as(u16, 16), tx_crypto.key_len);
 }
