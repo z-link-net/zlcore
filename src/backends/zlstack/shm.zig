@@ -15,16 +15,42 @@ pub const SHM_FLAG_DAEMON_SLEEPING: u32 = 1 << 1;
 
 /// need_wakeup 状态操作（P1-PERF 2026-09-08）。
 /// 每个 app worker 进入 epoll_wait 睡眠前置位（fetchAdd），醒来后清除
-/// （fetchSub）。daemon 投递前读 app_sleeping_count：为 0 表示全部 worker
-/// 忙轮询，可跳过 write(eventfd)（零内核调用）。
+/// （fetchSub）。daemon 投递前读 per-worker sleeping bitmask（flags）并保留
+/// app_sleeping_count 作为兜底与兼容观测。
 pub fn markAppSleeping() void {
+    markAppSleepingWorker(null);
+}
+
+pub fn markAppSleepingFor(worker_id: u16) void {
+    markAppSleepingWorker(worker_id);
+}
+
+fn markAppSleepingWorker(worker_id: ?u16) void {
     if (default_context.pool_header) |header| {
         _ = header.app_sleeping_count.fetchAdd(1, .release);
+        const bits: u32 = if (worker_id) |wid|
+            zabi.shm_pool.ShmWakeFlags.appWorkerSleepingBit(wid) orelse 0
+        else
+            zabi.shm_pool.ShmWakeFlags.APP_WORKER_SLEEPING_MASK;
+        if (bits != 0) _ = header.flags.fetchOr(bits, .seq_cst);
     }
 }
 
 pub fn clearAppSleeping() void {
+    clearAppSleepingWorker(null);
+}
+
+pub fn clearAppSleepingFor(worker_id: u16) void {
+    clearAppSleepingWorker(worker_id);
+}
+
+fn clearAppSleepingWorker(worker_id: ?u16) void {
     if (default_context.pool_header) |header| {
+        const bits: u32 = if (worker_id) |wid|
+            zabi.shm_pool.ShmWakeFlags.appWorkerSleepingBit(wid) orelse 0
+        else
+            zabi.shm_pool.ShmWakeFlags.APP_WORKER_SLEEPING_MASK;
+        if (bits != 0) _ = header.flags.fetchAnd(~bits, .seq_cst);
         _ = header.app_sleeping_count.fetchSub(1, .release);
     }
 }
@@ -40,13 +66,22 @@ pub fn appIsSleeping() bool {
 
 /// 应用侧双检：睡眠前置位后再次确认 RX 环无包才真正入睡。
 /// 返回 true 表示环上仍有待消费数据（不应入睡）。
+pub inline fn shardCountIn(shm_ctx: *const ShmContext) usize {
+    if (shm_ctx.shard_count != 0) return shm_ctx.shard_count;
+    if (shm_ctx.pool_header) |header| return @intCast(header.shard_count);
+    return 0;
+}
+
 pub fn rxRingHasPendingIn(shm_ctx: *ShmContext) bool {
     if (shm_ctx.pool_header == null) return false;
     const header = shm_ctx.pool_header.?;
-    for (&header.rx_sub_rings) |*sr| {
-        const w = sr.write_index.load(.acquire);
-        const r = sr.read_index.load(.acquire);
-        if (w != r) return true;
+    if (shm_ctx.rx_sub_rings) |rings| {
+        for (0..shardCountIn(shm_ctx)) |s| {
+            const sr = &rings[s];
+            const w = sr.write_index.load(.acquire);
+            const r = sr.read_index.load(.acquire);
+            if (w != r) return true;
+        }
     }
     const w = header.rx_write_index.load(.acquire);
     const r = header.rx_read_index.load(.acquire);
@@ -75,6 +110,10 @@ pub const TxPushStatus = struct { ok: bool, was_empty: bool };
 /// 封装完整的 SHM 映射与环形缓冲运行时上下文（支持多实例并行与隔离测试）
 pub const ShmContext = struct {
     pool_header: ?*ShmPoolHeader = null,
+    /// 动态 per-shard 子环表（长度 = shard_count），由 SHM 映射建立。
+    rx_sub_rings: ?[*]zabi.shm_pool.ShmSubRing = null,
+    udp_rx_sub_rings: ?[*]zabi.shm_pool.ShmSubRing = null,
+    shard_count: usize = 0,
     rx_ring: ?[*]ShmSlot = null,
     tx_ring: ?[*]ShmSlot = null,
     ref_counts: ?[*]std.atomic.Value(u32) = null,
@@ -160,6 +199,7 @@ pub const ShmContext = struct {
                 if (header.tx_write_index.cmpxchgWeak(w, w + 1, .acq_rel, .acquire) == null) {
                     slot.desc = desc;
                     slot.sequence.store(w + 1, .release);
+                    _ = header.flags.fetchOr(zabi.shm_pool.ShmWakeFlags.APP_TX_PENDING, .seq_cst);
                     return .{ .ok = true, .was_empty = (used == 0) };
                 }
                 continue;
@@ -369,6 +409,7 @@ pub const ShmContext = struct {
                     slot.desc = descs[i];
                     slot.sequence.store(pos + 1, .release);
                 }
+                _ = header.flags.fetchOr(zabi.shm_pool.ShmWakeFlags.APP_TX_PENDING, .seq_cst);
                 return .{
                     .pushed = to_push,
                     .was_empty = (used == 0),
@@ -630,39 +671,73 @@ pub fn poolRxPopBatch(out_descs: []ShmDescriptor) usize {
 /// 在 consume 接受描述符前，所有权保留在环中。
 /// 在回调期间持有 drain_lock 也保持每分片处理顺序。
 /// 被阻塞的分片不阻止尝试其余分片。
+fn consumeOneSubRingIn(
+    header: *const ShmPoolHeader,
+    ring: [*]ShmSlot,
+    sub_ring: *zabi.shm_pool.ShmSubRing,
+    s: usize,
+    context: anytype,
+    comptime consume: anytype,
+) usize {
+    // 双检快径：队列空时无需 CAS 争用锁
+    const r_pre = sub_ring.read_index.load(.monotonic);
+    const w_pre = sub_ring.write_index.load(.acquire);
+    if (r_pre == w_pre) return 0;
+
+    if (sub_ring.drain_lock.load(.monotonic) or
+        sub_ring.drain_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null) return 0;
+    defer sub_ring.drain_lock.store(false, .release);
+    const r = sub_ring.read_index.load(.monotonic);
+    const w = sub_ring.write_index.load(.acquire);
+    const available = w -% r;
+    // 损坏的几何参数不得授权读取或消费槽位。
+    if (available > header.sub_ring_capacity) return 0;
+    var accepted: usize = 0;
+    const limit = @min(available, 256);
+    while (accepted < limit) : (accepted += 1) {
+        const slot_idx = s * header.sub_ring_capacity + ((r +% accepted) & header.sub_ring_mask);
+        const desc = ring[slot_idx].desc;
+        if (!consume(context, desc)) break;
+    }
+    sub_ring.read_index.store(r +% accepted, .release);
+    return accepted;
+}
+
 pub fn poolRxConsumeForWorkerIn(shm_ctx: *ShmContext, caller_worker_id: ?u16, context: anytype, comptime consume: anytype) usize {
     const ring = shm_ctx.rx_ring orelse return 0;
     const header = shm_ctx.pool_header orelse return 0;
-    const start_shard = if (caller_worker_id) |wid| wid % zabi.shm_pool.MAX_SHM_SHARDS else 0;
+    const rings = shm_ctx.rx_sub_rings orelse return 0;
+    const shard_count = shardCountIn(shm_ctx);
+    if (shard_count == 0) return 0;
+    const start_shard = if (caller_worker_id) |wid| wid % shard_count else 0;
     var total: usize = 0;
-    for (0..zabi.shm_pool.MAX_SHM_SHARDS) |step| {
-        const s = (start_shard + step) % zabi.shm_pool.MAX_SHM_SHARDS;
-        const sub_ring = &header.rx_sub_rings[s];
-        // 双检快径：队列空时无需 CAS 争用锁
-        const r_pre = sub_ring.read_index.load(.monotonic);
-        const w_pre = sub_ring.write_index.load(.acquire);
-        if (r_pre == w_pre) continue;
-
-        if (sub_ring.drain_lock.load(.monotonic) or
-            sub_ring.drain_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null) continue;
-        defer sub_ring.drain_lock.store(false, .release);
-        const r = sub_ring.read_index.load(.monotonic);
-        const w = sub_ring.write_index.load(.acquire);
-        const available = w -% r;
-        // 损坏的几何参数不得授权读取或消费槽位。
-        if (available > header.sub_ring_capacity) continue;
-        var accepted: usize = 0;
-        const limit = @min(available, 256);
-        while (accepted < limit) : (accepted += 1) {
-            const slot_idx = s * header.sub_ring_capacity + ((r +% accepted) & header.sub_ring_mask);
-            const desc = ring[slot_idx].desc;
-            if (!consume(context, desc)) break;
-        }
-        sub_ring.read_index.store(r +% accepted, .release);
+    for (0..shard_count) |step| {
+        const s = (start_shard + step) % shard_count;
+        const accepted = consumeOneSubRingIn(header, ring, &rings[s], s, context, consume);
         total += accepted;
         // 优先消费本 worker 归属的 subring：本环已有数据时不跨环抢锁，
         // 避免 4/8 worker 在同一 drain_lock 上互相 CAS 失败而增加尾延迟。
         if (caller_worker_id != null and step == 0 and accepted > 0) break;
+    }
+    return total;
+}
+
+/// 仅消费本 worker 归属的 RX 子环（owner = shard % worker_count，连接归属与
+/// daemon app shard 对齐时使用）：不跨环工作窃取，避免把其他 worker 的 RX 描述符
+/// 偷走后还要经 queue_eventfd 跨核唤醒。worker 数 > shard 数时回退到全环扫描。
+pub fn poolRxConsumeOwnForWorkerIn(shm_ctx: *ShmContext, caller_worker_id: ?u16, context: anytype, comptime consume: anytype) usize {
+    const caller = caller_worker_id orelse return poolRxConsumeForWorkerIn(shm_ctx, null, context, consume);
+    const ring = shm_ctx.rx_ring orelse return 0;
+    const header = shm_ctx.pool_header orelse return 0;
+    const rings = shm_ctx.rx_sub_rings orelse return 0;
+    const shard_count = shardCountIn(shm_ctx);
+    if (shard_count == 0) return 0;
+    const w_count: usize = if (tl_worker_count > 0) @as(usize, tl_worker_count) else shard_count;
+    if (w_count > shard_count) return poolRxConsumeForWorkerIn(shm_ctx, caller_worker_id, context, consume);
+    var total: usize = 0;
+    var s: usize = @as(usize, caller) % w_count;
+    while (s < shard_count) : (s += w_count) {
+        total += consumeOneSubRingIn(header, ring, &rings[s], s, context, consume);
     }
     return total;
 }
@@ -676,15 +751,18 @@ pub fn poolRxPopBatchForWorker(caller_worker_id: ?u16, out_descs: []ShmDescripto
 
     const ring = default_context.rx_ring.?;
     const header = default_context.pool_header.?;
+    const rings = default_context.rx_sub_rings orelse return 0;
+    const shard_count = shardCountIn(&default_context);
+    if (shard_count == 0) return 0;
     const sub_cap = header.sub_ring_capacity;
     const sub_mask = header.sub_ring_mask;
-    const start_shard = if (caller_worker_id) |wid| (wid % zabi.shm_pool.MAX_SHM_SHARDS) else 0;
+    const start_shard = if (caller_worker_id) |wid| (wid % shard_count) else 0;
 
     var total_popped: usize = 0;
     var step: usize = 0;
-    while (step < zabi.shm_pool.MAX_SHM_SHARDS and total_popped < out_descs.len) : (step += 1) {
-        const s = (start_shard + step) % zabi.shm_pool.MAX_SHM_SHARDS;
-        const sub_ring = &header.rx_sub_rings[s];
+    while (step < shard_count and total_popped < out_descs.len) : (step += 1) {
+        const s = (start_shard + step) % shard_count;
+        const sub_ring = &rings[s];
 
         const r_pre = sub_ring.read_index.load(.monotonic);
         const w_pre = sub_ring.write_index.load(.acquire);
@@ -750,15 +828,15 @@ pub fn setThreadWorkerInfo(wid: u16, count: u16) void {
 }
 
 pub inline fn getUdpSubRing(shard_index: usize) ?*const zabi.shm_pool.ShmSubRing {
-    const header = default_context.pool_header orelse return null;
-    if (shard_index >= zabi.shm_pool.MAX_SHM_SHARDS) return null;
-    return &header.udp_rx_sub_rings[shard_index];
+    const rings = default_context.udp_rx_sub_rings orelse return null;
+    if (shard_index >= shardCountIn(&default_context)) return null;
+    return &rings[shard_index];
 }
 
 pub fn udpSubRingHasPendingIn(shm_ctx: *ShmContext, shard_index: usize) bool {
-    const header = shm_ctx.pool_header orelse return false;
-    if (shard_index >= zabi.shm_pool.MAX_SHM_SHARDS) return false;
-    const sub_ring = &header.udp_rx_sub_rings[shard_index];
+    const rings = shm_ctx.udp_rx_sub_rings orelse return false;
+    if (shard_index >= shardCountIn(shm_ctx)) return false;
+    const sub_ring = &rings[shard_index];
     const r = sub_ring.read_index.load(.monotonic);
     const w = sub_ring.write_index.load(.monotonic);
     return r != w;
@@ -769,9 +847,9 @@ pub fn udpSubRingHasPending(shard_index: usize) bool {
 }
 
 pub fn udpAnySubRingHasPendingIn(shm_ctx: *ShmContext) bool {
-    const header = shm_ctx.pool_header orelse return false;
-    for (0..zabi.shm_pool.MAX_SHM_SHARDS) |s| {
-        const sub_ring = &header.udp_rx_sub_rings[s];
+    const rings = shm_ctx.udp_rx_sub_rings orelse return false;
+    for (0..shardCountIn(shm_ctx)) |s| {
+        const sub_ring = &rings[s];
         const r = sub_ring.read_index.load(.monotonic);
         const w = sub_ring.write_index.load(.monotonic);
         if (r != w) return true;
@@ -785,12 +863,14 @@ pub fn udpAnySubRingHasPending() bool {
 
 /// 检查当前 Worker 专属 Sub-Ring 是否有待处理报文（精准判定，杜绝无流量 Worker 假唤醒空转）
 pub fn udpWorkerSubRingHasPendingIn(shm_ctx: *ShmContext, wid: ?u16) bool {
-    const header = shm_ctx.pool_header orelse return false;
+    const rings = shm_ctx.udp_rx_sub_rings orelse return false;
     const caller_wid = wid orelse tl_worker_id orelse return udpAnySubRingHasPendingIn(shm_ctx);
-    const w_step: usize = if (tl_worker_count > 0) @min(@as(usize, tl_worker_count), zabi.shm_pool.MAX_SHM_SHARDS) else zabi.shm_pool.MAX_SHM_SHARDS;
+    const shard_count = shardCountIn(shm_ctx);
+    if (shard_count == 0) return false;
+    const w_step: usize = if (tl_worker_count > 0) @as(usize, tl_worker_count) else shard_count;
     var s = @as(usize, caller_wid);
-    while (s < zabi.shm_pool.MAX_SHM_SHARDS) : (s += w_step) {
-        const sub_ring = &header.udp_rx_sub_rings[s];
+    while (s < shard_count) : (s += w_step) {
+        const sub_ring = &rings[s];
         if (sub_ring.read_index.load(.monotonic) != sub_ring.write_index.load(.monotonic)) return true;
     }
     return false;
@@ -804,6 +884,9 @@ pub fn poolUdpRxPopBatch(caller_worker_id: ?u16, out_descs: []zabi.shm_pool.ShmU
     if (out_descs.len == 0 or default_context.udp_rx_ring == null or default_context.pool_header == null) return 0;
     const ring = default_context.udp_rx_ring.?;
     const header = default_context.pool_header.?;
+    const rings = default_context.udp_rx_sub_rings orelse return 0;
+    const shard_count = shardCountIn(&default_context);
+    if (shard_count == 0) return 0;
     const sub_cap = header.udp_sub_ring_capacity;
     const sub_mask = header.udp_sub_ring_mask;
     const wid_opt = caller_worker_id orelse tl_worker_id;
@@ -811,13 +894,12 @@ pub fn poolUdpRxPopBatch(caller_worker_id: ?u16, out_descs: []zabi.shm_pool.ShmU
     var total_popped: usize = 0;
     if (wid_opt) |wid| {
         // 严格专属分片绑定：每个 Sub-Ring 只能由唯一的专属 Worker 消费（s % w_step == wid）。
-        // 杜绝多 Worker 跨核抢占同一个 Sub-Ring，保证同一 QUIC/UDP 流的所有报文
-        // 100% 落在同一个 Worker 的 quic_engine 实例上，彻底消除 INGEST_NO_CTX 丢包与握手停滞。
-        // 同时支持当 worker_count < 16 时，按步长覆盖全部 16 个分片，杜绝数据遗留。
-        const w_step: usize = if (tl_worker_count > 0) @min(@as(usize, tl_worker_count), zabi.shm_pool.MAX_SHM_SHARDS) else zabi.shm_pool.MAX_SHM_SHARDS;
+        // 动态 shard_count 下，worker w 拥有 s = w + k * worker_count；当 worker_count 大于
+        // shard_count 时仅前 shard_count 个 worker 拥有队列（配置应保持二者一致）。
+        const w_step: usize = if (tl_worker_count > 0) @as(usize, tl_worker_count) else shard_count;
         var s = @as(usize, wid);
-        while (s < zabi.shm_pool.MAX_SHM_SHARDS and total_popped < out_descs.len) : (s += w_step) {
-            const sub_ring = &header.udp_rx_sub_rings[s];
+        while (s < shard_count and total_popped < out_descs.len) : (s += w_step) {
+            const sub_ring = &rings[s];
             const r_pre = sub_ring.read_index.load(.monotonic);
             const w_pre = sub_ring.write_index.load(.acquire);
             if (r_pre == w_pre) continue;
@@ -853,8 +935,8 @@ pub fn poolUdpRxPopBatch(caller_worker_id: ?u16, out_descs: []zabi.shm_pool.ShmU
     } else {
         // 单线程测试/无 Worker 标识兜底：顺序扫描各环
         var s: usize = 0;
-        while (s < zabi.shm_pool.MAX_SHM_SHARDS and total_popped < out_descs.len) : (s += 1) {
-            const sub_ring = &header.udp_rx_sub_rings[s];
+        while (s < shard_count and total_popped < out_descs.len) : (s += 1) {
+            const sub_ring = &rings[s];
             const r_pre = sub_ring.read_index.load(.monotonic);
             const w_pre = sub_ring.write_index.load(.acquire);
             if (r_pre == w_pre) continue;
@@ -951,17 +1033,20 @@ const UdpClaim = enum { none, leased, reserved };
 fn poolUdpRxForPortImplIn(ctx: *ShmContext, lease_ctx: *@import("udp_lease.zig").UdpLeaseContext, port: u16, out: ?*zabi.shm_pool.ShmUdpDesc, lease: *?*anyopaque, comptime mode: UdpClaim) !bool {
     const ring = ctx.udp_rx_ring orelse return false;
     const header = ctx.pool_header orelse return false;
+    const rings = ctx.udp_rx_sub_rings orelse return false;
+    const shard_count = shardCountIn(ctx);
+    if (shard_count == 0) return false;
     const capacity = header.udp_sub_ring_capacity;
     const mask = header.udp_sub_ring_mask;
     if (capacity == 0 or capacity > zabi.shm_pool.DEFAULT_UDP_SUB_RING_CAPACITY or
         !std.math.isPowerOfTwo(capacity) or mask != capacity - 1) return invalidUdpRingMetadata();
     const step: usize = if (tl_worker_id != null)
-        (if (tl_worker_count > 0) @min(@as(usize, tl_worker_count), zabi.shm_pool.MAX_SHM_SHARDS) else zabi.shm_pool.MAX_SHM_SHARDS)
+        (if (tl_worker_count > 0) @as(usize, tl_worker_count) else shard_count)
     else
         1;
     var shard: usize = if (tl_worker_id) |wid| wid else 0;
-    while (shard < zabi.shm_pool.MAX_SHM_SHARDS) : (shard += step) {
-        const sub = &header.udp_rx_sub_rings[shard];
+    while (shard < shard_count) : (shard += step) {
+        const sub = &rings[shard];
         if (sub.drain_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null) continue;
         defer sub.drain_lock.store(false, .release);
         const read = sub.read_index.load(.monotonic);
@@ -1001,6 +1086,8 @@ fn poolUdpRxForPortImplIn(ctx: *ShmContext, lease_ctx: *@import("udp_lease.zig")
 pub fn poolUdpRxClearPort(port: u16) !usize {
     const ring = default_context.udp_rx_ring orelse return error.NoSharedUdpRing;
     const header = default_context.pool_header orelse return error.NoSharedPoolHeader;
+    const rings = default_context.udp_rx_sub_rings orelse return error.NoSharedUdpRing;
+    const shard_count = shardCountIn(&default_context);
     const capacity = header.udp_sub_ring_capacity;
     if (capacity == 0 or capacity > zabi.shm_pool.DEFAULT_UDP_SUB_RING_CAPACITY or
         !std.math.isPowerOfTwo(capacity) or header.udp_sub_ring_mask != capacity - 1)
@@ -1009,8 +1096,8 @@ pub fn poolUdpRxClearPort(port: u16) !usize {
     }
 
     var removed: usize = 0;
-    for (0..zabi.shm_pool.MAX_SHM_SHARDS) |shard| {
-        const sub = &header.udp_rx_sub_rings[shard];
+    for (0..shard_count) |shard| {
+        const sub = &rings[shard];
         if (sub.drain_lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null) return error.UdpRingBusy;
         defer sub.drain_lock.store(false, .release);
 

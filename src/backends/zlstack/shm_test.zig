@@ -13,6 +13,9 @@ test "P1-3: shm magazine alloc release drain accounting with synthetic pool" {
     const allocator = testing.allocator;
 
     const saved_header = shm.default_context.pool_header;
+    const saved_rx_sub_rings = shm.default_context.rx_sub_rings;
+    const saved_udp_sub_rings = shm.default_context.udp_rx_sub_rings;
+    const saved_shard_count = shm.default_context.shard_count;
     const saved_free_stack = shm.default_context.free_stack;
     const saved_ref_counts = shm.default_context.ref_counts;
     const saved_buffers = shm.default_context.buffers;
@@ -27,6 +30,9 @@ test "P1-3: shm magazine alloc release drain accounting with synthetic pool" {
     defer {
         if (!completed) _ = shm.shmDrainLocalMagazine();
         shm.default_context.pool_header = saved_header;
+        shm.default_context.rx_sub_rings = saved_rx_sub_rings;
+        shm.default_context.udp_rx_sub_rings = saved_udp_sub_rings;
+        shm.default_context.shard_count = saved_shard_count;
         shm.default_context.free_stack = saved_free_stack;
         shm.default_context.ref_counts = saved_ref_counts;
         shm.default_context.buffers = saved_buffers;
@@ -53,6 +59,9 @@ test "P1-3: shm magazine alloc release drain accounting with synthetic pool" {
     @memset(buffers, 0);
 
     shm.default_context.pool_header = header;
+    shm.default_context.rx_sub_rings = null;
+    shm.default_context.udp_rx_sub_rings = null;
+    shm.default_context.shard_count = 0;
     shm.default_context.free_stack = free_stack.ptr;
     shm.default_context.ref_counts = ref_counts.ptr;
     shm.default_context.buffers = buffers.ptr;
@@ -115,6 +124,20 @@ test "P1-3: shm magazine alloc release drain accounting with synthetic pool" {
     shm.clearAppSleeping();
     try testing.expect(!shm.appIsSleeping());
 
+    // Per-worker sleeping bitmask 与 legacy 全置位语义。
+    header.flags.store(0, .seq_cst);
+    const worker_bit_1 = zabi.shm_pool.ShmWakeFlags.appWorkerSleepingBit(1).?;
+    try testing.expectEqual(@as(?u32, null), zabi.shm_pool.ShmWakeFlags.appWorkerSleepingBit(zabi.shm_pool.ShmWakeFlags.MAX_SLEEP_WORKERS));
+    shm.markAppSleepingFor(1);
+    try testing.expect((header.flags.load(.seq_cst) & worker_bit_1) != 0);
+    try testing.expectEqual(@as(u32, 1), header.app_sleeping_count.load(.acquire));
+    shm.clearAppSleepingFor(1);
+    try testing.expect((header.flags.load(.seq_cst) & zabi.shm_pool.ShmWakeFlags.APP_WORKER_SLEEPING_MASK) == 0);
+    shm.markAppSleeping();
+    try testing.expect((header.flags.load(.seq_cst) & zabi.shm_pool.ShmWakeFlags.APP_WORKER_SLEEPING_MASK) == zabi.shm_pool.ShmWakeFlags.APP_WORKER_SLEEPING_MASK);
+    shm.clearAppSleeping();
+    try testing.expect((header.flags.load(.seq_cst) & zabi.shm_pool.ShmWakeFlags.APP_WORKER_SLEEPING_MASK) == 0);
+
     // RX 环双检。
     try testing.expect(!shm.rxRingHasPending());
     header.rx_write_index.store(1, .release);
@@ -137,12 +160,16 @@ test "P1-3: shm magazine alloc release drain accounting with synthetic pool" {
 test "udp: selective receive preserves full ring peers and ownership across wrap" {
     const old_header = shm.default_context.pool_header;
     const old_ring = shm.default_context.udp_rx_ring;
+    const old_udp_sub_rings = shm.default_context.udp_rx_sub_rings;
+    const old_shard_count = shm.default_context.shard_count;
     const old_worker = shm.tl_worker_id;
     const old_buffer_count = shm.default_context.buffer_count;
     const old_buffer_size = shm.default_context.buffer_size;
     defer {
         shm.default_context.pool_header = old_header;
         shm.default_context.udp_rx_ring = old_ring;
+        shm.default_context.udp_rx_sub_rings = old_udp_sub_rings;
+        shm.default_context.shard_count = old_shard_count;
         shm.tl_worker_id = old_worker;
         shm.default_context.buffer_count = old_buffer_count;
         shm.default_context.buffer_size = old_buffer_size;
@@ -150,15 +177,19 @@ test "udp: selective receive preserves full ring peers and ownership across wrap
     const header = try std.testing.allocator.create(shm.ShmPoolHeader);
     defer std.testing.allocator.destroy(header);
     header.* = std.mem.zeroes(shm.ShmPoolHeader);
+    header.shard_count = 4;
     header.udp_sub_ring_capacity = 4;
     header.udp_sub_ring_mask = 3;
-    var ring: [4 * zabi.shm_pool.MAX_SHM_SHARDS]zabi.shm_pool.ShmUdpDesc = undefined;
+    var subrings = std.mem.zeroes([4]zabi.shm_pool.ShmUdpSubRing);
+    var ring: [4 * 4]zabi.shm_pool.ShmUdpDesc = undefined;
     shm.default_context.pool_header = header;
     shm.default_context.udp_rx_ring = &ring;
+    shm.default_context.udp_rx_sub_rings = &subrings;
+    shm.default_context.shard_count = 4;
     shm.default_context.buffer_count = 5;
     shm.default_context.buffer_size = 8;
     shm.tl_worker_id = null;
-    const sub = &header.udp_rx_sub_rings[0];
+    const sub = &subrings[0];
     sub.read_index.store(6, .monotonic);
     sub.write_index.store(10, .monotonic);
     for (0..4) |i| {
@@ -192,6 +223,8 @@ test "udp: selective receive preserves full ring peers and ownership across wrap
 test "udp: clear port drains all full shards and releases only matching buffers" {
     const old_header = shm.default_context.pool_header;
     const old_ring = shm.default_context.udp_rx_ring;
+    const old_udp_sub_rings = shm.default_context.udp_rx_sub_rings;
+    const old_shard_count = shm.default_context.shard_count;
     const old_free_stack = shm.default_context.free_stack;
     const old_ref_counts = shm.default_context.ref_counts;
     const old_buffer_count = shm.default_context.buffer_count;
@@ -202,6 +235,8 @@ test "udp: clear port drains all full shards and releases only matching buffers"
     defer {
         shm.default_context.pool_header = old_header;
         shm.default_context.udp_rx_ring = old_ring;
+        shm.default_context.udp_rx_sub_rings = old_udp_sub_rings;
+        shm.default_context.shard_count = old_shard_count;
         shm.default_context.free_stack = old_free_stack;
         shm.default_context.ref_counts = old_ref_counts;
         shm.default_context.buffer_count = old_buffer_count;
@@ -214,11 +249,13 @@ test "udp: clear port drains all full shards and releases only matching buffers"
     const header = try std.testing.allocator.create(shm.ShmPoolHeader);
     defer std.testing.allocator.destroy(header);
     header.* = std.mem.zeroes(shm.ShmPoolHeader);
+    header.shard_count = 4;
     header.udp_sub_ring_capacity = 4;
     header.udp_sub_ring_mask = 3;
     header.buffer_count = 16;
 
-    var ring: [4 * zabi.shm_pool.MAX_SHM_SHARDS]zabi.shm_pool.ShmUdpDesc = undefined;
+    var subrings = std.mem.zeroes([4]zabi.shm_pool.ShmUdpSubRing);
+    var ring: [4 * 4]zabi.shm_pool.ShmUdpDesc = undefined;
     var free_stack: [16]u32 = undefined;
     var ref_counts: [16]std.atomic.Value(u32) = undefined;
     for (&ref_counts) |*ref_count| ref_count.* = std.atomic.Value(u32).init(0);
@@ -226,6 +263,8 @@ test "udp: clear port drains all full shards and releases only matching buffers"
     header.free_stack_top = 7;
     shm.default_context.pool_header = header;
     shm.default_context.udp_rx_ring = &ring;
+    shm.default_context.udp_rx_sub_rings = &subrings;
+    shm.default_context.shard_count = 4;
     shm.default_context.free_stack = &free_stack;
     shm.default_context.ref_counts = &ref_counts;
     shm.default_context.buffer_count = 16;
@@ -238,7 +277,7 @@ test "udp: clear port drains all full shards and releases only matching buffers"
     const descriptors = [_][4]u16{ .{ 77, 88, 77, 88 }, .{ 88, 77, 88, 77 } };
     var next_slot: u32 = 1;
     for (shards, 0..) |shard, group| {
-        const sub = &header.udp_rx_sub_rings[shard];
+        const sub = &subrings[shard];
         const read: u64 = if (group == 0) 6 else 14;
         sub.read_index.store(read, .monotonic);
         sub.write_index.store(read + 4, .monotonic);
@@ -259,7 +298,7 @@ test "udp: clear port drains all full shards and releases only matching buffers"
         try std.testing.expectEqual(expected, ref_counts[slot].load(.acquire));
     }
     for (shards) |shard| {
-        const sub = &header.udp_rx_sub_rings[shard];
+        const sub = &subrings[shard];
         const read = sub.read_index.load(.acquire);
         try std.testing.expectEqual(@as(u64, 2), sub.write_index.load(.acquire) -% read);
         for (0..2) |i| {
@@ -272,6 +311,8 @@ test "udp: clear port drains all full shards and releases only matching buffers"
 test "udp: clear port reports contention and malformed shared ring metadata" {
     const old_header = shm.default_context.pool_header;
     const old_ring = shm.default_context.udp_rx_ring;
+    const old_udp_sub_rings = shm.default_context.udp_rx_sub_rings;
+    const old_shard_count = shm.default_context.shard_count;
     const old_free_stack = shm.default_context.free_stack;
     const old_ref_counts = shm.default_context.ref_counts;
     const old_buffer_count = shm.default_context.buffer_count;
@@ -280,6 +321,8 @@ test "udp: clear port reports contention and malformed shared ring metadata" {
     defer {
         shm.default_context.pool_header = old_header;
         shm.default_context.udp_rx_ring = old_ring;
+        shm.default_context.udp_rx_sub_rings = old_udp_sub_rings;
+        shm.default_context.shard_count = old_shard_count;
         shm.default_context.free_stack = old_free_stack;
         shm.default_context.ref_counts = old_ref_counts;
         shm.default_context.buffer_count = old_buffer_count;
@@ -290,10 +333,12 @@ test "udp: clear port reports contention and malformed shared ring metadata" {
     const header = try std.testing.allocator.create(shm.ShmPoolHeader);
     defer std.testing.allocator.destroy(header);
     header.* = std.mem.zeroes(shm.ShmPoolHeader);
+    header.shard_count = 4;
     header.udp_sub_ring_capacity = 4;
     header.udp_sub_ring_mask = 3;
     header.buffer_count = 4;
-    var ring: [4 * zabi.shm_pool.MAX_SHM_SHARDS]zabi.shm_pool.ShmUdpDesc = undefined;
+    var subrings = std.mem.zeroes([4]zabi.shm_pool.ShmUdpSubRing);
+    var ring: [4 * 4]zabi.shm_pool.ShmUdpDesc = undefined;
     var free_stack: [4]u32 = [_]u32{0} ** 4;
     var ref_counts: [4]std.atomic.Value(u32) = undefined;
     for (&ref_counts) |*ref_count| ref_count.* = std.atomic.Value(u32).init(0);
@@ -304,9 +349,11 @@ test "udp: clear port reports contention and malformed shared ring metadata" {
     shm.g_magazine_capacity = 0;
     shm.default_context.pool_header = header;
     shm.default_context.udp_rx_ring = &ring;
+    shm.default_context.udp_rx_sub_rings = &subrings;
+    shm.default_context.shard_count = 4;
 
     for ([_]usize{ 0, 3 }) |shard| {
-        const sub = &header.udp_rx_sub_rings[shard];
+        const sub = &subrings[shard];
         const read: u64 = if (shard == 0) 0 else 4;
         sub.read_index.store(read, .monotonic);
         sub.write_index.store(read + 1, .monotonic);
@@ -316,13 +363,13 @@ test "udp: clear port reports contention and malformed shared ring metadata" {
         ring[shard * 4 + (read & 3)] = desc;
         ref_counts[desc.slot_id].store(1, .release);
     }
-    const contended = &header.udp_rx_sub_rings[2];
+    const contended = &subrings[2];
     contended.drain_lock.store(true, .release);
     try std.testing.expectError(error.UdpRingBusy, shm.poolUdpRxClearPort(1234));
-    try std.testing.expectEqual(@as(u64, 1), header.udp_rx_sub_rings[0].read_index.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 1), subrings[0].read_index.load(.acquire));
     contended.drain_lock.store(false, .release);
     try std.testing.expectEqual(@as(usize, 1), try shm.poolUdpRxClearPort(1234));
-    try std.testing.expectEqual(@as(u64, 5), header.udp_rx_sub_rings[3].read_index.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 5), subrings[3].read_index.load(.acquire));
 
     shm.default_context.udp_rx_ring = null;
     try std.testing.expectError(error.NoSharedUdpRing, shm.poolUdpRxClearPort(1234));
@@ -337,13 +384,15 @@ test "udp: clear port reports contention and malformed shared ring metadata" {
     header.udp_sub_ring_mask = 2;
     try std.testing.expectError(error.InvalidUdpRingMetadata, shm.poolUdpRxClearPort(1234));
     header.udp_sub_ring_mask = 3;
-    header.udp_rx_sub_rings[1].write_index.store(5, .monotonic);
+    subrings[1].write_index.store(5, .monotonic);
     try std.testing.expectError(error.InvalidUdpRingMetadata, shm.poolUdpRxClearPort(1234));
 }
 
 test "udp: clear port preserves descriptors when their buffers cannot be released" {
     const old_header = shm.default_context.pool_header;
     const old_ring = shm.default_context.udp_rx_ring;
+    const old_udp_sub_rings = shm.default_context.udp_rx_sub_rings;
+    const old_shard_count = shm.default_context.shard_count;
     const old_free_stack = shm.default_context.free_stack;
     const old_ref_counts = shm.default_context.ref_counts;
     const old_buffer_count = shm.default_context.buffer_count;
@@ -352,6 +401,8 @@ test "udp: clear port preserves descriptors when their buffers cannot be release
     defer {
         shm.default_context.pool_header = old_header;
         shm.default_context.udp_rx_ring = old_ring;
+        shm.default_context.udp_rx_sub_rings = old_udp_sub_rings;
+        shm.default_context.shard_count = old_shard_count;
         shm.default_context.free_stack = old_free_stack;
         shm.default_context.ref_counts = old_ref_counts;
         shm.default_context.buffer_count = old_buffer_count;
@@ -362,22 +413,26 @@ test "udp: clear port preserves descriptors when their buffers cannot be release
     const header = try std.testing.allocator.create(shm.ShmPoolHeader);
     defer std.testing.allocator.destroy(header);
     header.* = std.mem.zeroes(shm.ShmPoolHeader);
+    header.shard_count = 4;
     header.udp_sub_ring_capacity = 4;
     header.udp_sub_ring_mask = 3;
     header.buffer_count = 4;
-    var ring: [4 * zabi.shm_pool.MAX_SHM_SHARDS]zabi.shm_pool.ShmUdpDesc = undefined;
+    var subrings = std.mem.zeroes([4]zabi.shm_pool.ShmUdpSubRing);
+    var ring: [4 * 4]zabi.shm_pool.ShmUdpDesc = undefined;
     var free_stack: [4]u32 = [_]u32{0} ** 4;
     var ref_counts: [4]std.atomic.Value(u32) = undefined;
     for (&ref_counts) |*ref_count| ref_count.* = std.atomic.Value(u32).init(0);
     shm.default_context.pool_header = header;
     shm.default_context.udp_rx_ring = &ring;
+    shm.default_context.udp_rx_sub_rings = &subrings;
+    shm.default_context.shard_count = 4;
     shm.default_context.free_stack = &free_stack;
     shm.default_context.ref_counts = &ref_counts;
     shm.default_context.buffer_count = 4;
     shm.default_context.buffer_size = 2048;
     shm.g_magazine_capacity = 0;
 
-    const sub = &header.udp_rx_sub_rings[0];
+    const sub = &subrings[0];
     var desc = std.mem.zeroes(zabi.shm_pool.ShmUdpDesc);
     desc.dst_port = 4321;
     desc.slot_id = 1;

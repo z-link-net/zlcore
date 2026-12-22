@@ -218,10 +218,23 @@ pub inline fn peekPendingAcceptListenerId() ?u64 {
 inline fn installShmAcceptedConnIn(zlctx: *ZlstackContext, entry: zabi.shm_control.AppAcceptEntry) bool {
     const conn_id = entry.conn_id;
     const queue_id = entry.queue_id;
-    var mixed = zlctx.runtime_ctx.conn_owner_counter.fetchAdd(1, .monotonic) ^ 0x9E3779B97F4A7C15;
-    mixed ^= mixed >> 17;
-    mixed ^= mixed >> 31;
-    const conn_owner: u16 = @intCast(mixed % @as(u64, @intCast(@max(zlctx.runtime_ctx.worker_count, 1))));
+    const total_workers_u64: u64 = @max(zlctx.runtime_ctx.registered_worker_count.load(.acquire), @max(zlctx.runtime_ctx.worker_count, 1));
+    const total_workers: u16 = @intCast(total_workers_u64);
+    const shard_count = shm.shardCountIn(zlctx.shm_ctx);
+    const conn_owner: u16 = blk: {
+        // 连接归属与 daemon 的 app shard（= SHM RX 子环编号）对齐：
+        // worker 数 ≤ shard 数时令 owner = shard_id % worker_count，使该连接的
+        // RX 描述符落在 owner 自己的子环/本地事件队列上，避免跨 worker
+        // queue_eventfd 唤醒与事件转交（实测约 47k/s 的 eventfd 写）。
+        // worker 多于 shard 时保留 round-robin 维持负载均衡。
+        if (shard_count > 0 and total_workers_u64 <= shard_count) {
+            break :blk @intCast(@as(usize, entry.shard_id) % @as(usize, total_workers));
+        }
+        var mixed = zlctx.runtime_ctx.conn_owner_counter.fetchAdd(1, .monotonic) ^ 0x9E3779B97F4A7C15;
+        mixed ^= mixed >> 17;
+        mixed ^= mixed >> 31;
+        break :blk @intCast(mixed % total_workers_u64);
+    };
 
     const c = conn.allocConnIn(zlctx.conn_ctx) catch {
         // OOM: 环上已弹出的 daemon 侧连接无法本地承载，异步 close 回收。
@@ -368,10 +381,17 @@ fn acceptBatchImplIn(zlctx: *ZlstackContext, listener_id: u64, max_count: usize,
         }
         out_conns[i] = conn_id;
 
-        var mixed = zlctx.runtime_ctx.conn_owner_counter.fetchAdd(1, .monotonic) ^ 0x9E3779B97F4A7C15;
-        mixed ^= mixed >> 17;
-        mixed ^= mixed >> 31;
-        const conn_owner: u16 = @intCast(mixed % @as(u64, @intCast(@max(zlctx.runtime_ctx.worker_count, 1))));
+        const total_workers_u64: u64 = @max(zlctx.runtime_ctx.registered_worker_count.load(.acquire), @max(zlctx.runtime_ctx.worker_count, 1));
+        const shard_count = shm.shardCountIn(zlctx.shm_ctx);
+        const conn_owner: u16 = blk: {
+            if (shard_count > 0 and total_workers_u64 <= shard_count) {
+                break :blk @intCast(@as(usize, resp.queue_ids[i]) % @as(usize, total_workers_u64));
+            }
+            var mixed = zlctx.runtime_ctx.conn_owner_counter.fetchAdd(1, .monotonic) ^ 0x9E3779B97F4A7C15;
+            mixed ^= mixed >> 17;
+            mixed ^= mixed >> 31;
+            break :blk @intCast(mixed % total_workers_u64);
+        };
 
         const c = conn.allocConnIn(zlctx.conn_ctx) catch |err| {
             // OOM: daemon 侧该连接已建立（eventfds 已送达本进程），通过 close

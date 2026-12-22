@@ -475,15 +475,17 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     }
     try testing.expectEqual(@as(usize, 0), shm.localMagazineCount());
     header.* = std.mem.zeroes(shm.ShmPoolHeader);
+    header.shard_count = 4;
     header.buffer_count = 5;
     header.buffer_size = 8;
     header.udp_sub_ring_capacity = 4;
     header.udp_sub_ring_mask = 3;
+    var subrings = std.mem.zeroes([4]zabi.shm_pool.ShmUdpSubRing);
     var refs: [5]std.atomic.Value(u32) = undefined;
     for (&refs) |*ref| ref.* = .init(1);
     var free_stack: [5]u32 = undefined;
     var backing: [40]u8 = @splat(0);
-    var ring: [4 * zabi.shm_pool.MAX_SHM_SHARDS]zabi.shm_pool.ShmUdpDesc = undefined;
+    var ring: [4 * 4]zabi.shm_pool.ShmUdpDesc = undefined;
     for (0..4) |i| {
         ring[i] = std.mem.zeroes(zabi.shm_pool.ShmUdpDesc);
         ring[i].slot_id = @intCast(i + 1);
@@ -492,9 +494,11 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
         ring[i].data_len = 1;
         backing[(i + 1) * 8] = @intCast('a' + i);
     }
-    header.udp_rx_sub_rings[0].write_index.store(4, .release);
+    subrings[0].write_index.store(4, .release);
     shm.default_context = .{
         .pool_header = header,
+        .udp_rx_sub_rings = &subrings,
+        .shard_count = 4,
         .udp_rx_ring = &ring,
         .buffers = &backing,
         .ref_counts = &refs,
@@ -540,22 +544,22 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     corrupt.dst_port = 41001;
     corrupt.data_offset = 7;
     corrupt.data_len = 2;
-    const read_before = header.udp_rx_sub_rings[0].read_index.load(.acquire);
+    const read_before = subrings[0].read_index.load(.acquire);
     ring[read_before & 3] = corrupt;
-    header.udp_rx_sub_rings[0].write_index.store(read_before + 1, .release);
+    subrings[0].write_index.store(read_before + 1, .release);
     try testing.expectError(error.InvalidUdpDescriptor, udp.udpRecv(first_handle, &output));
     try testing.expectError(error.InvalidUdpDescriptor, udp.recvZc(first_handle));
     try testing.expectError(error.InvalidUdpDescriptor, udp.recvUdpZc(first_handle));
     try testing.expectError(error.InvalidUdpDescriptor, shm.poolUdpRxClearPort(41001));
     var views: [1]@import("../../traits/socket.zig").UdpDatagramView = undefined;
     try testing.expectEqual(@as(usize, 0), udp.recvUdpBatchZc(first_handle, &views));
-    try testing.expectEqual(read_before, header.udp_rx_sub_rings[0].read_index.load(.acquire));
+    try testing.expectEqual(read_before, subrings[0].read_index.load(.acquire));
     try testing.expectEqual(@as(u32, 1), refs[corrupt_slot].load(.acquire));
     ring[read_before & 3].slot_id = 0;
     try testing.expectError(error.InvalidUdpDescriptor, udp.udpRecv(first_handle, &output));
     ring[read_before & 3].slot_id = header.buffer_count;
     try testing.expectError(error.InvalidUdpDescriptor, udp.udpRecv(first_handle, &output));
-    try testing.expectEqual(read_before, header.udp_rx_sub_rings[0].read_index.load(.acquire));
+    try testing.expectEqual(read_before, subrings[0].read_index.load(.acquire));
     ring[read_before & 3].slot_id = corrupt_slot;
     ring[read_before & 3].data_offset = 0;
     ring[read_before & 3].data_len = 1;
@@ -566,7 +570,7 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     // 批次返回其有效前缀，不消费损坏后缀。
     const prefix_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
     const suffix_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
-    const batch_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
+    const batch_read = subrings[0].read_index.load(.acquire);
     var item = std.mem.zeroes(zabi.shm_pool.ShmUdpDesc);
     item.dst_port = 41001;
     item.slot_id = prefix_slot;
@@ -576,10 +580,10 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     item.data_offset = 7;
     item.data_len = 2;
     ring[(batch_read + 1) & 3] = item;
-    header.udp_rx_sub_rings[0].write_index.store(batch_read + 2, .release);
+    subrings[0].write_index.store(batch_read + 2, .release);
     var pair: [2]@import("../../traits/socket.zig").UdpDatagramView = undefined;
     try testing.expectEqual(@as(usize, 1), udp.recvUdpBatchZc(first_handle, &pair));
-    try testing.expectEqual(batch_read + 1, header.udp_rx_sub_rings[0].read_index.load(.acquire));
+    try testing.expectEqual(batch_read + 1, subrings[0].read_index.load(.acquire));
     try testing.expectError(error.InvalidUdpDescriptor, udp.udpRecv(first_handle, &output));
     transfer.releaseZcBuffer(pair[0].lease_handle.?);
     ring[(batch_read + 1) & 3].data_offset = 0;
@@ -590,13 +594,13 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
 
     // 可拷贝的零拷贝视图不得两次归还同一池槽位。
     const leased_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
-    const lease_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
+    const lease_read = subrings[0].read_index.load(.acquire);
     var lease_desc = std.mem.zeroes(zabi.shm_pool.ShmUdpDesc);
     lease_desc.slot_id = leased_slot;
     lease_desc.dst_port = 41001;
     lease_desc.data_len = 1;
     ring[lease_read & 3] = lease_desc;
-    header.udp_rx_sub_rings[0].write_index.store(lease_read + 1, .release);
+    subrings[0].write_index.store(lease_read + 1, .release);
     const duplicate = try udp.recvUdpZc(first_handle);
     _ = shm.shmDrainLocalMagazine();
     transfer.releaseZcBuffer(duplicate.lease_handle.?);
@@ -610,18 +614,18 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     const reused_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
     shm.g_magazine_batch_refill = saved_refill;
     try testing.expectEqual(leased_slot, reused_slot);
-    const reused_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
+    const reused_read = subrings[0].read_index.load(.acquire);
     ring[reused_read & 3] = lease_desc;
-    header.udp_rx_sub_rings[0].write_index.store(reused_read + 1, .release);
+    subrings[0].write_index.store(reused_read + 1, .release);
     const current = try udp.recvUdpZc(first_handle);
     // 槽位被租用时，重复描述符不能被消费。
-    const busy_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
+    const busy_read = subrings[0].read_index.load(.acquire);
     ring[busy_read & 3] = lease_desc;
-    header.udp_rx_sub_rings[0].write_index.store(busy_read + 1, .release);
+    subrings[0].write_index.store(busy_read + 1, .release);
     try testing.expectError(error.UdpLeaseBusy, udp.recvUdpZc(first_handle));
     try testing.expectError(error.UdpLeaseBusy, udp.udpRecv(first_handle, &output));
     try testing.expectError(error.UdpLeaseBusy, shm.poolUdpRxClearPort(41001));
-    try testing.expectEqual(busy_read, header.udp_rx_sub_rings[0].read_index.load(.acquire));
+    try testing.expectEqual(busy_read, subrings[0].read_index.load(.acquire));
     const before_stale_release = shm.localMagazineCount();
     transfer.releaseZcBuffer(duplicate.lease_handle.?);
     try testing.expectEqual(before_stale_release, shm.localMagazineCount());
@@ -629,10 +633,10 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     try testing.expectError(error.UdpLeaseBusy, udp.recvUdpZc(first_handle));
     try testing.expectError(error.UdpLeaseBusy, udp.udpRecv(first_handle, &output));
     try testing.expectError(error.UdpLeaseBusy, shm.poolUdpRxClearPort(41001));
-    try testing.expectEqual(busy_read, header.udp_rx_sub_rings[0].read_index.load(.acquire));
+    try testing.expectEqual(busy_read, subrings[0].read_index.load(.acquire));
     try testing.expectEqual(before_stale_release, shm.localMagazineCount());
     // 测试夹具可证明重复项是合成的并恢复它。
-    header.udp_rx_sub_rings[0].read_index.store(busy_read + 1, .release);
+    subrings[0].read_index.store(busy_read + 1, .release);
     @import("udp_lease.zig").testOnlyUnquarantine(reused_slot);
     shm.shmReleaseBuffer(reused_slot);
     _ = shm.shmDrainLocalMagazine();
@@ -641,17 +645,17 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     // 拷贝/清理预留在归还前也会阻止零拷贝认领。
     const reserved_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
     lease_desc.slot_id = reserved_slot;
-    const reserved_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
+    const reserved_read = subrings[0].read_index.load(.acquire);
     ring[reserved_read & 3] = lease_desc;
-    header.udp_rx_sub_rings[0].write_index.store(reserved_read + 1, .release);
+    subrings[0].write_index.store(reserved_read + 1, .release);
     try @import("udp_lease.zig").reserve(reserved_slot);
     try testing.expectError(error.UdpLeaseBusy, udp.recvUdpZc(first_handle));
     try testing.expectEqual(@as(usize, 0), udp.recvUdpBatchZc(first_handle, &pair));
     try testing.expectError(error.UdpLeaseBusy, shm.poolUdpRxClearPort(41001));
-    try testing.expectEqual(reserved_read, header.udp_rx_sub_rings[0].read_index.load(.acquire));
+    try testing.expectEqual(reserved_read, subrings[0].read_index.load(.acquire));
     try testing.expectError(error.UdpLeaseBusy, @import("udp_lease.zig").releaseReserved(reserved_slot));
     try testing.expectError(error.UdpLeaseBusy, udp.recvUdpZc(first_handle));
-    header.udp_rx_sub_rings[0].read_index.store(reserved_read + 1, .release);
+    subrings[0].read_index.store(reserved_read + 1, .release);
     @import("udp_lease.zig").testOnlyUnquarantine(reserved_slot);
     shm.shmReleaseBuffer(reserved_slot);
     _ = shm.shmDrainLocalMagazine();
@@ -660,9 +664,9 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     // 两个并发释放中恰好只有一个将槽位归还到池。
     const concurrent_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
     lease_desc.slot_id = concurrent_slot;
-    const concurrent_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
+    const concurrent_read = subrings[0].read_index.load(.acquire);
     ring[concurrent_read & 3] = lease_desc;
-    header.udp_rx_sub_rings[0].write_index.store(concurrent_read + 1, .release);
+    subrings[0].write_index.store(concurrent_read + 1, .release);
     const concurrent = try udp.recvUdpZc(first_handle);
     _ = shm.shmDrainLocalMagazine();
     const Release = struct {
@@ -684,16 +688,16 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     defer shm.g_magazine_batch_refill = saved_refill;
     const old_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
     lease_desc.slot_id = old_slot;
-    const old_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
+    const old_read = subrings[0].read_index.load(.acquire);
     ring[old_read & 3] = lease_desc;
-    header.udp_rx_sub_rings[0].write_index.store(old_read + 1, .release);
+    subrings[0].write_index.store(old_read + 1, .release);
     const old_view = try udp.recvUdpZc(first_handle);
     transfer.releaseZcBuffer(old_view.lease_handle.?);
     const live_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(old_slot, live_slot);
-    const late_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
+    const late_read = subrings[0].read_index.load(.acquire);
     ring[late_read & 3] = lease_desc;
-    header.udp_rx_sub_rings[0].write_index.store(late_read + 1, .release);
+    subrings[0].write_index.store(late_read + 1, .release);
     const stale_view = try udp.recvUdpZc(first_handle);
     transfer.releaseZcBuffer(stale_view.lease_handle.?);
     const alias_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;

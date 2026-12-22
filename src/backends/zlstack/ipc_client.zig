@@ -520,6 +520,10 @@ pub fn initRuntimeWithRegistrationDeadlineIn(zlctx: *ZlstackContext, deadline_ms
 
     // 此后的指针发布不可失败；校验错误不会留下指向已撤销映射的全局状态。
     zlctx.shm_ctx.pool_header = header;
+    const shard_count: usize = header.shard_count;
+    zlctx.shm_ctx.shard_count = shard_count;
+    zlctx.shm_ctx.rx_sub_rings = @as([*]zabi.shm_pool.ShmSubRing, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + reg.rx_sub_rings)))))[0..shard_count].ptr;
+    zlctx.shm_ctx.udp_rx_sub_rings = @as([*]zabi.shm_pool.ShmSubRing, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + reg.udp_rx_sub_rings)))))[0..shard_count].ptr;
 
     zlctx.shm_ctx.rx_ring = @as([*]shm.ShmSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + reg.rx_ring)))));
     zlctx.shm_ctx.tx_ring = @as([*]shm.ShmSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + reg.tx_ring)))));

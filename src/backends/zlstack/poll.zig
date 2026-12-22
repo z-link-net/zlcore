@@ -50,13 +50,24 @@ pub fn waitOnReady(worker_id: u16) !usize {
     return waitOnReadyIn(default_zlstack_context, worker_id);
 }
 
+/// 在等待/返回边界落盘延迟聚合的 TX eventfd 通知。
+/// 信号风暴可能耗尽有界的 eventfd 写重试：仍持有待重试的共享 fd 唤醒时不要睡眠。
+inline fn flushPendingTxNotifyBoundary(zlctx: *ZlstackContext) !void {
+    if (!transfer.hasPendingTxNotify()) return;
+    transfer.flushPendingTxNotify();
+    if (transfer.hasPendingTxNotifyIn(zlctx.conn_ctx)) return error.WouldBlock;
+}
+
 fn waitOnImplIn(zlctx: *ZlstackContext, worker_id: u16, timeout_ms: i32, kernel_ready: bool) !usize {
     try ipc_client.initRuntimeWithContext(zlctx);
-    // P0-PERF: 准备等待或出队前，排空所有延迟聚合的 TX eventfd 通知
-    transfer.flushPendingTxNotify();
-    // 信号风暴可能耗尽有界的 eventfd 写重试。
-    // 本线程仍持有待重试的共享 fd 唤醒时不要睡眠。
-    if (transfer.hasPendingTxNotifyIn(zlctx.conn_ctx)) return error.WouldBlock;
+    // P0-PERF: TX eventfd 通知按批量聚合，不再每次 waitOn 入口无条件 write。
+    // busy 快路径（仍有 RX/本地事件）每 16 轮兜底 flush 一次以限定延迟；
+    // 无即时工作时在进入 epoll_wait/空闲返回前必定 flush（见下方边界）。
+    const tlr = struct {
+        threadlocal var tx_batch_tick: u32 = 0;
+    };
+    tlr.tx_batch_tick +%= 1;
+    const tx_flush_periodic = (tlr.tx_batch_tick & 15) == 0;
     const actual_id = runtime.getActualWorkerIdIn(zlctx.runtime_ctx, worker_id);
     const ws = &zlctx.worker_ctx.states[actual_id % zlctx.worker_ctx.states.len];
     ws.wait_mutex.lock();
@@ -69,7 +80,7 @@ fn waitOnImplIn(zlctx: *ZlstackContext, worker_id: u16, timeout_ms: i32, kernel_
     var fast_drained: usize = 0;
     var control_retry = false;
     if (shm.rxRingHasPendingIn(zlctx.shm_ctx)) {
-        const drained = event_queue.drainRxForWaitIn(zlctx, worker_id);
+        const drained = event_queue.drainRxOwnForWaitIn(zlctx, worker_id);
         fast_drained = drained.consumed;
         control_retry = drained.control_retry;
     }
@@ -80,6 +91,7 @@ fn waitOnImplIn(zlctx: *ZlstackContext, worker_id: u16, timeout_ms: i32, kernel_
         ws.busy_empty_streak = 0;
         ws.busy_skip_quota = 0;
         zlctx.close_queue_ctx.flush();
+        if (tx_flush_periodic) try flushPendingTxNotifyBoundary(zlctx);
         return fast_drained;
     }
 
@@ -92,8 +104,12 @@ fn waitOnImplIn(zlctx: *ZlstackContext, worker_id: u16, timeout_ms: i32, kernel_
         ws.busy_empty_streak = 0;
         ws.busy_skip_quota = 0;
         zlctx.close_queue_ctx.flush();
+        if (tx_flush_periodic) try flushPendingTxNotifyBoundary(zlctx);
         return local_ready + pending_accepts;
     }
+
+    // 无即时 RX/本地工作：进入 epoll_wait 或空闲返回前落盘累积的 TX eventfd 通知。
+    try flushPendingTxNotifyBoundary(zlctx);
 
     // 优化项 14：busy-poll 系统调用自适应消除
     // 只有在距离上一次建连活动超过 2000ms（进入稳态长连接传输）时，才启动系统调用跳过配额。
@@ -141,21 +157,21 @@ fn waitOnImplIn(zlctx: *ZlstackContext, worker_id: u16, timeout_ms: i32, kernel_
     if (timeout_ms != 0) {
         ws.busy_empty_streak = 0;
         ws.busy_skip_quota = 0;
-        shm.markAppSleeping();
+        shm.markAppSleepingFor(worker_id);
         sleeping_marked = true;
 
         const cur_local = if (ws.event_queue.items.len > ws.event_head) ws.event_queue.items.len - ws.event_head else 0;
         const my_udp_has_pending = shm.udpWorkerSubRingHasPendingIn(zlctx.shm_ctx, worker_id);
         const rx_pending = shm.rxRingHasPendingIn(zlctx.shm_ctx);
         if (cur_local > 0 or rx_pending or my_udp_has_pending) {
-            const drained: event_queue.RxDrain = if (rx_pending) event_queue.drainRxForWaitIn(zlctx, worker_id) else .{};
+            const drained: event_queue.RxDrain = if (rx_pending) event_queue.drainRxOwnForWaitIn(zlctx, worker_id) else .{};
             control_retry = control_retry or drained.control_retry;
             zlctx.close_queue_ctx.flush();
             const after_local = if (ws.event_queue.items.len > ws.event_head) ws.event_queue.items.len - ws.event_head else 0;
             if (drained.consumed > 0 or after_local > 0 or my_udp_has_pending) {
                 // 真正拿到了属于当前 Worker 的数据或事件，取消睡眠标记并返回就绪数量
                 sleeping_marked = false;
-                shm.clearAppSleeping();
+                shm.clearAppSleepingFor(worker_id);
                 return if (drained.consumed > 0) drained.consumed else if (after_local > 0) after_local else 1;
             }
             // 环上可能为其它 Worker 属下的未分配帧或空闲差值，当前 Worker 未取到任何事件，继续进入 epoll_wait 睡眠
@@ -164,7 +180,10 @@ fn waitOnImplIn(zlctx: *ZlstackContext, worker_id: u16, timeout_ms: i32, kernel_
 
     // P1-PERF: 使用每 worker 独立 epoll（未初始化时回退共享 backend epoll）。
     const epoll_fd = if (ws.epoll_fd >= 0) ws.epoll_fd else zlctx.ipc_ctx.backend_epoll_fd;
-    if (epoll_fd < 0) return error.EpollWaitFailed;
+    if (epoll_fd < 0) {
+        if (sleeping_marked) shm.clearAppSleepingFor(worker_id);
+        return error.EpollWaitFailed;
+    }
 
     var ev_count: usize = 0;
     if (should_syscall) {
@@ -189,7 +208,7 @@ fn waitOnImplIn(zlctx: *ZlstackContext, worker_id: u16, timeout_ms: i32, kernel_
             @as(usize, @bitCast(@as(isize, wait_ms))),
         );
         if (sleeping_marked) {
-            shm.clearAppSleeping();
+            shm.clearAppSleepingFor(worker_id);
             sleeping_marked = false;
         }
         if (do_poll_profile) {
@@ -276,13 +295,16 @@ fn waitOnImplIn(zlctx: *ZlstackContext, worker_id: u16, timeout_ms: i32, kernel_
                 };
             }
             // P0-UDP: 唤醒持有就绪 UDP 数据包的目标 Shard Worker
-            const w_count = if (shm.tl_worker_count > 0) shm.tl_worker_count else (if (zlctx.runtime_ctx.worker_count > 0) @as(u16, @intCast(zlctx.runtime_ctx.worker_count)) else 1);
-            for (0..zabi.shm_pool.MAX_SHM_SHARDS) |s| {
-                if (shm.udpSubRingHasPending(s)) {
-                    const target_w: u16 = if (w_count >= zabi.shm_pool.MAX_SHM_SHARDS)
-                        @intCast(s % zabi.shm_pool.MAX_SHM_SHARDS)
-                    else
-                        @intCast(s % w_count);
+            const w_count: usize = if (shm.tl_worker_count > 0)
+                @as(usize, shm.tl_worker_count)
+            else if (zlctx.runtime_ctx.worker_count > 0)
+                zlctx.runtime_ctx.worker_count
+            else
+                1;
+            const shard_count = shm.shardCountIn(zlctx.shm_ctx);
+            for (0..shard_count) |s| {
+                if (shm.udpSubRingHasPendingIn(zlctx.shm_ctx, s)) {
+                    const target_w: u16 = @intCast(s % w_count);
 
                     if (target_w == worker_id) {
                         count += 1;
@@ -301,7 +323,7 @@ fn waitOnImplIn(zlctx: *ZlstackContext, worker_id: u16, timeout_ms: i32, kernel_
     // 因此只需在事件循环结束后调用一次即可，循环内逐事件调用是冗余的
     // （多事件时对同一 ring 重复 pop，加剧多 worker CAS 争用）。
     if (shm.rxRingHasPendingIn(zlctx.shm_ctx)) {
-        count += event_queue.drainRxRingForWorkerIn(zlctx, worker_id);
+        count += event_queue.drainRxOwnForWaitIn(zlctx, worker_id).consumed;
     }
     if (shm.udpWorkerSubRingHasPendingIn(zlctx.shm_ctx, worker_id)) {
         count += 1;

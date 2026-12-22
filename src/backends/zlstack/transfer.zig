@@ -69,8 +69,17 @@ pub fn notifyTxFd(tx_fd: i32) void {
     notifyTxFdIn(&conn.default_conn_table, tx_fd);
 }
 
+inline fn shouldDeferSharedTxNotify(owner: *conn.ConnTableContext, tx_fd: i32) bool {
+    if (tx_fd < 0 or tx_fd != owner.ipc_ctx.app_tx_eventfd) return false;
+    const header = owner.shm_ctx.pool_header orelse return false;
+    const flags = header.flags.load(.seq_cst);
+    if ((flags & zabi.shm_pool.ShmWakeFlags.DAEMON_WAKE_AWARE) == 0) return false;
+    return (flags & zabi.shm_pool.ShmWakeFlags.DAEMON_SLEEPING) == 0;
+}
+
 pub fn notifyTxFdIn(owner: *conn.ConnTableContext, tx_fd: i32) void {
     if (tx_fd < 0) return;
+    if (shouldDeferSharedTxNotify(owner, tx_fd)) return;
     addPendingTxFd(tx_fd, owner);
     tl_pending_tx_notifies += 1;
     if (tl_pending_tx_notifies >= TX_NOTIFY_BATCH_THRESHOLD) {
@@ -109,6 +118,9 @@ fn flushPendingTxNotifyWith(comptime writeFn: anytype) void {
                 // 的替换 fd。
                 swallowed.note(.tx_eventfd_notify);
                 continue;
+            }
+            if (owner) |o| {
+                if (shouldDeferSharedTxNotify(o, ufd)) continue;
             }
             const err = writeTxEventfd(ufd, writeFn);
             _ = stats.ipc_tx_eventfd_write.fetchAdd(1, .monotonic);
@@ -213,6 +225,40 @@ test "transfer: deferred wake cannot hit a reused eventfd after session close" {
     var value: u64 = 0;
     const result = std.os.linux.read(new_fd, @ptrCast(&value), @sizeOf(u64));
     try std.testing.expectEqual(std.os.linux.E.AGAIN, std.os.linux.errno(result));
+}
+
+test "transfer: shared app tx wake defers while daemon is awake and flushes while sleeping" {
+    const Fake = struct {
+        var attempts: usize = 0;
+        fn write(_: i32, _: [*]const u8, _: usize) usize {
+            attempts += 1;
+            return @sizeOf(u64);
+        }
+    };
+    flushPendingTxNotify();
+    Fake.attempts = 0;
+    var header = std.mem.zeroes(zabi.shm_pool.ShmPoolHeader);
+    header.flags = std.atomic.Value(u32).init(zabi.shm_pool.ShmWakeFlags.DAEMON_WAKE_AWARE);
+    const saved_header = shm.default_context.pool_header;
+    defer shm.default_context.pool_header = saved_header;
+    const saved_fd = ipc.default_ipc.app_tx_eventfd;
+    defer ipc.default_ipc.app_tx_eventfd = saved_fd;
+    const saved_state = runtime.default_runtime.init_state.swap(@intFromEnum(runtime.InitState.ready), .acq_rel);
+    defer runtime.default_runtime.init_state.store(saved_state, .release);
+    ipc.default_ipc.app_tx_eventfd = 123456;
+    shm.default_context.pool_header = &header;
+
+    notifyTxFdIn(&conn.default_conn_table, 123456);
+    try std.testing.expect(!hasPendingTxNotify());
+    flushPendingTxNotifyWith(Fake.write);
+    try std.testing.expectEqual(@as(usize, 0), Fake.attempts);
+
+    _ = header.flags.fetchOr(zabi.shm_pool.ShmWakeFlags.DAEMON_SLEEPING, .seq_cst);
+    notifyTxFdIn(&conn.default_conn_table, 123456);
+    try std.testing.expect(hasPendingTxNotify());
+    flushPendingTxNotifyWith(Fake.write);
+    try std.testing.expectEqual(@as(usize, 1), Fake.attempts);
+    try std.testing.expect(!hasPendingTxNotify());
 }
 
 test "transfer: interrupted eventfd wake retries and reports exhaustion" {
@@ -324,9 +370,9 @@ pub fn sendIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, conn_i
     _ = stats.ipc_tx_push_ok.fetchAdd(1, .monotonic);
 
     // P0-PERF 优化: 并入 notifyTxFd 批量聚合——累计 64 次才 flush 一次，
-    // 由 waitOn 循环边界（poll.zig:24）与 sendBatchMulti 尾部兜底落盘，
-    // 消除逐 send() 一次 eventfd write syscall 的开销。
-    // 活跃度保障: 事件循环每次回到 waitOn 时无条件 flushPendingTxNotify，
+    // 由 poll.waitOn 在无即时 RX/本地工作边界 flush，busy 快路径每 16 轮兜底，
+    // 消除逐 send()/逐批响应一次 eventfd write syscall 的开销。
+    // 活跃度保障: waitOn 进入阻塞/epoll_wait 前必定 flushPendingTxNotify，
     // 故批处理不会造成 TX 数据滞留。
     if (c.tx_eventfd >= 0) notifyTxFdIn(conn_ctx, c.tx_eventfd);
 
@@ -375,6 +421,12 @@ pub fn sendLentIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, co
 
 const RingDrain = struct {
     fn run(_: *conn.Connection, zlctx: *ZlstackContext) usize {
+        // 在 worker 线程上执行同步补捞时使用当前线程的 worker 身份，走 own-only
+        // drain：避免 caller=null 让 noteWake 对 owner（含自己）无条件写
+        // queue_eventfd，并避免跨环窃取他 worker 的 RX 描述符。
+        if (shm.tl_worker_id) |wid| {
+            return event_queue.drainRxOwnForWaitIn(zlctx, wid).consumed;
+        }
         return event_queue.drainRxRingForWorkerIn(zlctx, null);
     }
 };
@@ -810,7 +862,13 @@ pub fn sendBatchMultiIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableConte
     }
     tl_pending_tx_notifies += pushed;
 
-    flushPendingTxNotify();
+    // 仅累计到批量阈值再落盘：原实现在此处无条件 flush，使每批响应都触发一次
+    // eventfd_write 系统调用（实测 zlwebserver 约 1.5 次 write()/请求、108k/s）。
+    // 活跃度由 poll.waitOn 保证：无即时 RX/本地工作时必定 flush，busy 快路径
+    // 每 16 轮兜底 flush 一次，持续繁忙流则由本阈值（64）兜底。
+    if (tl_pending_tx_notifies >= TX_NOTIFY_BATCH_THRESHOLD) {
+        flushPendingTxNotify();
+    }
 
     return pushed;
 }

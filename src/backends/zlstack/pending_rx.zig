@@ -254,6 +254,9 @@ const PendingRxTestFixture = struct {
     saved_shards: [PENDING_RX_SHARDS]PendingRxShard,
     saved_header: @TypeOf(shm.default_context.pool_header),
     saved_ring: @TypeOf(shm.default_context.rx_ring),
+    saved_rx_sub_rings: @TypeOf(shm.default_context.rx_sub_rings),
+    saved_udp_sub_rings: @TypeOf(shm.default_context.udp_rx_sub_rings),
+    saved_shard_count: usize,
     saved_refs: @TypeOf(shm.default_context.ref_counts),
     saved_free: @TypeOf(shm.default_context.free_stack),
     saved_buffers: @TypeOf(shm.default_context.buffers),
@@ -270,6 +273,9 @@ const PendingRxTestFixture = struct {
             .saved_shards = default_pending_rx.shards,
             .saved_header = shm.default_context.pool_header,
             .saved_ring = shm.default_context.rx_ring,
+            .saved_rx_sub_rings = shm.default_context.rx_sub_rings,
+            .saved_udp_sub_rings = shm.default_context.udp_rx_sub_rings,
+            .saved_shard_count = shm.default_context.shard_count,
             .saved_refs = shm.default_context.ref_counts,
             .saved_free = shm.default_context.free_stack,
             .saved_buffers = shm.default_context.buffers,
@@ -286,6 +292,9 @@ const PendingRxTestFixture = struct {
         default_pending_rx.last_cleanup_ms.store(0, .release);
         shm.default_context.pool_header = self.pool.header;
         shm.default_context.rx_ring = self.pool.rx_ring.ptr;
+        shm.default_context.rx_sub_rings = self.pool.rx_sub_rings.ptr;
+        shm.default_context.udp_rx_sub_rings = self.pool.udp_rx_sub_rings.ptr;
+        shm.default_context.shard_count = self.pool.header.shard_count;
         shm.default_context.ref_counts = self.pool.ref_counts.ptr;
         shm.default_context.free_stack = self.pool.free_stack.ptr;
         shm.default_context.buffers = self.pool.buffers.ptr;
@@ -311,6 +320,9 @@ const PendingRxTestFixture = struct {
         default_pending_rx.last_cleanup_ms.store(self.saved_cleanup, .release);
         shm.default_context.pool_header = self.saved_header;
         shm.default_context.rx_ring = self.saved_ring;
+        shm.default_context.rx_sub_rings = self.saved_rx_sub_rings;
+        shm.default_context.udp_rx_sub_rings = self.saved_udp_sub_rings;
+        shm.default_context.shard_count = self.saved_shard_count;
         shm.default_context.ref_counts = self.saved_refs;
         shm.default_context.free_stack = self.saved_free;
         shm.default_context.buffers = self.saved_buffers;
@@ -382,7 +394,7 @@ test "pending_rx: pending RX map and list OOM keep ring ownership and retry with
         try testing.expect(fixture.pool.rxPushShard(0, fixture.descriptor(id, 2)));
         try testing.expect(fixture.pool.rxPushShard(1, fixture.descriptor(healthy.conn_id, 3)));
         try testing.expectEqual(@as(usize, 1), event_queue.drainRxRingForWorker(0));
-        try testing.expectEqual(@as(u64, 0), fixture.pool.header.rx_sub_rings[0].read_index.load(.acquire));
+        try testing.expectEqual(@as(u64, 0), fixture.pool.rx_sub_rings[0].read_index.load(.acquire));
         for (1..4) |i| try testing.expectEqual(@as(u32, 2), fixture.pool.ref_counts[i].load(.acquire));
         try testing.expect(!healthy.rx_failed);
         try testing.expectEqual(@as(usize, 1), healthy.rx_descs.items.len);
@@ -390,7 +402,7 @@ test "pending_rx: pending RX map and list OOM keep ring ownership and retry with
         failing.fail_index = std.math.maxInt(usize);
         failing.resize_fail_index = std.math.maxInt(usize);
         try testing.expectEqual(@as(usize, 2), event_queue.drainRxRingForWorker(0));
-        try testing.expectEqual(@as(u64, 2), fixture.pool.header.rx_sub_rings[0].read_index.load(.acquire));
+        try testing.expectEqual(@as(u64, 2), fixture.pool.rx_sub_rings[0].read_index.load(.acquire));
         var accepted = testConnection(id);
         try conn.putConnCached(id, &accepted);
         defer cleanTestConnection(&accepted);
@@ -464,7 +476,7 @@ test "pending_rx: pending RX timeout retains terminal identity and bounds unknow
     const extra_id = id + fixture.pool.header.ring_capacity;
     try testing.expect(fixture.pool.rxPushShard(0, .{ .conn_id = extra_id, .buf_index = 0, .offset = 0, .len = 0, .flags = ShmDescriptor.FLAG_FIN }));
     try testing.expectEqual(@as(usize, 0), event_queue.drainRxRingForWorker(0));
-    try testing.expectEqual(@as(u64, 0), fixture.pool.header.rx_sub_rings[0].read_index.load(.acquire));
+    try testing.expectEqual(@as(u64, 0), fixture.pool.rx_sub_rings[0].read_index.load(.acquire));
     try testing.expectEqual(fixture.pool.header.ring_capacity, pendingRxEntryCount());
     var accepted = testConnection(id);
     try conn.putConnCached(id, &accepted);
@@ -597,7 +609,7 @@ test "pending_rx: pending RX ring transaction excludes a competing consumer unti
     try testing.expect(fixture.pool.rxPushShard(0, fixture.descriptor(0xF360, 1)));
     const thread = try std.Thread.spawn(.{}, Probe.run, .{&probe});
     while (probe.stage.load(.acquire) != 1) std.atomic.spinLoopHint();
-    const read_before = fixture.pool.header.rx_sub_rings[0].read_index.load(.acquire);
+    const read_before = fixture.pool.rx_sub_rings[0].read_index.load(.acquire);
     const competing = shm.poolRxConsumeForWorker(0, &probe, Probe.consume);
     probe.stage.store(2, .release);
     thread.join();
@@ -605,7 +617,7 @@ test "pending_rx: pending RX ring transaction excludes a competing consumer unti
     try testing.expectEqual(@as(usize, 0), competing);
     try testing.expectEqual(@as(usize, 1), probe.consumed);
     try testing.expectEqual(@as(usize, 1), probe.calls.load(.monotonic));
-    try testing.expectEqual(@as(u64, 1), fixture.pool.header.rx_sub_rings[0].read_index.load(.acquire));
+    try testing.expectEqual(@as(u64, 1), fixture.pool.rx_sub_rings[0].read_index.load(.acquire));
     try testing.expectEqual(@as(u32, 1), fixture.pool.ref_counts[1].load(.acquire));
 }
 
@@ -625,7 +637,7 @@ test "pending_rx: pending RX list growth OOM keeps its queued prefix and retries
     try testing.expectEqual(@as(usize, 0), event_queue.drainRxRingForWorker(0));
     try testing.expectEqual(capacity, testPeekPendingRx(id).?.len);
     try testing.expectEqual(capacity, default_pending_rx.descriptor_count.load(.monotonic));
-    try testing.expectEqual(@as(u64, 0), fixture.pool.header.rx_sub_rings[0].read_index.load(.acquire));
+    try testing.expectEqual(@as(u64, 0), fixture.pool.rx_sub_rings[0].read_index.load(.acquire));
     for (1..capacity + 2) |i| try testing.expectEqual(@as(u32, 2), fixture.pool.ref_counts[i].load(.acquire));
     failing.fail_index = std.math.maxInt(usize);
     failing.resize_fail_index = std.math.maxInt(usize);
