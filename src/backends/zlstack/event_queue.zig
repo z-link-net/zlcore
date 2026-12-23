@@ -350,7 +350,8 @@ const RxConsumer = struct {
     conn_ctx: *conn.ConnTableContext,
     pending_rx_ctx: *pending_rx.PendingRxContext,
     wake_mask: u128 = 0,
-    recent_conns: [64]u64 = [_]u64{0} ** 64,
+    // 只读写 [0..recent_count) 前缀；避免每次 drain 初始化时 memset 512B。
+    recent_conns: [64]u64 = undefined,
     recent_count: usize = 0,
     control_retry: bool = false,
 

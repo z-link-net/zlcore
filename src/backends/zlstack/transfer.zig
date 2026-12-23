@@ -668,12 +668,26 @@ pub fn setZeroCopyTx(enabled: bool) void {
     g_zero_copy_tx = enabled;
 }
 
+/// 环境变量覆盖值只解析一次(-1 未解析 / 0 未设置 / 1 强制关 / 2 强制开)；
+/// sendBatchMulti 每批调用本函数，perf 显示每次 getenv 占 web 侧 ~1.3% CPU。
+var g_env_zero_copy_tx = std.atomic.Value(i8).init(-1);
+
 pub fn isZeroCopyTxEnabled() bool {
-    if (std.c.getenv("ZLWEBSERVER_ZERO_COPY_TX")) |ptr| {
-        const v = std.mem.span(ptr);
-        if (std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "false")) return false;
-        if (std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true")) return true;
+    var state = g_env_zero_copy_tx.load(.monotonic);
+    if (state == -1) {
+        state = 0;
+        if (std.c.getenv("ZLWEBSERVER_ZERO_COPY_TX")) |ptr| {
+            const v = std.mem.span(ptr);
+            if (std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "false")) {
+                state = 1;
+            } else if (std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true")) {
+                state = 2;
+            }
+        }
+        g_env_zero_copy_tx.store(state, .monotonic);
     }
+    if (state == 1) return false;
+    if (state == 2) return true;
     return g_zero_copy_tx;
 }
 
