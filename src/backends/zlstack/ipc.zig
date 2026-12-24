@@ -59,6 +59,11 @@ pub const IpcContext = struct {
     /// App 级共享通知通道（替代逐连接 eventfd）。
     app_rx_eventfd: i32 = -1,
     app_tx_eventfd: i32 = -1,
+    /// Stage3-①: daemon 下发的 per-worker RX 唤醒 eventfd（register_app 响应
+    /// fd[2..]，仅当 NEG_CAP_WORKER_RX_EFD 置位）。worker w 只等待
+    /// app_rx_worker_eventfds[w % app_rx_worker_count]，RX 数据面唤醒无惊群。
+    app_rx_worker_eventfds: [zabi.ipc.MAX_WORKER_RX_EFDS]i32 = [_]i32{-1} ** zabi.ipc.MAX_WORKER_RX_EFDS,
+    app_rx_worker_count: u32 = 0,
     /// 本上下文的在途控制命令槽位（0 = 空闲）。
     in_flight_slot: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     /// 串行化本上下文的关闭/拆除。
@@ -129,7 +134,26 @@ pub const IpcContext = struct {
         if (self.queue_eventfd >= 0) _ = std.os.linux.close(self.queue_eventfd);
         if (self.app_rx_eventfd >= 0) _ = std.os.linux.close(self.app_rx_eventfd);
         if (self.app_tx_eventfd >= 0 and self.app_tx_eventfd != self.app_rx_eventfd) _ = std.os.linux.close(self.app_tx_eventfd);
+        for (0..@min(@as(usize, @intCast(self.app_rx_worker_count)), self.app_rx_worker_eventfds.len)) |i| {
+            if (self.app_rx_worker_eventfds[i] >= 0) _ = std.os.linux.close(self.app_rx_worker_eventfds[i]);
+        }
         self.* = .{};
+    }
+
+    /// 本 worker 的 per-worker RX 唤醒 fd；未协商时 -1。
+    pub inline fn appRxWorkerEventfd(self: *const IpcContext, worker_id: u16) i32 {
+        const n: usize = @intCast(self.app_rx_worker_count);
+        if (n == 0) return -1;
+        return self.app_rx_worker_eventfds[@mod(@as(usize, worker_id), n)];
+    }
+
+    /// 判断 fd 是否 per-worker RX 唤醒 fd（防止 per-conn 清理路径误关）。
+    pub fn isAppRxWorkerEventfd(self: *const IpcContext, fd: i32) bool {
+        if (fd < 0) return false;
+        for (0..@min(@as(usize, @intCast(self.app_rx_worker_count)), self.app_rx_worker_eventfds.len)) |i| {
+            if (self.app_rx_worker_eventfds[i] == fd) return true;
+        }
+        return false;
     }
 };
 
@@ -262,16 +286,16 @@ pub fn createBackendPoller() !void {
 
 pub fn drainEventfd(fd: i32) void {
     var counter: u64 = undefined;
-    while (true) {
-        const rc = std.os.linux.read(fd, @ptrCast(&counter), @sizeOf(u64));
-        const errno = std.os.linux.errno(rc);
-        if (errno == .SUCCESS) continue;
-        if (errno == .AGAIN) return;
-        // P1-2: 非 EAGAIN 错误（EBADF/EIO 等）不应被静默吞掉，至少计数留痕。
-        // 使用 swallowed.note 而非日志，因为此函数在热路径（每轮 waitOn）调用。
-        swallowed.note(.ipc_best_effort);
-        return;
-    }
+    // 所有链路 eventfd 均以默认 counter 模式创建（无 EFD_SEMAPHORE）：一次 read
+    // 返回并清零整个计数；此前的 while(read()!=EAGAIN) 在每次唤醒多一次必然
+    // EAGAIN 的 read 系统调用（strace 中 read EAGAIN ~49%，即该冗余读取）。
+    // 读后新到达的计数由 level-triggered epoll 在下轮 waitOn 立即再次就绪。
+    const rc = std.os.linux.read(fd, @ptrCast(&counter), @sizeOf(u64));
+    const errno = std.os.linux.errno(rc);
+    if (errno == .SUCCESS or errno == .AGAIN) return;
+    // P1-2: 非 EAGAIN 错误（EBADF/EIO 等）不应被静默吞掉，至少计数留痕。
+    // 使用 swallowed.note 而非日志，因为此函数在热路径（每轮 waitOn）调用。
+    swallowed.note(.ipc_best_effort);
 }
 
 fn decodeIpcMsgType(raw: u8) ?zabi.ipc.IpcMsgType {
@@ -461,7 +485,9 @@ pub fn recvIpcRecordNonBlocking(fd: i32) !?IpcRecord {
     // register_app 共享通道模式返回 2 个 fd（rx/tx eventfd），旧模式返回 0 个 fd；
     // 批量 accept 在共享通道模式返回 0 个 fd，旧模式返回 2*count 个 fd。
     if (record.header.msg_type == .register_app) {
-        if (record.fd_count != 2 and record.fd_count != 0) return error.UnexpectedFdCount;
+        // 共享通道 2 fd；legacy 0 fd；Stage3-① per-worker 唤醒为 2..2+MAX。
+        if (record.fd_count != 0 and record.fd_count < 2) return error.UnexpectedFdCount;
+        if (record.fd_count > 2 + zabi.ipc.MAX_WORKER_RX_EFDS) return error.UnexpectedFdCount;
     } else if (record.header.msg_type == .share_umem) {
         // 历史任务15: 成功时 1 个 UMEM memfd，失败时 0 个。
         if (record.fd_count > 1) return error.UnexpectedFdCount;

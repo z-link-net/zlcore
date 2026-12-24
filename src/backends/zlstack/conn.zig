@@ -231,8 +231,8 @@ pub fn closeQuiescedSocketsIn(table: *ConnTableContext) void {
             const c = entry.*;
             const rx = c.rx_eventfd;
             const tx = c.tx_eventfd;
-            if (rx >= 0 and rx != table.ipc_ctx.app_rx_eventfd and rx != table.ipc_ctx.app_tx_eventfd) _ = std.os.linux.close(rx);
-            if (tx >= 0 and tx != rx and tx != table.ipc_ctx.app_rx_eventfd and tx != table.ipc_ctx.app_tx_eventfd) _ = std.os.linux.close(tx);
+            if (rx >= 0 and rx != table.ipc_ctx.app_rx_eventfd and rx != table.ipc_ctx.app_tx_eventfd and !table.ipc_ctx.isAppRxWorkerEventfd(rx)) _ = std.os.linux.close(rx);
+            if (tx >= 0 and tx != rx and tx != table.ipc_ctx.app_rx_eventfd and tx != table.ipc_ctx.app_tx_eventfd and !table.ipc_ctx.isAppRxWorkerEventfd(tx)) _ = std.os.linux.close(tx);
             c.rx_eventfd = -1;
             c.tx_eventfd = -1;
             c.setState(.closed);

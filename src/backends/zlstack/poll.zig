@@ -52,6 +52,45 @@ pub fn waitOnReady(worker_id: u16) !usize {
 
 /// 在等待/返回边界落盘延迟聚合的 TX eventfd 通知。
 /// 信号风暴可能耗尽有界的 eventfd 写重试：仍持有待重试的共享 fd 唤醒时不要睡眠。
+/// 线程本地 poll 统计批量提交：g_poll_* 计数全部集中在 stats.zig 同几行
+/// cache line，4 个 worker 每次 waitOn/唤醒都做 fetchAdd 会造成跨核弹跳
+/// （web profile 中 poll.waitOn 约 3.5%）。改为每 256 次 waitOn 一次性刷新；
+/// 诊断指标允许最多滞后 255 次调用/worker。
+const PollStatsBatch = struct {
+    calls: u64 = 0,
+    sys_calls: u64 = 0,
+    sys_time_total_ns: u64 = 0,
+    sys_time_max_ns: u64 = 0,
+    event_count: u64 = 0,
+    empty_count: u64 = 0,
+    wake_eventfd: u64 = 0,
+    wake_uds: u64 = 0,
+    wake_rx: u64 = 0,
+};
+threadlocal var poll_stats: PollStatsBatch = .{};
+threadlocal var poll_sample_tick: u32 = 0;
+const POLL_STATS_FLUSH_MASK: u64 = 0xFF;
+
+inline fn flushPollStats() void {
+    if (poll_stats.calls != 0) _ = stats.g_poll_calls.fetchAdd(poll_stats.calls, .monotonic);
+    if (poll_stats.sys_calls != 0) _ = stats.g_poll_sys_calls.fetchAdd(poll_stats.sys_calls, .monotonic);
+    if (poll_stats.sys_time_total_ns != 0) _ = stats.g_poll_sys_time_total_ns.fetchAdd(poll_stats.sys_time_total_ns, .monotonic);
+    if (poll_stats.sys_time_max_ns != 0) {
+        var cur_max = stats.g_poll_sys_time_max_ns.load(.monotonic);
+        while (poll_stats.sys_time_max_ns > cur_max) {
+            if (stats.g_poll_sys_time_max_ns.cmpxchgWeak(cur_max, poll_stats.sys_time_max_ns, .monotonic, .monotonic)) |actual| {
+                cur_max = actual;
+            } else break;
+        }
+    }
+    if (poll_stats.event_count != 0) _ = stats.g_poll_event_count.fetchAdd(poll_stats.event_count, .monotonic);
+    if (poll_stats.empty_count != 0) _ = stats.g_poll_empty_count.fetchAdd(poll_stats.empty_count, .monotonic);
+    if (poll_stats.wake_eventfd != 0) _ = stats.g_poll_wake_eventfd.fetchAdd(poll_stats.wake_eventfd, .monotonic);
+    if (poll_stats.wake_uds != 0) _ = stats.g_poll_wake_uds.fetchAdd(poll_stats.wake_uds, .monotonic);
+    if (poll_stats.wake_rx != 0) _ = stats.g_poll_wake_rx.fetchAdd(poll_stats.wake_rx, .monotonic);
+    poll_stats = .{};
+}
+
 inline fn flushPendingTxNotifyBoundary(zlctx: *ZlstackContext) !void {
     if (!transfer.hasPendingTxNotify()) return;
     transfer.flushPendingTxNotify();
@@ -73,7 +112,9 @@ fn waitOnImplIn(zlctx: *ZlstackContext, worker_id: u16, timeout_ms: i32, kernel_
     ws.wait_mutex.lock();
     defer ws.wait_mutex.unlock();
 
-    _ = stats.g_poll_calls.fetchAdd(1, .monotonic);
+    poll_stats.calls += 1;
+    if ((poll_stats.calls & POLL_STATS_FLUSH_MASK) == 0) flushPollStats();
+    poll_sample_tick +%= 1;
 
     // P0-PERF: 快速路径 1：优先从共享内存 RX 环批量拉取就绪事件（最大化批处理吞吐量，0 系统调用）
     // 传入当前 worker_id，对自己属下的连接 0 次唤醒系统调用，外部 worker 批量去重唤醒
@@ -190,8 +231,7 @@ fn waitOnImplIn(zlctx: *ZlstackContext, worker_id: u16, timeout_ms: i32, kernel_
         // P0-PERF 2026-09-01: clock_gettime 采样化。perf 实测每次 waitOn 前后
         // 两次 clock_gettime 占 ~5.6% CPU（vDSO 虽有 ~20-30ns，但高频 busy-poll
         // 下放大明显）。仅在每 256 次 poll 中采样一次计时，其余迭代跳过 syscall。
-        const poll_call_snapshot = stats.g_poll_calls.load(.monotonic);
-        const do_poll_profile = (poll_call_snapshot & 0xFF) == 0;
+        const do_poll_profile = (poll_sample_tick & 0xFF) == 0;
         var poll_start: u64 = 0;
         if (do_poll_profile) {
             var ts_start: std.os.linux.timespec = undefined;
@@ -217,16 +257,9 @@ fn waitOnImplIn(zlctx: *ZlstackContext, worker_id: u16, timeout_ms: i32, kernel_
             const poll_end: u64 = @as(u64, @intCast(ts_end.sec)) * 1_000_000_000 + @as(u64, @intCast(ts_end.nsec));
             if (poll_end >= poll_start) {
                 const elapsed_ns = poll_end - poll_start;
-                _ = stats.g_poll_sys_calls.fetchAdd(1, .monotonic);
-                _ = stats.g_poll_sys_time_total_ns.fetchAdd(elapsed_ns, .monotonic);
-                var cur_max = stats.g_poll_sys_time_max_ns.load(.monotonic);
-                while (elapsed_ns > cur_max) {
-                    if (stats.g_poll_sys_time_max_ns.cmpxchgWeak(cur_max, elapsed_ns, .monotonic, .monotonic)) |actual| {
-                        cur_max = actual;
-                    } else {
-                        break;
-                    }
-                }
+                poll_stats.sys_calls += 1;
+                poll_stats.sys_time_total_ns +%= elapsed_ns;
+                if (elapsed_ns > poll_stats.sys_time_max_ns) poll_stats.sys_time_max_ns = elapsed_ns;
             }
         }
         const err = std.os.linux.errno(rc);
@@ -237,9 +270,9 @@ fn waitOnImplIn(zlctx: *ZlstackContext, worker_id: u16, timeout_ms: i32, kernel_
         } else {
             ev_count = @intCast(rc);
         }
-        _ = stats.g_poll_event_count.fetchAdd(@intCast(ev_count), .monotonic);
+        poll_stats.event_count += @intCast(ev_count);
         if (ev_count == 0) {
-            _ = stats.g_poll_empty_count.fetchAdd(1, .monotonic);
+            poll_stats.empty_count += 1;
             if (timeout_ms == 0) {
                 ws.busy_empty_streak +%= 1;
                 if (ws.busy_empty_streak >= 4) {
@@ -265,10 +298,10 @@ fn waitOnImplIn(zlctx: *ZlstackContext, worker_id: u16, timeout_ms: i32, kernel_
         }
         const fd = event.data.fd;
         if (fd == (if (ws.queue_eventfd >= 0) ws.queue_eventfd else zlctx.ipc_ctx.queue_eventfd)) {
-            _ = stats.g_poll_wake_eventfd.fetchAdd(1, .monotonic);
+            poll_stats.wake_eventfd += 1;
             ipc.drainEventfd(fd);
         } else if (ipc_client.isUdsFd(fd)) {
-            _ = stats.g_poll_wake_uds.fetchAdd(1, .monotonic);
+            poll_stats.wake_uds += 1;
             // P0-PERF: 移除 control_mutex — pumpIpc 只在 zlctx.ipc_ctx.uds_fd 上做非阻塞
             // recvmsg；在途命令槽位是 std.atomic.Value + CAS 占用，这里的
             // acquire-load 窥视不需要 mutex 保护。
@@ -283,8 +316,8 @@ fn waitOnImplIn(zlctx: *ZlstackContext, worker_id: u16, timeout_ms: i32, kernel_
                     return err;
                 };
             }
-        } else if (fd == zlctx.ipc_ctx.app_rx_eventfd) {
-            _ = stats.g_poll_wake_rx.fetchAdd(1, .monotonic);
+        } else if (fd == zlctx.ipc_ctx.app_rx_eventfd or fd == zlctx.ipc_ctx.appRxWorkerEventfd(worker_id)) {
+            poll_stats.wake_rx += 1;
             ipc.drainEventfd(fd);
             if (ipc_client.hasPendingAccepts()) {
                 event_queue.enqueueLocalEventIn(zlctx, worker_id, .{
@@ -314,7 +347,7 @@ fn waitOnImplIn(zlctx: *ZlstackContext, worker_id: u16, timeout_ms: i32, kernel_
                 }
             }
         } else {
-            _ = stats.g_poll_wake_rx.fetchAdd(1, .monotonic);
+            poll_stats.wake_rx += 1;
             ipc.drainEventfd(fd);
         }
     }

@@ -129,6 +129,28 @@ pub var ipc_tx_eventfd_write: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var ipc_tx_eventfd_skipped: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var ipc_rx_pop_count: std.atomic.Value(u64) = .{ .raw = 0 };
 
+// threadlocal 批量计数：ipc_tx_push_ok/ipc_rx_pop_count 与 g_poll_* 同属
+// stats.zig 热 cache line，4 个 worker 每次 send/drain 直接 fetchAdd 会产生
+// 跨核弹跳；本地累加到 >=64 再一次性发布（诊断指标允许最多滞后 63/worker）。
+threadlocal var tl_tx_push_ok: u64 = 0;
+threadlocal var tl_rx_pop_count: u64 = 0;
+
+pub inline fn noteTxPushOk(n: u64) void {
+    tl_tx_push_ok += n;
+    if (tl_tx_push_ok >= 64) {
+        _ = ipc_tx_push_ok.fetchAdd(tl_tx_push_ok, .monotonic);
+        tl_tx_push_ok = 0;
+    }
+}
+
+pub inline fn noteRxPopCount(n: u64) void {
+    tl_rx_pop_count += n;
+    if (tl_rx_pop_count >= 64) {
+        _ = ipc_rx_pop_count.fetchAdd(tl_rx_pop_count, .monotonic);
+        tl_rx_pop_count = 0;
+    }
+}
+
 const XdpDebugInfo = extern struct {
     rx_seen_packets: u64,
     rx_dropped_sys: u64,

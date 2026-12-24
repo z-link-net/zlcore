@@ -475,7 +475,20 @@ fn drainRxRingDetailedIn(zlctx: *ZlstackContext, caller_worker_id: ?u16, rx_allo
 
 fn drainRxRingDetailedModeIn(zlctx: *ZlstackContext, caller_worker_id: ?u16, rx_allocator: std.mem.Allocator, event_allocator: std.mem.Allocator, own_only: bool) RxDrain {
     if (@as(runtime.InitState, @enumFromInt(zlctx.runtime_ctx.init_state.load(.acquire))) != .ready) return .{};
-    var consumer = RxConsumer{ .zlctx = zlctx, .caller_worker_id = caller_worker_id, .rx_allocator = rx_allocator, .event_allocator = event_allocator, .conn_ctx = zlctx.conn_ctx, .pending_rx_ctx = zlctx.pending_rx_ctx };
+    // 显式逐字段初始化（不用结构体字面量默认值）:LLVM 在字面量含
+    // `recent_conns = undefined` 时会把它与相邻 `recent_count = 0` 的零写
+    // 合并为整段 520B memset,每次 drain 都清零一遍大数组（profile 中 web
+    // 侧 memset 占 5.7%）。逐字段赋值后跳过 recent_conns 初始化。
+    var consumer: RxConsumer = undefined;
+    consumer.zlctx = zlctx;
+    consumer.caller_worker_id = caller_worker_id;
+    consumer.rx_allocator = rx_allocator;
+    consumer.event_allocator = event_allocator;
+    consumer.conn_ctx = zlctx.conn_ctx;
+    consumer.pending_rx_ctx = zlctx.pending_rx_ctx;
+    consumer.wake_mask = 0;
+    consumer.recent_count = 0;
+    consumer.control_retry = false;
     var count: usize = 0;
     while (true) {
         const consumed = if (own_only)
@@ -483,7 +496,7 @@ fn drainRxRingDetailedModeIn(zlctx: *ZlstackContext, caller_worker_id: ?u16, rx_
         else
             shm.poolRxConsumeForWorkerIn(zlctx.shm_ctx, caller_worker_id, &consumer, RxConsumer.consume);
         if (consumed == 0) break;
-        _ = stats.ipc_rx_pop_count.fetchAdd(consumed, .monotonic);
+        stats.noteRxPopCount(consumed);
         count += consumed;
         for (0..128) |bit| {
             if (consumer.wake_mask & (@as(u128, 1) << @intCast(bit)) != 0)

@@ -212,7 +212,9 @@ fn registerAppOnFdIn(zlctx: *ZlstackContext, fd: i32, pid: i32, worker_count: u3
         // 事件（Accept/Close）。daemon 协商器会将 capacity 向上对齐到 2 的幂且
         // 不超过 131072；旧版 daemon（仅支持 v1）会忽略此字段并回退到 32768。
         .min_ring_capacity = 131072,
-        .requested_abi_version = zabi.ipc.ABI_VERSION_REQUEST_PEER_PASSTHROUGH_V2,
+        // Stage3-①: 请求 per-worker RX 唤醒 eventfd（旧 daemon 忽略更高版本值，
+        // peer_passthrough_v2 判定为 >=3 仍然成立）。
+        .requested_abi_version = zabi.ipc.ABI_VERSION_REQUEST_WORKER_RX_EFD,
     };
     return issueIpcCommandWithDeadlineIn(zlctx, fd, RegisterAppResp, .register_app, req, &zlctx.ipc_ctx.app_rx_eventfd, &zlctx.ipc_ctx.app_tx_eventfd, deadline_ms);
 }
@@ -704,7 +706,7 @@ pub fn waitForIpcResponseOnConn(c: *ipc.IpcConnection, pending: *PendingCommand)
 
 // 在请求的两个输出都填充前，record 持有其描述符。
 // 出错时，由调用方的 closeFds defer 负责每个 fd。
-pub fn decodeCommandResponse(comptime Resp: type, msg_type: IpcMsgType, record: *ipc.IpcRecord, rx_fd_out: ?*i32, tx_fd_out: ?*i32) !Resp {
+pub fn decodeCommandResponse(comptime Resp: type, msg_type: IpcMsgType, record: *ipc.IpcRecord, rx_fd_out: ?*i32, tx_fd_out: ?*i32, ipc_ctx_in: ?*ipc.IpcContext) !Resp {
     if (rx_fd_out) |out| out.* = -1;
     if (tx_fd_out) |out| out.* = -1;
     var legacy_storage: Resp = undefined;
@@ -728,16 +730,38 @@ pub fn decodeCommandResponse(comptime Resp: type, msg_type: IpcMsgType, record: 
         if (comptime Resp != RegisterAppResp) return error.InvalidResponse;
         // 旧版注册可以合法地使用每连接 eventfd。
         if (response.status == 0) {
-            if (record.fd_count != 0 and record.fd_count != 2) return error.InvalidResponse;
+            if (record.fd_count != 0 and record.fd_count < 2) return error.InvalidResponse;
+            if (record.fd_count > 2 + zabi.ipc.MAX_WORKER_RX_EFDS) return error.InvalidResponse;
         } else if (record.fd_count != 0) return error.InvalidResponse;
     }
     if (record.fd_count != 0) {
-        if (record.fd_count != 2) return error.InvalidResponse;
+        if (record.fd_count < 2) return error.InvalidResponse;
         const rx = rx_fd_out orelse return error.InvalidResponse;
         const tx = tx_fd_out orelse return error.InvalidResponse;
         if (rx == tx or record.fds[0] < 0 or record.fds[1] < 0 or record.fds[0] == record.fds[1]) return error.InvalidResponse;
         rx.* = record.fds[0];
         tx.* = record.fds[1];
+        // Stage3-①: register_app 响应 fd[2..] 为 per-worker RX eventfd，
+        // 仅当 daemon 宣告 NEG_CAP_WORKER_RX_EFD 时安装；多余/未协商 fd 关闭。
+        if (comptime Resp == RegisterAppResp) {
+            const extra: usize = record.fd_count - 2;
+            if (extra > 0) {
+                const granted = (response.negotiated_capabilities & zabi.ipc.NEG_CAP_WORKER_RX_EFD) != 0;
+                var consumed = false;
+                if (granted) {
+                    if (ipc_ctx_in) |ic| {
+                        if (extra <= ic.app_rx_worker_eventfds.len) {
+                            for (0..extra) |i| ic.app_rx_worker_eventfds[i] = record.fds[2 + i];
+                            ic.app_rx_worker_count = @intCast(extra);
+                            consumed = true;
+                        }
+                    }
+                }
+                if (!consumed) {
+                    for (0..extra) |i| _ = std.os.linux.close(record.fds[2 + i]);
+                }
+            }
+        }
         record.fd_count = 0;
     }
     return response.*;
@@ -782,7 +806,7 @@ pub fn issueIpcCommandOnConn(
     };
     var record = pending.takeResponse() orelse return error.MissingResponse;
     defer record.closeFds();
-    return decodeCommandResponse(Resp, msg_type, &record, rx_fd_out, tx_fd_out);
+    return decodeCommandResponse(Resp, msg_type, &record, rx_fd_out, tx_fd_out, null);
 }
 
 pub fn issueIpcCommandOnConnIn(
@@ -822,7 +846,7 @@ pub fn issueIpcCommandOnConnIn(
     };
     var record = pending.takeResponse() orelse return error.MissingResponse;
     defer record.closeFds();
-    return decodeCommandResponse(Resp, msg_type, &record, rx_fd_out, tx_fd_out);
+    return decodeCommandResponse(Resp, msg_type, &record, rx_fd_out, tx_fd_out, null);
 }
 
 // accept / acceptBatch 相关逻辑已拆分至 ipc_client_accept.zig
@@ -875,7 +899,7 @@ fn issueIpcCommandWithDeadlineIn(zlctx: *ZlstackContext, fd: i32, comptime Resp:
     };
     var record = pending.takeResponse() orelse return error.MissingResponse;
     defer record.closeFds();
-    return decodeCommandResponse(Resp, msg_type, &record, rx_fd_out, tx_fd_out);
+    return decodeCommandResponse(Resp, msg_type, &record, rx_fd_out, tx_fd_out, if (msg_type == .register_app) zlctx.ipc_ctx else null);
 }
 
 fn issueIpcCommandWithDeadline(fd: i32, comptime Resp: type, msg_type: IpcMsgType, req: anytype, rx_fd_out: ?*i32, tx_fd_out: ?*i32, deadline_ms: ?u64) !Resp {

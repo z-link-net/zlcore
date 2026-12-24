@@ -199,7 +199,9 @@ pub const ShmContext = struct {
                 if (header.tx_write_index.cmpxchgWeak(w, w + 1, .acq_rel, .acquire) == null) {
                     slot.desc = desc;
                     slot.sequence.store(w + 1, .release);
-                    _ = header.flags.fetchOr(zabi.shm_pool.ShmWakeFlags.APP_TX_PENDING, .seq_cst);
+                    if ((header.flags.load(.acquire) & zabi.shm_pool.ShmWakeFlags.APP_TX_PENDING) == 0) {
+                        _ = header.flags.fetchOr(zabi.shm_pool.ShmWakeFlags.APP_TX_PENDING, .seq_cst);
+                    }
                     return .{ .ok = true, .was_empty = (used == 0) };
                 }
                 continue;
@@ -409,7 +411,11 @@ pub const ShmContext = struct {
                     slot.desc = descs[i];
                     slot.sequence.store(pos + 1, .release);
                 }
-                _ = header.flags.fetchOr(zabi.shm_pool.ShmWakeFlags.APP_TX_PENDING, .seq_cst);
+                // 已置位则跳过 RMW：daemon 清位后会再次双检环非空并重新置位，
+                // 生产者 desc/sequence 已在此前发布(release)，不丢唤醒。
+                if ((header.flags.load(.acquire) & zabi.shm_pool.ShmWakeFlags.APP_TX_PENDING) == 0) {
+                    _ = header.flags.fetchOr(zabi.shm_pool.ShmWakeFlags.APP_TX_PENDING, .seq_cst);
+                }
                 return .{
                     .pushed = to_push,
                     .was_empty = (used == 0),

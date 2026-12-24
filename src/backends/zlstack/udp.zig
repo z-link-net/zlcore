@@ -136,8 +136,8 @@ pub fn closeQuiescedSocketsIn(table: *UdpTableContext) void {
         const socket = entry.*;
         const rx = socket.rx_eventfd;
         const tx = socket.tx_eventfd.load(.monotonic);
-        if (rx >= 0 and rx != table.ipc_ctx.app_rx_eventfd and rx != table.ipc_ctx.app_tx_eventfd) _ = std.os.linux.close(rx);
-        if (tx >= 0 and tx != rx and tx != table.ipc_ctx.app_rx_eventfd and tx != table.ipc_ctx.app_tx_eventfd) _ = std.os.linux.close(tx);
+        if (rx >= 0 and rx != table.ipc_ctx.app_rx_eventfd and rx != table.ipc_ctx.app_tx_eventfd and !table.ipc_ctx.isAppRxWorkerEventfd(rx)) _ = std.os.linux.close(rx);
+        if (tx >= 0 and tx != rx and tx != table.ipc_ctx.app_rx_eventfd and tx != table.ipc_ctx.app_tx_eventfd and !table.ipc_ctx.isAppRxWorkerEventfd(tx)) _ = std.os.linux.close(tx);
         releaseSock(socket);
     }
     table.sockets.clearAndFree();

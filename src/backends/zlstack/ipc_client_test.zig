@@ -446,14 +446,14 @@ test "ipc client: registration response enforces descriptor ownership and count"
     };
     for ([_]struct { status: i32, count: u8 }{
         .{ .status = 0, .count = 1 },
-        .{ .status = 0, .count = 3 },
         .{ .status = -1, .count = 2 },
+        .{ .status = -1, .count = 4 },
     }) |case| {
         var record = try Factory.record(case.status, case.count);
         const fds = record.fds;
         var rx: i32 = 111;
         var tx: i32 = 222;
-        try std.testing.expectError(error.InvalidResponse, ipc_client.decodeCommandResponse(ipc_client.RegisterAppResp, .register_app, &record, &rx, &tx));
+        try std.testing.expectError(error.InvalidResponse, ipc_client.decodeCommandResponse(ipc_client.RegisterAppResp, .register_app, &record, &rx, &tx, null));
         try std.testing.expectEqual(@as(i32, -1), rx);
         try std.testing.expectEqual(@as(i32, -1), tx);
         record.closeFds();
@@ -463,21 +463,21 @@ test "ipc client: registration response enforces descriptor ownership and count"
     defer legacy.closeFds();
     var legacy_rx: i32 = 111;
     var legacy_tx: i32 = 222;
-    _ = try ipc_client.decodeCommandResponse(ipc_client.RegisterAppResp, .register_app, &legacy, &legacy_rx, &legacy_tx);
+    _ = try ipc_client.decodeCommandResponse(ipc_client.RegisterAppResp, .register_app, &legacy, &legacy_rx, &legacy_tx, null);
     try std.testing.expectEqual(@as(i32, -1), legacy_rx);
     try std.testing.expectEqual(@as(i32, -1), legacy_tx);
     var success = try Factory.record(0, 2);
     defer success.closeFds();
     var rx: i32 = -1;
     var tx: i32 = -1;
-    _ = try ipc_client.decodeCommandResponse(ipc_client.RegisterAppResp, .register_app, &success, &rx, &tx);
+    _ = try ipc_client.decodeCommandResponse(ipc_client.RegisterAppResp, .register_app, &success, &rx, &tx, null);
     try std.testing.expectEqual(@as(u8, 0), success.fd_count);
     try std.testing.expect(rx >= 0 and tx >= 0 and rx != tx);
     _ = std.os.linux.close(rx);
     _ = std.os.linux.close(tx);
     var failure = try Factory.record(-1, 0);
     defer failure.closeFds();
-    _ = try ipc_client.decodeCommandResponse(ipc_client.RegisterAppResp, .register_app, &failure, &rx, &tx);
+    _ = try ipc_client.decodeCommandResponse(ipc_client.RegisterAppResp, .register_app, &failure, &rx, &tx, null);
     try std.testing.expectEqual(@as(i32, -1), rx);
     try std.testing.expectEqual(@as(i32, -1), tx);
 }
@@ -497,7 +497,7 @@ test "ipc client: unsolicited descriptors stay owned by the record" {
     record.fds[0] = fd_a;
     record.fds[1] = fd_b;
     @memset(record.payload[0..record.payload_len], 0);
-    try std.testing.expectError(error.InvalidResponse, ipc_client.decodeCommandResponse(zabi.ipc.GetDnsConfigResp, .get_dns_config, &record, null, null));
+    try std.testing.expectError(error.InvalidResponse, ipc_client.decodeCommandResponse(zabi.ipc.GetDnsConfigResp, .get_dns_config, &record, null, null, null));
     record.closeFds();
     try std.testing.expectEqual(std.os.linux.E.BADF, std.os.linux.errno(std.os.linux.fcntl(fd_a, std.os.linux.F.GETFD, 0)));
     try std.testing.expectEqual(std.os.linux.E.BADF, std.os.linux.errno(std.os.linux.fcntl(fd_b, std.os.linux.F.GETFD, 0)));
@@ -520,7 +520,7 @@ test "ipc client: accept response v2 peer fields and legacy zero-extension" {
         .peer_ip6 = [_]u8{0} ** 16,
     };
     @memcpy(record.payload[0..@sizeOf(zabi.ipc.AcceptConnResp)], std.mem.asBytes(&v2));
-    const decoded = try ipc_client.decodeCommandResponse(zabi.ipc.AcceptConnResp, .accept_conn, &record, null, null);
+    const decoded = try ipc_client.decodeCommandResponse(zabi.ipc.AcceptConnResp, .accept_conn, &record, null, null, null);
     try testing.expectEqual(@as(u64, 42), decoded.conn_id);
     try testing.expectEqual(@as(u32, 0x6401A8C0), decoded.peer_ip4);
     try testing.expectEqual(@as(u16, 0x5000), decoded.peer_port);
@@ -534,9 +534,80 @@ test "ipc client: accept response v2 peer fields and legacy zero-extension" {
     };
     const legacy = zabi.ipc.AcceptConnRespV1{ .status = 0, .conn_id = 43 };
     @memcpy(legacy_record.payload[0..zabi.ipc.ACCEPT_CONN_RESP_LEGACY_SIZE], std.mem.asBytes(&legacy));
-    const old_decoded = try ipc_client.decodeCommandResponse(zabi.ipc.AcceptConnResp, .accept_conn, &legacy_record, null, null);
+    const old_decoded = try ipc_client.decodeCommandResponse(zabi.ipc.AcceptConnResp, .accept_conn, &legacy_record, null, null, null);
     try testing.expectEqual(@as(u64, 43), old_decoded.conn_id);
     try testing.expectEqual(@as(u16, 0), old_decoded.peer_family);
     try testing.expectEqual(@as(u32, 0), old_decoded.peer_ip4);
     try testing.expectEqual(@as(u64, 0), old_decoded.generation);
+}
+
+test "ipc client: register response installs per-worker rx eventfds when caps granted" {
+    var ic = ipc.IpcContext{};
+    var record = blk: {
+        var result = ipc.IpcRecord{
+            .header = .{ .msg_type = .register_app, .len = @sizeOf(ipc_client.RegisterAppResp) },
+            .payload_len = @sizeOf(ipc_client.RegisterAppResp),
+        };
+        errdefer result.closeFds();
+        var response = std.mem.zeroes(ipc_client.RegisterAppResp);
+        response.status = 0;
+        response.negotiated_capabilities = zabi.ipc.NEG_CAP_WORKER_RX_EFD;
+        @memcpy(result.payload[0..@sizeOf(ipc_client.RegisterAppResp)], std.mem.asBytes(&response));
+        while (result.fd_count < 4) : (_ = result.fd_count) {
+            const raw = std.os.linux.eventfd(0, std.os.linux.EFD.CLOEXEC);
+            if (std.os.linux.errno(raw) != .SUCCESS) {
+                result.closeFds();
+                return error.EventfdFailed;
+            }
+            result.fds[result.fd_count] = @intCast(raw);
+            result.fd_count += 1;
+        }
+        break :blk result;
+    };
+    defer record.closeFds();
+    var rx: i32 = -1;
+    var tx: i32 = -1;
+    _ = try ipc_client.decodeCommandResponse(ipc_client.RegisterAppResp, .register_app, &record, &rx, &tx, &ic);
+    try std.testing.expectEqual(@as(u32, 2), ic.app_rx_worker_count);
+    try std.testing.expect(ic.app_rx_worker_eventfds[0] >= 0);
+    try std.testing.expect(ic.app_rx_worker_eventfds[1] >= 0);
+    try std.testing.expectEqual(@as(usize, 0), record.fd_count);
+    try std.testing.expect(ic.isAppRxWorkerEventfd(ic.app_rx_worker_eventfds[0]));
+    try std.testing.expectEqual(ic.app_rx_worker_eventfds[0], ic.appRxWorkerEventfd(0));
+    try std.testing.expectEqual(ic.app_rx_worker_eventfds[1], ic.appRxWorkerEventfd(1));
+    // worker 3 回绕到 index 1（n=2）
+    try std.testing.expectEqual(ic.app_rx_worker_eventfds[1], ic.appRxWorkerEventfd(3));
+    ic.deinit();
+}
+
+test "ipc client: ungranted extra register fds are closed without ctx install" {
+    var ic = ipc.IpcContext{};
+    defer ic.deinit();
+    var record = blk: {
+        var result = ipc.IpcRecord{
+            .header = .{ .msg_type = .register_app, .len = @sizeOf(ipc_client.RegisterAppResp) },
+            .payload_len = @sizeOf(ipc_client.RegisterAppResp),
+        };
+        errdefer result.closeFds();
+        var response = std.mem.zeroes(ipc_client.RegisterAppResp);
+        response.status = 0;
+        @memcpy(result.payload[0..@sizeOf(ipc_client.RegisterAppResp)], std.mem.asBytes(&response));
+        while (result.fd_count < 3) : (_ = result.fd_count) {
+            const raw = std.os.linux.eventfd(0, std.os.linux.EFD.CLOEXEC);
+            if (std.os.linux.errno(raw) != .SUCCESS) {
+                result.closeFds();
+                return error.EventfdFailed;
+            }
+            result.fds[result.fd_count] = @intCast(raw);
+            result.fd_count += 1;
+        }
+        break :blk result;
+    };
+    defer record.closeFds();
+    const extra_fd = record.fds[2];
+    var rx: i32 = -1;
+    var tx: i32 = -1;
+    _ = try ipc_client.decodeCommandResponse(ipc_client.RegisterAppResp, .register_app, &record, &rx, &tx, &ic);
+    try std.testing.expectEqual(@as(u32, 0), ic.app_rx_worker_count);
+    try std.testing.expectEqual(std.os.linux.E.BADF, std.os.linux.errno(std.os.linux.fcntl(extra_fd, std.os.linux.F.GETFD, 0)));
 }

@@ -367,7 +367,7 @@ pub fn sendIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, conn_i
         _ = stats.ipc_tx_push_fail.fetchAdd(1, .monotonic);
         return error.WouldBlock;
     }
-    _ = stats.ipc_tx_push_ok.fetchAdd(1, .monotonic);
+    stats.noteTxPushOk(1);
 
     // P0-PERF 优化: 并入 notifyTxFd 批量聚合——累计 64 次才 flush 一次，
     // 由 poll.waitOn 在无即时 RX/本地工作边界 flush，busy 快路径每 16 轮兜底，
@@ -862,7 +862,7 @@ pub fn sendBatchMultiIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableConte
     const push_res = shm_ctx.txPushBatchWithStatus(descs[0..count]);
     const pushed = push_res.pushed;
     if (pushed > 0) {
-        _ = stats.ipc_tx_push_ok.fetchAdd(pushed, .monotonic);
+        stats.noteTxPushOk(pushed);
     }
 
     // 如果队列已满导致部分未能推送，释放未推入的 SHM 缓冲或归还借出 chunk

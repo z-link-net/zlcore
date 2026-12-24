@@ -18,7 +18,10 @@ zlcore (应用进程)                    zlstack (守护进程)
 ## 2. 控制面（UDS IPC）
 
 - SOCK_SEQPACKET 序包协议；`SCM_RIGHTS` 随响应传递 eventfd 等内核句柄
-  （单条记录最多 `2 * ACCEPT_BATCH_MAX` 个 fd）。
+  （单条记录最多 `2 * ACCEPT_BATCH_MAX` 个 fd）。`register_app` 响应常规为
+  `[rx_efd, tx_efd]`；协商 `NEG_CAP_WORKER_RX_EFD`（`requested_abi_version >= 4`）时追加
+  每 worker 的 RX 唤醒 efd（`[rx_efd, tx_efd, worker0..workerN-1]`，共 `2+worker_count`），
+  每个 worker 仅把自己那个 efd 加入 epoll。
 - UDS 路径由 **`ZLSTACK_IPC_PATH`** 环境变量覆盖，默认 `/var/run/zlstack.sock`
   （空串视为未设置，回退默认）。
 - 命令全集（`zabi.ipc.IpcMsgType` 15 项）见 [07 页](07-abi-v1.md) §3。
