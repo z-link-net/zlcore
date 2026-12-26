@@ -114,29 +114,40 @@ test "P1-3: shm magazine alloc release drain accounting with synthetic pool" {
     try testing.expectEqual(@as(u8, 0xAB), buffers[3 * 512]);
     try testing.expectEqual(@as(?[]u8, null), shm.shmGetBufferSlice(64));
 
-    // need_wakeup 睡眠计数协议。
+    // need_wakeup 睡眠槽协议（v7）：per-worker/global 独立槽位，legacy flags/count 不动。
+    const flags_before = header.flags.load(.seq_cst);
+    const count_before = header.app_sleeping_count.load(.seq_cst);
     try testing.expect(!shm.appIsSleeping());
     shm.markAppSleeping();
     shm.markAppSleeping();
     try testing.expect(shm.appIsSleeping());
-    try testing.expectEqual(@as(u32, 2), header.app_sleeping_count.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), header.app_sleep_slots[zabi.shm_pool.SHM_SLEEP_GLOBAL_SLOT].sleeping.load(.seq_cst));
+    try testing.expectEqual(flags_before, header.flags.load(.seq_cst));
+    try testing.expectEqual(count_before, header.app_sleeping_count.load(.seq_cst));
     shm.clearAppSleeping();
     shm.clearAppSleeping();
     try testing.expect(!shm.appIsSleeping());
+    try testing.expectEqual(@as(u32, 0), header.app_sleep_slots[zabi.shm_pool.SHM_SLEEP_GLOBAL_SLOT].sleeping.load(.seq_cst));
 
-    // Per-worker sleeping bitmask 与 legacy 全置位语义。
-    header.flags.store(0, .seq_cst);
-    const worker_bit_1 = zabi.shm_pool.ShmWakeFlags.appWorkerSleepingBit(1).?;
-    try testing.expectEqual(@as(?u32, null), zabi.shm_pool.ShmWakeFlags.appWorkerSleepingBit(zabi.shm_pool.ShmWakeFlags.MAX_SLEEP_WORKERS));
+    // Per-worker 槽位互不干扰，legacy 位掩码/计数保持未触碰。
+    const slot_0 = zabi.shm_pool.appSleepSlot(header, 0);
+    const slot_1 = zabi.shm_pool.appSleepSlot(header, 1);
+    try testing.expect(slot_0 != slot_1);
     shm.markAppSleepingFor(1);
-    try testing.expect((header.flags.load(.seq_cst) & worker_bit_1) != 0);
-    try testing.expectEqual(@as(u32, 1), header.app_sleeping_count.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), slot_0.sleeping.load(.seq_cst));
+    try testing.expectEqual(@as(u32, 1), slot_1.sleeping.load(.seq_cst));
+    try testing.expect(shm.appIsSleeping());
+    try testing.expect((header.flags.load(.seq_cst) & zabi.shm_pool.ShmWakeFlags.APP_WORKER_SLEEPING_MASK) == 0);
+    try testing.expectEqual(@as(u32, 0), header.app_sleeping_count.load(.acquire));
     shm.clearAppSleepingFor(1);
-    try testing.expect((header.flags.load(.seq_cst) & zabi.shm_pool.ShmWakeFlags.APP_WORKER_SLEEPING_MASK) == 0);
-    shm.markAppSleeping();
-    try testing.expect((header.flags.load(.seq_cst) & zabi.shm_pool.ShmWakeFlags.APP_WORKER_SLEEPING_MASK) == zabi.shm_pool.ShmWakeFlags.APP_WORKER_SLEEPING_MASK);
-    shm.clearAppSleeping();
-    try testing.expect((header.flags.load(.seq_cst) & zabi.shm_pool.ShmWakeFlags.APP_WORKER_SLEEPING_MASK) == 0);
+    try testing.expectEqual(@as(u32, 0), slot_1.sleeping.load(.seq_cst));
+    try testing.expect(!shm.appIsSleeping());
+    // 越界 worker_id 回退到全局兼容槽。
+    const oob_worker: u16 = @intCast(zabi.shm_pool.MAX_SLEEP_WORK_SLOTS);
+    shm.markAppSleepingFor(oob_worker);
+    try testing.expectEqual(@as(u32, 1), header.app_sleep_slots[zabi.shm_pool.SHM_SLEEP_GLOBAL_SLOT].sleeping.load(.seq_cst));
+    shm.clearAppSleepingFor(oob_worker);
+    try testing.expect(!shm.appIsSleeping());
 
     // RX 环双检。
     try testing.expect(!shm.rxRingHasPending());

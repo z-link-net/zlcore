@@ -23,11 +23,15 @@ fn checkRxTerminal(c: *const conn.Connection) error{ConnectionResetByPeer}!void 
     if (c.rx_failed) return error.ConnectionResetByPeer;
 }
 
-threadlocal var tl_pending_tx_notifies: usize = 0;
-threadlocal var tl_unique_fds: [16]i32 = [_]i32{-1} ** 16;
-threadlocal var tl_fd_owner: [16]?*conn.ConnTableContext = @splat(null);
-threadlocal var tl_fd_count: usize = 0;
-threadlocal var tl_retained_app_fd: i32 = -1;
+/// 线程本地 TX eventfd 通知批量状态（原 5 个分散 threadlocal 合并为单实例）。
+const TxNotifyTls = struct {
+    pending: usize = 0,
+    unique_fds: [16]i32 = [_]i32{-1} ** 16,
+    fd_owner: [16]?*conn.ConnTableContext = @splat(null),
+    fd_count: usize = 0,
+    retained_app_fd: i32 = -1,
+};
+threadlocal var tx_tls: TxNotifyTls = .{};
 
 pub const TX_NOTIFY_BATCH_THRESHOLD: usize = 64;
 const max_notify_interrupts = 16;
@@ -54,15 +58,15 @@ fn writeTxEventfd(fd: i32, comptime writeFn: anytype) std.os.linux.E {
 /// app_tx_eventfd 上时该连接的 TX 包滞留（批量聚合的正确性前提）。
 inline fn addPendingTxFd(tx_fd: i32, owner: *conn.ConnTableContext) void {
     if (tx_fd < 0) return;
-    for (tl_unique_fds[0..tl_fd_count]) |existing| {
+    for (tx_tls.unique_fds[0..tx_tls.fd_count]) |existing| {
         if (existing == tx_fd) return;
     }
-    if (tl_fd_count >= tl_unique_fds.len) {
+    if (tx_tls.fd_count >= tx_tls.unique_fds.len) {
         flushPendingTxNotify();
     }
-    tl_unique_fds[tl_fd_count] = tx_fd;
-    tl_fd_owner[tl_fd_count] = owner;
-    tl_fd_count += 1;
+    tx_tls.unique_fds[tx_tls.fd_count] = tx_fd;
+    tx_tls.fd_owner[tx_tls.fd_count] = owner;
+    tx_tls.fd_count += 1;
 }
 
 pub fn notifyTxFd(tx_fd: i32) void {
@@ -81,8 +85,8 @@ pub fn notifyTxFdIn(owner: *conn.ConnTableContext, tx_fd: i32) void {
     if (tx_fd < 0) return;
     if (shouldDeferSharedTxNotify(owner, tx_fd)) return;
     addPendingTxFd(tx_fd, owner);
-    tl_pending_tx_notifies += 1;
-    if (tl_pending_tx_notifies >= TX_NOTIFY_BATCH_THRESHOLD) {
+    tx_tls.pending += 1;
+    if (tx_tls.pending >= TX_NOTIFY_BATCH_THRESHOLD) {
         flushPendingTxNotify();
     }
 }
@@ -94,13 +98,13 @@ pub fn flushPendingTxNotify() void {
 }
 
 pub fn hasPendingTxNotify() bool {
-    return tl_pending_tx_notifies != 0;
+    return tx_tls.pending != 0;
 }
 
 /// 只判断指定上下文是否仍有未落盘的唤醒，避免多实例互相阻塞。
 pub fn hasPendingTxNotifyIn(owner: *conn.ConnTableContext) bool {
-    if (tl_pending_tx_notifies == 0) return false;
-    for (tl_fd_owner[0..tl_fd_count]) |fd_owner| {
+    if (tx_tls.pending == 0) return false;
+    for (tx_tls.fd_owner[0..tx_tls.fd_count]) |fd_owner| {
         if (fd_owner == owner) return true;
     }
     return false;
@@ -108,12 +112,12 @@ pub fn hasPendingTxNotifyIn(owner: *conn.ConnTableContext) bool {
 
 fn flushPendingTxNotifyWith(comptime writeFn: anytype) void {
     var retained: usize = 0;
-    if (tl_pending_tx_notifies > 0) {
-        for (tl_unique_fds[0..tl_fd_count], 0..) |ufd, idx| {
-            const owner = tl_fd_owner[idx];
+    if (tx_tls.pending > 0) {
+        for (tx_tls.unique_fds[0..tx_tls.fd_count], 0..) |ufd, idx| {
+            const owner = tx_tls.fd_owner[idx];
             const app_fd = if (owner) |o| o.ipc_ctx.app_tx_eventfd else ipc.default_ipc.app_tx_eventfd;
             const session_ready = if (owner) |o| o.runtime_ctx.isReady() else runtime.default_runtime.isReady();
-            if (ufd == tl_retained_app_fd and (ufd != app_fd or !session_ready)) {
+            if (ufd == tx_tls.retained_app_fd and (ufd != app_fd or !session_ready)) {
                 // 延迟的共享唤醒绝不能指向 IPC 会话结束后
                 // 的替换 fd。
                 swallowed.note(.tx_eventfd_notify);
@@ -125,8 +129,8 @@ fn flushPendingTxNotifyWith(comptime writeFn: anytype) void {
             const err = writeTxEventfd(ufd, writeFn);
             _ = stats.ipc_tx_eventfd_write.fetchAdd(1, .monotonic);
             if (err == .INTR and ufd == app_fd and ufd >= 0) {
-                tl_unique_fds[retained] = ufd;
-                tl_fd_owner[retained] = owner;
+                tx_tls.unique_fds[retained] = ufd;
+                tx_tls.fd_owner[retained] = owner;
                 retained += 1;
                 continue;
             }
@@ -136,9 +140,9 @@ fn flushPendingTxNotifyWith(comptime writeFn: anytype) void {
             }
         }
     }
-    tl_fd_count = retained;
-    tl_pending_tx_notifies = retained;
-    tl_retained_app_fd = if (retained != 0) tl_unique_fds[0] else -1;
+    tx_tls.fd_count = retained;
+    tx_tls.pending = retained;
+    tx_tls.retained_app_fd = if (retained != 0) tx_tls.unique_fds[0] else -1;
 }
 
 test "transfer: interrupted shared wake stays pending until later success" {
@@ -161,13 +165,13 @@ test "transfer: interrupted shared wake stays pending until later success" {
     const dropped_before = swallowed.count(.tx_eventfd_notify);
     flushPendingTxNotifyWith(Fake.write);
     try std.testing.expect(hasPendingTxNotify());
-    try std.testing.expectEqual(@as(usize, 1), tl_fd_count);
-    try std.testing.expectEqual(ipc.default_ipc.app_tx_eventfd, tl_unique_fds[0]);
+    try std.testing.expectEqual(@as(usize, 1), tx_tls.fd_count);
+    try std.testing.expectEqual(ipc.default_ipc.app_tx_eventfd, tx_tls.unique_fds[0]);
     try std.testing.expectEqual(dropped_before + 1, swallowed.count(.tx_eventfd_notify));
     Fake.interrupted = false;
     flushPendingTxNotifyWith(Fake.write);
     try std.testing.expect(!hasPendingTxNotify());
-    try std.testing.expectEqual(@as(usize, 0), tl_fd_count);
+    try std.testing.expectEqual(@as(usize, 0), tx_tls.fd_count);
 }
 
 test "transfer: deferred shared wake is discarded after session ends" {
@@ -874,13 +878,13 @@ pub fn sendBatchMultiIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableConte
     for (unique_fds[0..fd_count]) |ufd| {
         addPendingTxFd(ufd, conn_ctx);
     }
-    tl_pending_tx_notifies += pushed;
+    tx_tls.pending += pushed;
 
     // 仅累计到批量阈值再落盘：原实现在此处无条件 flush，使每批响应都触发一次
     // eventfd_write 系统调用（实测 zlwebserver 约 1.5 次 write()/请求、108k/s）。
     // 活跃度由 poll.waitOn 保证：无即时 RX/本地工作时必定 flush，busy 快路径
     // 每 16 轮兜底 flush 一次，持续繁忙流则由本阈值（64）兜底。
-    if (tl_pending_tx_notifies >= TX_NOTIFY_BATCH_THRESHOLD) {
+    if (tx_tls.pending >= TX_NOTIFY_BATCH_THRESHOLD) {
         flushPendingTxNotify();
     }
 

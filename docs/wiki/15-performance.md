@@ -44,9 +44,10 @@ pub fn CacheAligned(comptime T: type) type;  // [T] padded to CACHE_LINE_SIZE
 
 ### 3.1 need_wakeup 唤醒优化
 
-Worker 进入 `epoll_wait` 睡眠前 `markAppSleeping()`（`fetchAdd(1, .release)`），
-daemon 投递前检查 `app_sleeping_count`：为 0 表示所有 worker 在忙轮询，**跳过**
-`write(eventfd)`（零内核调用）。醒来后 `clearAppSleeping()`。
+Worker 进入 `epoll_wait` 睡眠前 `markAppSleepingFor(worker_id)`：对自身独占
+cacheline 睡眠槽 `store(1, .seq_cst)`（v7，无共享 flags/count RMW）；daemon
+投递前检查对应 worker 睡眠槽（或全局判定）：全部槽位为 0 表示所有 worker 在忙轮询，
+**跳过** `write(eventfd)`（零内核调用）。醒来后 `clearAppSleepingFor(worker_id)`。
 
 双检协议：置位后再次确认 RX 环 / 本地事件队列无待处理数据才真正入睡。
 

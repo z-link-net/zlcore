@@ -26,10 +26,22 @@ pub const StageStats = struct {
     completion_send_ready_calls: std.atomic.Value(u64) = .init(0),
 };
 
-var global_stage_stats = StageStats{};
+/// 进程级 StageStats 与 XdpDebugInfo 合并为单实例（守顶层变量棘轮）。
+const GlobalState = struct {
+    stage_stats: StageStats = .{},
+    xdp_debug_info: XdpDebugInfo = .{
+        .rx_seen_packets = 0,
+        .rx_dropped_sys = 0,
+        .poll_calls = 0,
+        .poll_sys_calls = 0,
+        .poll_sys_time_total_ns = 0,
+        .poll_sys_time_max_ns = 0,
+    },
+};
+var global_state: GlobalState = .{};
 
 pub fn globalStageStats() *StageStats {
-    return &global_stage_stats;
+    return &global_state.stage_stats;
 }
 
 pub const SocketStageSnapshot = struct {
@@ -132,22 +144,25 @@ pub var ipc_rx_pop_count: std.atomic.Value(u64) = .{ .raw = 0 };
 // threadlocal 批量计数：ipc_tx_push_ok/ipc_rx_pop_count 与 g_poll_* 同属
 // stats.zig 热 cache line，4 个 worker 每次 send/drain 直接 fetchAdd 会产生
 // 跨核弹跳；本地累加到 >=64 再一次性发布（诊断指标允许最多滞后 63/worker）。
-threadlocal var tl_tx_push_ok: u64 = 0;
-threadlocal var tl_rx_pop_count: u64 = 0;
+const TlsCounters = struct {
+    tx_push_ok: u64 = 0,
+    rx_pop_count: u64 = 0,
+};
+threadlocal var tl_counters: TlsCounters = .{};
 
 pub inline fn noteTxPushOk(n: u64) void {
-    tl_tx_push_ok += n;
-    if (tl_tx_push_ok >= 64) {
-        _ = ipc_tx_push_ok.fetchAdd(tl_tx_push_ok, .monotonic);
-        tl_tx_push_ok = 0;
+    tl_counters.tx_push_ok += n;
+    if (tl_counters.tx_push_ok >= 64) {
+        _ = ipc_tx_push_ok.fetchAdd(tl_counters.tx_push_ok, .monotonic);
+        tl_counters.tx_push_ok = 0;
     }
 }
 
 pub inline fn noteRxPopCount(n: u64) void {
-    tl_rx_pop_count += n;
-    if (tl_rx_pop_count >= 64) {
-        _ = ipc_rx_pop_count.fetchAdd(tl_rx_pop_count, .monotonic);
-        tl_rx_pop_count = 0;
+    tl_counters.rx_pop_count += n;
+    if (tl_counters.rx_pop_count >= 64) {
+        _ = ipc_rx_pop_count.fetchAdd(tl_counters.rx_pop_count, .monotonic);
+        tl_counters.rx_pop_count = 0;
     }
 }
 
@@ -159,8 +174,6 @@ const XdpDebugInfo = extern struct {
     poll_sys_time_total_ns: u64,
     poll_sys_time_max_ns: u64,
 };
-
-var g_xdp_debug_info: XdpDebugInfo = .{ .rx_seen_packets = 0, .rx_dropped_sys = 0, .poll_calls = 0, .poll_sys_calls = 0, .poll_sys_time_total_ns = 0, .poll_sys_time_max_ns = 0 };
 
 pub fn ipcDiagStats() struct { calls: u64, badfd: u64, tx_push_ok: u64, tx_push_fail: u64, tx_eventfd: u64, tx_eventfd_skipped: u64, rx_pop: u64 } {
     return .{
@@ -218,7 +231,7 @@ pub fn getSocketStageSnapshot() SocketStageSnapshot {
 }
 
 pub fn getXdpDebugInfo() ?*anyopaque {
-    g_xdp_debug_info = .{
+    global_state.xdp_debug_info = .{
         .rx_seen_packets = ipc_rx_pop_count.load(.monotonic),
         .rx_dropped_sys = 0,
         .poll_calls = g_poll_calls.load(.monotonic),
@@ -226,7 +239,7 @@ pub fn getXdpDebugInfo() ?*anyopaque {
         .poll_sys_time_total_ns = g_poll_sys_time_total_ns.load(.monotonic),
         .poll_sys_time_max_ns = g_poll_sys_time_max_ns.load(.monotonic),
     };
-    return @ptrCast(&g_xdp_debug_info);
+    return @ptrCast(&global_state.xdp_debug_info);
 }
 
 /// 返回所有 zlcore 站点的累计吞错计数。

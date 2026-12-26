@@ -54,8 +54,9 @@ close_ring / udp_rx_ring 与每 worker 的 `rx_sub_rings` 环形区：
 关键机制：
 
 - **大页内存**：HugePage 减少 TLB 缺失。
-- **need_wakeup 唤醒优化**：app worker 入睡前 `markAppSleeping()` 累加
-  `app_sleeping_count`；daemon 投递前读该计数，为 0 表示全部 worker 忙轮询，
+- **need_wakeup 唤醒优化**：v7 起 app worker 入睡前对自己的独立 cacheline
+  睡眠槽 `store(1)`（`app_sleep_slots[worker_id]`，无 flags/count RMW）；
+  daemon 投递前扫描各 worker 槽位，全部为 0 表示全部 worker 忙轮询，
   可跳过 `write(eventfd)`（零内核调用）。
 - **部分写**：单条 send 超 SHM 单 buffer（默认 2048B）只写前缀并累加
   `tx_partial_writes`，调用方按 `sent += n` 续发。

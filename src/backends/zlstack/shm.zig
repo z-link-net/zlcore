@@ -13,10 +13,10 @@ pub const ShmPoolHeader = zabi.shm_pool.ShmPoolHeader;
 pub const SHM_FLAG_APP_SLEEPING: u32 = 1 << 0;
 pub const SHM_FLAG_DAEMON_SLEEPING: u32 = 1 << 1;
 
-/// need_wakeup 状态操作（P1-PERF 2026-09-08）。
-/// 每个 app worker 进入 epoll_wait 睡眠前置位（fetchAdd），醒来后清除
-/// （fetchSub）。daemon 投递前读 per-worker sleeping bitmask（flags）并保留
-/// app_sleeping_count 作为兜底与兼容观测。
+/// need_wakeup 状态操作（P1-PERF 2026-09-08，v7 拆分至独立睡眠槽）。
+/// 每个 app worker 在睡眠/唤醒边沿只 store 自身独占 cacheline 槽位
+/// （无 flags fetchOr/fetchAnd、无 app_sleeping_count 计数 RMW）。
+/// daemon 投递前按 worker 读对应槽位判定是否写 eventfd。
 pub fn markAppSleeping() void {
     markAppSleepingWorker(null);
 }
@@ -27,12 +27,8 @@ pub fn markAppSleepingFor(worker_id: u16) void {
 
 fn markAppSleepingWorker(worker_id: ?u16) void {
     if (default_context.pool_header) |header| {
-        _ = header.app_sleeping_count.fetchAdd(1, .release);
-        const bits: u32 = if (worker_id) |wid|
-            zabi.shm_pool.ShmWakeFlags.appWorkerSleepingBit(wid) orelse 0
-        else
-            zabi.shm_pool.ShmWakeFlags.APP_WORKER_SLEEPING_MASK;
-        if (bits != 0) _ = header.flags.fetchOr(bits, .seq_cst);
+        const slot = zabi.shm_pool.appSleepSlot(header, worker_id);
+        slot.sleeping.store(1, .seq_cst);
     }
 }
 
@@ -46,20 +42,16 @@ pub fn clearAppSleepingFor(worker_id: u16) void {
 
 fn clearAppSleepingWorker(worker_id: ?u16) void {
     if (default_context.pool_header) |header| {
-        const bits: u32 = if (worker_id) |wid|
-            zabi.shm_pool.ShmWakeFlags.appWorkerSleepingBit(wid) orelse 0
-        else
-            zabi.shm_pool.ShmWakeFlags.APP_WORKER_SLEEPING_MASK;
-        if (bits != 0) _ = header.flags.fetchAnd(~bits, .seq_cst);
-        _ = header.app_sleeping_count.fetchSub(1, .release);
+        const slot = zabi.shm_pool.appSleepSlot(header, worker_id);
+        slot.sleeping.store(0, .seq_cst);
     }
 }
 
 /// daemon 侧使用：返回 app 是否处于睡眠（需要 eventfd 唤醒）。
-/// 任何 worker 睡眠（计数>0）都返回 true，确保事件不遗漏。
+/// 任一 worker 槽位（或全局兼容槽）睡眠都返回 true，确保事件不遗漏。
 pub fn appIsSleeping() bool {
     if (default_context.pool_header) |header| {
-        return header.app_sleeping_count.load(.acquire) != 0;
+        return zabi.shm_pool.appSleepingAny(header, 0);
     }
     return true; // header 未映射时保守视为睡眠，确保唤醒
 }
