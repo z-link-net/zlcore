@@ -316,6 +316,7 @@ fn decodeIpcMsgType(raw: u8) ?zabi.ipc.IpcMsgType {
         @intFromEnum(zabi.ipc.IpcMsgType.handoff_takeover) => .handoff_takeover,
         @intFromEnum(zabi.ipc.IpcMsgType.share_umem) => .share_umem,
         @intFromEnum(zabi.ipc.IpcMsgType.set_tls_crypto) => .set_tls_crypto,
+        @intFromEnum(zabi.ipc.IpcMsgType.shard_direct_attach) => .shard_direct_attach,
         else => null,
     };
 }
@@ -491,6 +492,10 @@ pub fn recvIpcRecordNonBlocking(fd: i32) !?IpcRecord {
     } else if (record.header.msg_type == .share_umem) {
         // 历史任务15: 成功时 1 个 UMEM memfd，失败时 0 个。
         if (record.fd_count > 1) return error.UnexpectedFdCount;
+    } else if (record.header.msg_type == .shard_direct_attach) {
+        // Shard-Direct region attach: 成功时最多 1 个 region memfd，失败时 0 个。
+        const is_success = std.mem.readInt(i32, record.payload[0..@sizeOf(i32)], .little) == @intFromEnum(zabi.Error.SUCCESS);
+        if (record.fd_count > 1 or (!is_success and record.fd_count != 0)) return error.UnexpectedFdCount;
     } else if (record.header.msg_type == .accept_conn_batch) {
         const is_success = std.mem.readInt(i32, record.payload[0..@sizeOf(i32)], .little) == @intFromEnum(zabi.Error.SUCCESS);
         const legacy_expected: u8 = if (is_success)

@@ -124,6 +124,10 @@ pub const ShmContext = struct {
     control_shm: ?*zabi.AppControlShm = null,
     close_ring: ?[*]ShmCloseSlot = null,
     udp_rx_ring: ?[*]zabi.shm_pool.ShmUdpDesc = null,
+    /// D1.5/D1.6 Shard-Direct 独立 region 视图（由 ZlstackContext 拥有映射生命周期）。
+    shard_direct_region: ?[]align(4096) u8 = null,
+    shard_direct_header: ?*zabi.shard_direct_shm.ShardDirectRegionHeader = null,
+    shard_direct_layout: ?zabi.shard_direct_shm.Layout = null,
 
     /// 本上下文拥有的本地映射。放在此处（而非 IPC
     /// 客户端），使拆除时 unmap 顺序有唯一真相源。
@@ -166,6 +170,9 @@ pub const ShmContext = struct {
         self.registered_pool_memory = null;
         self.umem_memory = @splat(null);
         self.clearUmemMaps();
+        self.shard_direct_region = null;
+        self.shard_direct_header = null;
+        self.shard_direct_layout = null;
     }
 
     pub fn getBufferSlice(self: *const ShmContext, buf_idx: u32) ?[]u8 {
@@ -367,6 +374,9 @@ pub const ShmContext = struct {
                 drained += 1;
             }
         }
+        // 排空后释放 owner 归属：否则后续使用另一个 ShmContext 的线程
+        // 会一直走“不同上下文绕过 magazine”的慢分支（P3 测试/多实例隔离）。
+        if (tl_magazine.count == 0) tl_magazine.owner = 0;
         return drained;
     }
     pub fn txPushBatchWithStatus(self: *ShmContext, descs: []const ShmDescriptor) TxPushBatchResult {

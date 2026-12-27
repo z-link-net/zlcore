@@ -142,6 +142,11 @@ pub fn acceptOnIn(zlctx: *ZlstackContext, listener_id: u64, _worker_id: u16) !u6
     c.mutex = .{};
     c.ipc_owned = true;
     c.owner_worker_id = conn_owner;
+    // legacy accept_conn 响应不携带 AppShard；非不透明物理句柄可直接解码，
+    // 不透明 App 句柄回退 shard 0（SHM accept 环路径携带权威 entry.shard_id）。
+    const shard_count_on = shm.shardCountIn(zlctx.shm_ctx);
+    const decoded_shard = zabi.Handle.decodeShard(resp.conn_id);
+    c.shard_id = if (shard_count_on > 0 and decoded_shard < shard_count_on) decoded_shard else 0;
     if (zlctx.ipc_ctx.peer_passthrough_supported.load(.acquire)) {
         c.setPeerFromAbi(resp.peer_family, resp.peer_ip4, resp.peer_port, resp.peer_ip6, resp.generation);
     }
@@ -249,6 +254,7 @@ inline fn installShmAcceptedConnIn(zlctx: *ZlstackContext, entry: zabi.shm_contr
     c.mutex = .{};
     c.ipc_owned = true;
     c.owner_worker_id = conn_owner;
+    c.shard_id = entry.shard_id;
     c.queue_id = @intCast(queue_id);
     if (zlctx.ipc_ctx.peer_passthrough_supported.load(.acquire)) {
         switch (entry.remote_addr.family) {
@@ -413,6 +419,15 @@ fn acceptBatchImplIn(zlctx: *ZlstackContext, listener_id: u64, max_count: usize,
         c.ipc_owned = true;
         c.owner_worker_id = conn_owner;
         c.queue_id = resp.queue_ids[i];
+        const shard_count_hint = shm.shardCountIn(zlctx.shm_ctx);
+        const queue_count_hint = @max(zlctx.runtime_ctx.queue_count, 1);
+        const decoded_shard = zabi.Handle.decodeShard(conn_id);
+        c.shard_id = if (shard_count_hint > 0 and decoded_shard < shard_count_hint)
+            decoded_shard
+        else if (shard_count_hint > 0 and shard_count_hint <= queue_count_hint)
+            @as(u16, @intCast(@as(usize, resp.queue_ids[i]) % @as(usize, queue_count_hint)))
+        else
+            0;
         if (zlctx.ipc_ctx.peer_passthrough_supported.load(.acquire)) {
             const family: u16 = if (resp.peer_ip4[i] != 0) 2 else if (std.mem.eql(u8, &[_]u8{0} ** 16, &resp.peer_ip6[i])) 0 else 10;
             c.setPeerFromAbi(family, resp.peer_ip4[i], resp.peer_port[i], resp.peer_ip6[i], resp.generation[i]);

@@ -60,6 +60,8 @@ pub const Connection = struct {
     ipc_owned: bool = false,
     direct_mode: bool = false,
     owner_worker_id: u16 = 0,
+    /// 连接所属 AppShard 索引（来自 accept entry.shard_id 或 Handle.decodeShard）。
+    shard_id: u16 = 0,
     queue_id: u8 = 0,
     /// Accept 响应/控制环透传的对端地址与代际（zlstack peer passthrough v2）。
     peer: ?socket_traits.PeerAddr = null,
@@ -265,6 +267,7 @@ pub inline fn allocConnIn(table: *ConnTableContext) !*Connection {
         c.ipc_owned = false;
         c.direct_mode = false;
         c.owner_worker_id = 0;
+        c.shard_id = 0;
         c.queue_id = 0;
         c.peer = null;
         c.free_next = null;
@@ -284,6 +287,7 @@ pub inline fn allocConnIn(table: *ConnTableContext) !*Connection {
         .ipc_owned = false,
         .direct_mode = false,
         .owner_worker_id = 0,
+        .shard_id = 0,
         .queue_id = 0,
     };
     return c;

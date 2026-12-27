@@ -12,6 +12,7 @@ const close_queue = @import("close_queue.zig");
 const socket_traits = @import("../../traits/socket.zig");
 const ipc_client = @import("ipc_client.zig");
 const event_queue = @import("event_queue.zig");
+const shard_direct_tx = @import("shard_direct_tx.zig");
 const context = @import("context.zig");
 const ZlstackContext = context.ZlstackContext;
 const default_zlstack_context = &context.default_zlstack_context;
@@ -75,6 +76,9 @@ pub fn notifyTxFd(tx_fd: i32) void {
 
 inline fn shouldDeferSharedTxNotify(owner: *conn.ConnTableContext, tx_fd: i32) bool {
     if (tx_fd < 0 or tx_fd != owner.ipc_ctx.app_tx_eventfd) return false;
+    // Shard-Direct 模式下 AppShard 通过 futex 睡眠，旧 DAEMON_SLEEPING 标志
+    // 不覆盖它，因此共享 eventfd 必须真实落盘以唤醒睡眠的 AppShard worker。
+    if (owner.shm_ctx.shard_direct_layout != null) return false;
     const header = owner.shm_ctx.pool_header orelse return false;
     const flags = header.flags.load(.seq_cst);
     if ((flags & zabi.shm_pool.ShmWakeFlags.DAEMON_WAKE_AWARE) == 0) return false;
@@ -340,6 +344,16 @@ pub fn sendIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, conn_i
 
     if (c.getState() == .closed) return error.ConnectionResetByPeer;
 
+    // P3 D3.2: 协商到 Shard-Direct region 后，copy TX 直接发布到
+    // per-(worker, shard) SPSC lane；未知路由 fail-closed，不回退旧 ring。
+    const direct_route: ?shard_direct_tx.Route = if (shard_direct_tx.isAttached(shm_ctx)) blk: {
+        const route = shard_direct_tx.routeFor(shm_ctx, c.shard_id) orelse {
+            _ = stats.ipc_send_badfd.fetchAdd(1, .monotonic);
+            return error.BadFd;
+        };
+        break :blk route;
+    } else null;
+
     // POSIX 部分写契约（docs/03_api.md：send 返回"已写字节数"）：
     // buf 超过单个 SHM buffer 时只写前缀并返回实际写入量，调用方按
     // `sent += n` 续发剩余（pipeline / tls_engine / decouple_adapter 均如此）。
@@ -357,19 +371,27 @@ pub fn sendIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, conn_i
     const slice = buffers[buf_offset .. buf_offset + buffer_size];
     @memcpy(slice[0..write_len], buf[0..write_len]);
 
-    const desc = ShmDescriptor{
-        .conn_id = conn_id,
-        .buf_index = buf_idx,
-        .offset = 0,
-        .len = @intCast(write_len),
-        .flags = 0,
-    };
+    if (direct_route) |route| {
+        if (!shard_direct_tx.pushCopy(shm_ctx, route, conn_id, buf_idx, 0, @intCast(write_len), 0)) {
+            shm_ctx.releaseBuffer(buf_idx);
+            _ = stats.ipc_tx_push_fail.fetchAdd(1, .monotonic);
+            return error.WouldBlock;
+        }
+    } else {
+        const desc = ShmDescriptor{
+            .conn_id = conn_id,
+            .buf_index = buf_idx,
+            .offset = 0,
+            .len = @intCast(write_len),
+            .flags = 0,
+        };
 
-    const push_res = shm_ctx.txPushWithStatus(desc);
-    if (!push_res.ok) {
-        shm_ctx.releaseBuffer(buf_idx);
-        _ = stats.ipc_tx_push_fail.fetchAdd(1, .monotonic);
-        return error.WouldBlock;
+        const push_res = shm_ctx.txPushWithStatus(desc);
+        if (!push_res.ok) {
+            shm_ctx.releaseBuffer(buf_idx);
+            _ = stats.ipc_tx_push_fail.fetchAdd(1, .monotonic);
+            return error.WouldBlock;
+        }
     }
     stats.noteTxPushOk(1);
 
@@ -393,7 +415,44 @@ pub fn sendIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, conn_i
 // NOTE: 依赖 app 已 mmap daemon 共享的 UMEM（见 ipc_client 初始化时
 // 从 register 响应获取的 lend 几何信息）。
 // ============================================================================
+fn sendLentDirectIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, conn_id: u64, buf: []const u8) !usize {
+    const c = conn.getConnCachedIn(conn_ctx, conn_id) orelse {
+        _ = stats.ipc_send_badfd.fetchAdd(1, .monotonic);
+        return error.BadFd;
+    };
+    if (c.getState() == .closed) return error.ConnectionResetByPeer;
+    const route = shard_direct_tx.routeFor(shm_ctx, c.shard_id) orelse {
+        _ = stats.ipc_send_badfd.fetchAdd(1, .monotonic);
+        return error.BadFd;
+    };
+    // UMEM/借出池不可用或单 chunk 放不下时保持旧语义回退 copy。
+    if (!shm_ctx.hasUmemMapped()) {
+        if (!ipc_client.enableZeroCopyTxThrottled()) return sendIn(shm_ctx, conn_ctx, conn_id, buf);
+    }
+    if (shm_ctx.pool_header == null) return sendIn(shm_ctx, conn_ctx, conn_id, buf);
+    const queue_id = c.queue_id;
+    const token = shm.lendAcquireTokenForQueue(shm_ctx, queue_id) orelse return sendIn(shm_ctx, conn_ctx, conn_id, buf);
+    const chunk = token.chunk_idx;
+    const gen = token.generation;
+    const slice = shm.lendGetSlice(shm_ctx, queue_id, chunk, buf.len) orelse {
+        _ = shm.lendReturnChunkForQueueWithGen(shm_ctx, queue_id, chunk, gen);
+        return sendIn(shm_ctx, conn_ctx, conn_id, buf);
+    };
+    @memcpy(slice[0..buf.len], buf[0..buf.len]);
+    if (!shard_direct_tx.pushLent(shm_ctx, route, conn_id, chunk, 0, @intCast(buf.len), gen)) {
+        _ = shm.lendReturnChunkForQueueWithGen(shm_ctx, queue_id, chunk, gen);
+        _ = stats.ipc_tx_push_fail.fetchAdd(1, .monotonic);
+        return error.WouldBlock;
+    }
+    stats.noteTxPushOk(1);
+    if (c.tx_eventfd >= 0) notifyTxFdIn(conn_ctx, c.tx_eventfd);
+    return buf.len;
+}
+
 pub fn sendLentIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, conn_id: u64, buf: []const u8) !usize {
+    // P4 D4.2/D4.5: direct 模式把 lent chunk 提交发布到协商 lane；
+    // 消费端直接调用 sendLentLocked，绕过旧 LentAsyncState slot/gate/done 路径。
+    if (shard_direct_tx.isAttached(shm_ctx)) return sendLentDirectIn(shm_ctx, conn_ctx, conn_id, buf);
     const c = conn.getConnCachedIn(conn_ctx, conn_id) orelse return error.BadFd;
     // 首次调用时懒加载 UMEM 共享映射；失败则回退拷贝路径。
     // Phase 8 / Task 12.5: 节流版——失败后 100ms 冷却内不再发起 UDS 探测
@@ -734,8 +793,87 @@ test "transfer: unsubmitted lent chunk returns to its original queue after conne
     try std.testing.expectEqual(@as(u32, 1), header.lend_queues[1].free_count.load(.acquire));
 }
 
+/// P3 D3.2: 批量 copy TX 直接逐条发布到协商 lane，保持「成功前缀条数」契约。
+/// 首期不使用 lent；每条请求独立分配 SHM buffer 并在 lane 满时归还。
+fn sendBatchMultiDirectIn(
+    shm_ctx: *shm.ShmContext,
+    conn_ctx: *conn.ConnTableContext,
+    reqs: []const SendRequest,
+) anyerror!usize {
+    const buffers = shm_ctx.buffers orelse return error.WouldBlock;
+    if (shm_ctx.buffer_size == 0) return error.WouldBlock;
+    const capacity = @as(usize, shm_ctx.buffer_size);
+    var pushed: usize = 0;
+    var unique_fds: [16]i32 = [_]i32{-1} ** 16;
+    var fd_count: usize = 0;
+
+    for (reqs) |req| {
+        const c = conn.getConnCachedIn(conn_ctx, req.conn_id) orelse {
+            _ = stats.ipc_send_badfd.fetchAdd(1, .monotonic);
+            break;
+        };
+        c.mutex.lock();
+        if (c.getState() == .closed) {
+            c.mutex.unlock();
+            break;
+        }
+        const route = shard_direct_tx.routeFor(shm_ctx, c.shard_id) orelse {
+            c.mutex.unlock();
+            _ = stats.ipc_send_badfd.fetchAdd(1, .monotonic);
+            break;
+        };
+        const buf_idx = shm_ctx.allocBufferWithWatermark(false) orelse {
+            c.mutex.unlock();
+            if (pushed > 0) break;
+            return error.WouldBlock;
+        };
+        const buf_offset = @as(usize, buf_idx) * capacity;
+        const write_slice = buffers[buf_offset .. buf_offset + capacity];
+        if (req.buf.len > write_slice.len) {
+            shm_ctx.releaseBuffer(buf_idx);
+            c.mutex.unlock();
+            _ = stats.g_tx_truncated.fetchAdd(1, .monotonic);
+            if (pushed > 0) break;
+            return error.MessageTooBig;
+        }
+        @memcpy(write_slice[0..req.buf.len], req.buf);
+        const ok = shard_direct_tx.pushCopy(shm_ctx, route, req.conn_id, buf_idx, 0, @intCast(req.buf.len), 0);
+        const tx_efd = c.tx_eventfd;
+        if (!ok) {
+            shm_ctx.releaseBuffer(buf_idx);
+            c.mutex.unlock();
+            _ = stats.ipc_tx_push_fail.fetchAdd(1, .monotonic);
+            if (pushed > 0) break;
+            return error.WouldBlock;
+        }
+        c.mutex.unlock();
+        stats.noteTxPushOk(1);
+        pushed += 1;
+        if (tx_efd >= 0) {
+            var found = false;
+            for (unique_fds[0..fd_count]) |ufd| {
+                if (ufd == tx_efd) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found and fd_count < unique_fds.len) {
+                unique_fds[fd_count] = tx_efd;
+                fd_count += 1;
+            }
+        }
+    }
+
+    if (pushed == 0) return 0;
+    for (unique_fds[0..fd_count]) |ufd| addPendingTxFd(ufd, conn_ctx);
+    tx_tls.pending += pushed;
+    if (tx_tls.pending >= TX_NOTIFY_BATCH_THRESHOLD) flushPendingTxNotify();
+    return pushed;
+}
+
 pub fn sendBatchMultiIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, reqs: []const SendRequest) anyerror!usize {
     if (reqs.len == 0) return 0;
+    if (shard_direct_tx.isAttached(shm_ctx)) return sendBatchMultiDirectIn(shm_ctx, conn_ctx, reqs);
     const buffers = shm_ctx.buffers orelse return error.WouldBlock;
 
     // P2-8: 同 conn 批量锁优化——如果连续多个请求属于同一连接，
@@ -913,4 +1051,186 @@ test "transfer: recv reports terminal RX failure raised by its own drain immedia
     c.rx_failed = false;
     c.setState(.connected);
     try std.testing.expectError(error.ConnectionResetByPeer, recvZcWithDrain(default_zlstack_context, id, OomDrain));
+}
+
+test "transfer: shard-direct sendIn preserves partial write, fail-closed route and backpressure" {
+    const testing = std.testing;
+    const sd = zabi.shard_direct_shm;
+    const layout = try sd.computeLayout(1, 2, 2);
+    const region = try testing.allocator.alignedAlloc(u8, std.mem.Alignment.fromByteUnits(4096), layout.total_size);
+    defer testing.allocator.free(region);
+    const region_header: *sd.ShardDirectRegionHeader = @ptrCast(@alignCast(region.ptr));
+    sd.initHeader(region_header, 810, 7, layout);
+    for (0..layout.lane_count) |li| {
+        const lane_ctrl = sd.laneControlPtr(region, layout, li);
+        lane_ctrl.* = .{
+            .capacity = layout.ring_capacity,
+            .mask = layout.ring_mask,
+            .worker_index = @intCast(li / (2 * @as(usize, layout.shard_count))),
+            .shard_index = @intCast((li / 2) % @as(usize, layout.shard_count)),
+            .kind = @intCast(li & 1),
+            .epoch = 7,
+        };
+    }
+
+    var header = std.mem.zeroes(shm.ShmPoolHeader);
+    header.buffer_count = 5;
+    header.buffer_size = 8;
+    header.free_stack_top = 4;
+    var free_stack = [_]u32{ 1, 2, 3, 4 };
+    var ref_counts: [5]std.atomic.Value(u32) = undefined;
+    for (&ref_counts) |*rc| rc.* = std.atomic.Value(u32).init(0);
+    var buffers = [_]u8{0} ** (5 * 8);
+
+    var shm_ctx = shm.ShmContext{
+        .pool_header = &header,
+        .free_stack = &free_stack,
+        .ref_counts = &ref_counts,
+        .buffers = &buffers,
+        .buffer_size = 8,
+        .buffer_count = 5,
+        .shard_direct_region = region,
+        .shard_direct_layout = layout,
+    };
+    defer {
+        _ = shm_ctx.drainLocalMagazine();
+    }
+
+    const old_worker = shm.tl_worker_id;
+    defer shm.tl_worker_id = old_worker;
+    shm.tl_worker_id = 0;
+
+    var table = conn.ConnTableContext{ .shm_ctx = &shm_ctx };
+    defer _ = conn.removeConnCachedIn(&table, 77);
+    var connection = conn.Connection{
+        .conn_id = 77,
+        .state = .connected,
+        .rx_eventfd = -1,
+        .tx_eventfd = -1,
+        .rx_descs = .empty,
+        .mutex = .{},
+        .shard_id = 1,
+    };
+    try conn.putConnCachedIn(&table, 77, &connection);
+
+    // 1) 超过单 SHM buffer 的 send 保持 POSIX 前缀写出语义并直写 shard lane。
+    var payload: [20]u8 = [_]u8{0xAB} ** 20;
+    const written = try sendIn(&shm_ctx, &table, 77, payload[0..]);
+    try testing.expectEqual(@as(usize, 8), written);
+    const lane_index = shard_direct_tx.laneIndex(layout, 0, 1);
+    const lane = sd.laneControlPtr(region, layout, lane_index);
+    try testing.expectEqual(@as(u64, 1), lane.write_index.load(.acquire));
+    const desc = sd.slotDescPtr(region, layout, lane_index, 0).*;
+    try testing.expectEqual(@as(u64, 77), desc.conn_id);
+    try testing.expectEqual(@as(u32, 8), desc.len);
+    try testing.expectEqual(@as(u8, @intFromEnum(sd.SubmitKind.copy_tx)), desc.kind);
+    shm_ctx.releaseBuffer(desc.buf_index);
+    _ = shm_ctx.drainLocalMagazine();
+    lane.read_index.store(1, .release);
+
+    // 2) 未知 shard 路由 fail-closed，不写入旧/新环也不泄漏 buffer。
+    connection.shard_id = 2;
+    try testing.expectError(error.BadFd, sendIn(&shm_ctx, &table, 77, payload[0..]));
+    try testing.expectEqual(@as(u64, 1), lane.write_index.load(.acquire));
+    try testing.expectEqual(@as(u32, 4), header.free_stack_top);
+    connection.shard_id = 1;
+
+    // 3) lane 满返回 WouldBlock 并归还本次分配的 buffer。
+    lane.write_index.store(2, .release);
+    lane.read_index.store(0, .release);
+    try testing.expectError(error.WouldBlock, sendIn(&shm_ctx, &table, 77, payload[0..]));
+    _ = shm_ctx.drainLocalMagazine();
+    try testing.expectEqual(@as(u32, 4), header.free_stack_top);
+}
+
+test "transfer: shard-direct sendLentIn publishes lent descriptor and returns chunk on backpressure" {
+    const testing = std.testing;
+    const sd = zabi.shard_direct_shm;
+    const layout = try sd.computeLayout(1, 2, 2);
+    const region = try testing.allocator.alignedAlloc(u8, std.mem.Alignment.fromByteUnits(4096), layout.total_size);
+    defer testing.allocator.free(region);
+    const region_header: *sd.ShardDirectRegionHeader = @ptrCast(@alignCast(region.ptr));
+    sd.initHeader(region_header, 811, 7, layout);
+    for (0..layout.lane_count) |li| {
+        const lane_ctrl = sd.laneControlPtr(region, layout, li);
+        lane_ctrl.* = .{
+            .capacity = layout.ring_capacity,
+            .mask = layout.ring_mask,
+            .worker_index = @intCast(li / (2 * @as(usize, layout.shard_count))),
+            .shard_index = @intCast((li / 2) % @as(usize, layout.shard_count)),
+            .kind = @intCast(li & 1),
+            .epoch = 7,
+        };
+    }
+
+    const umem = try testing.allocator.alloc(u8, 3 * 4096);
+    defer testing.allocator.free(umem);
+    @memset(umem, 0);
+    const lend_stack = try testing.allocator.alloc(u64, zabi.shm_pool.MAX_LEND_STACK_PER_QUEUE);
+    defer testing.allocator.free(lend_stack);
+    @memset(lend_stack, 0);
+    lend_stack[0] = 2;
+    lend_stack[1] = zabi.shm_pool.INVALID_CHUNK_U32;
+
+    var header = std.mem.zeroes(shm.ShmPoolHeader);
+    header.lend_queue_count = 1;
+    header.lend_queues[0].chunk_base = 1;
+    header.lend_queues[0].chunk_count = 2;
+    header.lend_queues[0].free_count = std.atomic.Value(u32).init(2);
+    header.lend_queues[0].free_head = std.atomic.Value(u64).init(zabi.shm_pool.packHead(7, 1));
+    header.umem_chunk_size = 4096;
+    header.umem_size = umem.len;
+
+    var shm_ctx = shm.ShmContext{
+        .pool_header = &header,
+        .lend_stack = lend_stack,
+        .shard_direct_region = region,
+        .shard_direct_layout = layout,
+    };
+    shm_ctx.umem_maps[0] = umem.ptr;
+
+    const old_worker = shm.tl_worker_id;
+    defer shm.tl_worker_id = old_worker;
+    shm.tl_worker_id = 0;
+
+    var table = conn.ConnTableContext{ .shm_ctx = &shm_ctx };
+    defer _ = conn.removeConnCachedIn(&table, 78);
+    var connection = conn.Connection{
+        .conn_id = 78,
+        .state = .connected,
+        .rx_eventfd = -1,
+        .tx_eventfd = -1,
+        .rx_descs = .empty,
+        .mutex = .{},
+        .shard_id = 0,
+        .queue_id = 0,
+    };
+    try conn.putConnCachedIn(&table, 78, &connection);
+
+    var payload: [32]u8 = undefined;
+    for (&payload, 0..) |*b, i| b.* = @intCast(0x40 + i);
+    const written = try sendLentIn(&shm_ctx, &table, 78, payload[0..]);
+    try testing.expectEqual(@as(usize, 32), written);
+
+    const lane_index = shard_direct_tx.laneIndex(layout, 0, 0);
+    const lane = sd.laneControlPtr(region, layout, lane_index);
+    try testing.expectEqual(@as(u64, 1), lane.write_index.load(.acquire));
+    const desc = sd.slotDescPtr(region, layout, lane_index, 0).*;
+    try testing.expectEqual(@as(u8, @intFromEnum(sd.SubmitKind.lent_tx)), desc.kind);
+    try testing.expectEqual(@as(u16, @intCast(zabi.ipc.ShmDescriptor.FLAG_LENT)), desc.flags);
+    try testing.expectEqual(@as(u32, 1), desc.generation);
+    try testing.expectEqual(@as(u32, 1), desc.buf_index);
+    try testing.expectEqual(@as(u32, 32), desc.len);
+    try testing.expectEqual(@as(u64, 78), desc.conn_id);
+    const payload_off = 1 * 4096 + @as(usize, zabi.ipc.UMEM_HEADROOM);
+    try testing.expectEqualSlices(u8, payload[0..], umem[payload_off .. payload_off + payload.len]);
+    try testing.expectEqual(@as(u32, 1), header.lend_queues[0].free_count.load(.acquire));
+    try testing.expect(shm.lendReturnChunkForQueueWithGen(&shm_ctx, 0, 1, 1));
+    try testing.expectEqual(@as(u32, 2), header.lend_queues[0].free_count.load(.acquire));
+
+    // lane 满时归还刚借出的 chunk 并返回 WouldBlock。
+    lane.write_index.store(2, .release);
+    lane.read_index.store(0, .release);
+    try testing.expectError(error.WouldBlock, sendLentIn(&shm_ctx, &table, 78, payload[0..]));
+    try testing.expectEqual(@as(u32, 2), header.lend_queues[0].free_count.load(.acquire));
 }

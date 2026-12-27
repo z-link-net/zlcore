@@ -9,6 +9,7 @@ const ipc = @import("ipc.zig");
 const ipc_client = @import("ipc_client.zig");
 const udp_lease = @import("udp_lease.zig");
 const transfer = @import("transfer.zig");
+const shard_direct_tx = @import("shard_direct_tx.zig");
 const stats = @import("stats.zig");
 const swallowed = @import("../../utils/swallowed.zig");
 
@@ -402,13 +403,27 @@ pub fn udpSendToIn(table: *UdpTableContext, handle: UdpHandle, dst_ip: u32, dst_
         .flags = ShmDescriptor.FLAG_UDP,
     };
 
-    const push_res = table.shm_ctx.txPushWithStatus(desc);
-    if (!push_res.ok) {
-        table.shm_ctx.releaseBuffer(buf_ptr_idx);
-        if (sampleHotLog(&table.tx_full_logs)) {
-            std.log.err("[UDP_SENDTO_ERR] txPush returned false (WouldBlock, sampled 1/1024)", .{});
+    if (shard_direct_tx.isAttached(table.shm_ctx)) {
+        const route = shard_direct_tx.routeFor(table.shm_ctx, 0) orelse {
+            table.shm_ctx.releaseBuffer(buf_ptr_idx);
+            return error.BadFd;
+        };
+        if (!shard_direct_tx.pushCopy(table.shm_ctx, route, desc.conn_id, desc.buf_index, desc.offset, desc.len, @intCast(desc.flags))) {
+            table.shm_ctx.releaseBuffer(buf_ptr_idx);
+            if (sampleHotLog(&table.tx_full_logs)) {
+                std.log.err("[UDP_SENDTO_ERR] shard_direct push returned false (WouldBlock, sampled 1/1024)", .{});
+            }
+            return error.WouldBlock;
         }
-        return error.WouldBlock;
+    } else {
+        const push_res = table.shm_ctx.txPushWithStatus(desc);
+        if (!push_res.ok) {
+            table.shm_ctx.releaseBuffer(buf_ptr_idx);
+            if (sampleHotLog(&table.tx_full_logs)) {
+                std.log.err("[UDP_SENDTO_ERR] txPush returned false (WouldBlock, sampled 1/1024)", .{});
+            }
+            return error.WouldBlock;
+        }
     }
 
     // 原子读取 tx_eventfd：并发 close 已置 -1 时退回 app 级共享 eventfd，
@@ -514,14 +529,35 @@ pub fn udpSendBatchIn(table: *UdpTableContext, handle: UdpHandle, msgs: anytype)
 fn finishUdpBatchIn(table: *UdpTableContext, sock: *UdpSocket, descs: []const ShmDescriptor, is_internal_alloc: []const bool) usize {
     if (descs.len == 0) return 0;
 
-    const pushed = table.shm_ctx.txPushBatch(descs);
-    if (pushed < descs.len) {
-        // 关键防护（P0.1 租约守恒）：仅释放本函数内部临时申请的描述符。
-        // 调用方预租借（is_shm == true）的缓冲区所有权在调用方，由其统一通过 releaseTxBuffer 释放，
-        // 杜绝双重释放 (double-free) 导致 SHM 空闲链表损坏。
-        for (descs[pushed..], is_internal_alloc[pushed..]) |d, internal| {
-            if (internal) {
-                table.shm_ctx.releaseBuffer(d.buf_index);
+    var pushed: usize = 0;
+    if (shard_direct_tx.isAttached(table.shm_ctx)) {
+        // P3: UDP copy TX 统一投递到 shard 0 的 per-worker lane，由 shard 0
+        // 直接消费并按流解析目标协议分片。未知路由 fail-closed。
+        if (shard_direct_tx.routeFor(table.shm_ctx, 0)) |route| {
+            for (descs, is_internal_alloc) |d, _| {
+                if (!shard_direct_tx.pushCopy(table.shm_ctx, route, d.conn_id, d.buf_index, d.offset, d.len, @intCast(d.flags))) {
+                    for (descs[pushed..], is_internal_alloc[pushed..]) |rest, rest_internal| {
+                        if (rest_internal) table.shm_ctx.releaseBuffer(rest.buf_index);
+                    }
+                    break;
+                }
+                pushed += 1;
+            }
+        } else {
+            for (descs, is_internal_alloc) |desc, internal| {
+                if (internal) table.shm_ctx.releaseBuffer(desc.buf_index);
+            }
+        }
+    } else {
+        pushed = table.shm_ctx.txPushBatch(descs);
+        if (pushed < descs.len) {
+            // 关键防护（P0.1 租约守恒）：仅释放本函数内部临时申请的描述符。
+            // 调用方预租借（is_shm == true）的缓冲区所有权在调用方，由其统一通过 releaseTxBuffer 释放，
+            // 杜绝双重释放 (double-free) 导致 SHM 空闲链表损坏。
+            for (descs[pushed..], is_internal_alloc[pushed..]) |d, internal| {
+                if (internal) {
+                    table.shm_ctx.releaseBuffer(d.buf_index);
+                }
             }
         }
     }
