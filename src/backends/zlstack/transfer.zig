@@ -74,11 +74,19 @@ pub fn notifyTxFd(tx_fd: i32) void {
     notifyTxFdIn(&conn.default_conn_table, tx_fd);
 }
 
+fn anyAppShardSleeping(shm_ctx: *const shm.ShmContext) bool {
+    const header = shm_ctx.pool_header orelse return true;
+    const sleeping = header.flags.load(.seq_cst) & zabi.shm_pool.ShmWakeFlags.APP_WORKER_SLEEPING_MASK;
+    return sleeping != 0;
+}
+
 inline fn shouldDeferSharedTxNotify(owner: *conn.ConnTableContext, tx_fd: i32) bool {
     if (tx_fd < 0 or tx_fd != owner.ipc_ctx.app_tx_eventfd) return false;
-    // Shard-Direct 模式下 AppShard 通过 futex 睡眠，旧 DAEMON_SLEEPING 标志
-    // 不覆盖它，因此共享 eventfd 必须真实落盘以唤醒睡眠的 AppShard worker。
-    if (owner.shm_ctx.shard_direct_layout != null) return false;
+    // Shard-Direct：AppShard worker 在 futex 睡眠前发布自身位图位；无 worker
+    // 睡眠时消费 lane 不依赖旧共享 eventfd，跳过逐批 write 内核唤醒。
+    if (owner.shm_ctx.shard_direct_layout != null) {
+        return !anyAppShardSleeping(owner.shm_ctx);
+    }
     const header = owner.shm_ctx.pool_header orelse return false;
     const flags = header.flags.load(.seq_cst);
     if ((flags & zabi.shm_pool.ShmWakeFlags.DAEMON_WAKE_AWARE) == 0) return false;
@@ -266,6 +274,49 @@ test "transfer: shared app tx wake defers while daemon is awake and flushes whil
     try std.testing.expect(hasPendingTxNotify());
     flushPendingTxNotifyWith(Fake.write);
     try std.testing.expectEqual(@as(usize, 1), Fake.attempts);
+    try std.testing.expect(!hasPendingTxNotify());
+}
+
+test "transfer: shard-direct shared tx wake follows app worker sleep mask" {
+    const Fake = struct {
+        var attempts: usize = 0;
+        fn write(_: i32, _: [*]const u8, _: usize) usize {
+            attempts += 1;
+            return @sizeOf(u64);
+        }
+    };
+    flushPendingTxNotify();
+    Fake.attempts = 0;
+    var header = std.mem.zeroes(zabi.shm_pool.ShmPoolHeader);
+    header.flags = std.atomic.Value(u32).init(zabi.shm_pool.ShmWakeFlags.DAEMON_WAKE_AWARE);
+    const saved_header = shm.default_context.pool_header;
+    defer shm.default_context.pool_header = saved_header;
+    const saved_layout = shm.default_context.shard_direct_layout;
+    defer shm.default_context.shard_direct_layout = saved_layout;
+    const saved_fd = ipc.default_ipc.app_tx_eventfd;
+    defer ipc.default_ipc.app_tx_eventfd = saved_fd;
+    const saved_state = runtime.default_runtime.init_state.swap(@intFromEnum(runtime.InitState.ready), .acq_rel);
+    defer runtime.default_runtime.init_state.store(saved_state, .release);
+    ipc.default_ipc.app_tx_eventfd = 123456;
+    shm.default_context.pool_header = &header;
+    shm.default_context.shard_direct_layout = std.mem.zeroes(zabi.shard_direct_shm.Layout);
+
+    // 所有 AppShard worker 忙轮询：lane 消费自轮询，跳过 eventfd write。
+    notifyTxFdIn(&conn.default_conn_table, 123456);
+    try std.testing.expect(!hasPendingTxNotify());
+    flushPendingTxNotifyWith(Fake.write);
+    try std.testing.expectEqual(@as(usize, 0), Fake.attempts);
+
+    // 任一 worker 进入 futex 睡眠：必须落盘共享 eventfd 以唤醒。
+    const sleep_bit = zabi.shm_pool.ShmWakeFlags.appWorkerSleepingBit(1) orelse return error.TestUnexpectedResult;
+    _ = header.flags.fetchOr(sleep_bit, .seq_cst);
+    notifyTxFdIn(&conn.default_conn_table, 123456);
+    try std.testing.expect(hasPendingTxNotify());
+    flushPendingTxNotifyWith(Fake.write);
+    try std.testing.expectEqual(@as(usize, 1), Fake.attempts);
+
+    _ = header.flags.fetchAnd(~sleep_bit, .seq_cst);
+    notifyTxFdIn(&conn.default_conn_table, 123456);
     try std.testing.expect(!hasPendingTxNotify());
 }
 
@@ -793,8 +844,8 @@ test "transfer: unsubmitted lent chunk returns to its original queue after conne
     try std.testing.expectEqual(@as(u32, 1), header.lend_queues[1].free_count.load(.acquire));
 }
 
-/// P3 D3.2: 批量 copy TX 直接逐条发布到协商 lane，保持「成功前缀条数」契约。
-/// 首期不使用 lent；每条请求独立分配 SHM buffer 并在 lane 满时归还。
+/// P3 D3.2 + P4 D4.2: 批量发送直接发布到协商 lane，保持「成功前缀条数」契约。
+/// zero_copy_tx 可用时使用 UMEM lent chunk（与旧 sendBatchMulti 对齐），否则 copy SHM buffer。
 fn sendBatchMultiDirectIn(
     shm_ctx: *shm.ShmContext,
     conn_ctx: *conn.ConnTableContext,
@@ -803,6 +854,14 @@ fn sendBatchMultiDirectIn(
     const buffers = shm_ctx.buffers orelse return error.WouldBlock;
     if (shm_ctx.buffer_size == 0) return error.WouldBlock;
     const capacity = @as(usize, shm_ctx.buffer_size);
+    const zc_tx = isZeroCopyTxEnabled() and
+        shm.lendTxMode(shm_ctx) == .zero_copy and
+        (shm_ctx.hasUmemMapped() or blk: {
+            ipc_client.enableZeroCopyTx() catch {
+                swallowed.note(.zc_enable);
+            };
+            break :blk shm_ctx.hasUmemMapped();
+        });
     var pushed: usize = 0;
     var unique_fds: [16]i32 = [_]i32{-1} ** 16;
     var fd_count: usize = 0;
@@ -822,25 +881,63 @@ fn sendBatchMultiDirectIn(
             _ = stats.ipc_send_badfd.fetchAdd(1, .monotonic);
             break;
         };
-        const buf_idx = shm_ctx.allocBufferWithWatermark(false) orelse {
-            c.mutex.unlock();
-            if (pushed > 0) break;
-            return error.WouldBlock;
-        };
-        const buf_offset = @as(usize, buf_idx) * capacity;
-        const write_slice = buffers[buf_offset .. buf_offset + capacity];
+
+        var buf_idx: u32 = 0;
+        var is_lent = false;
+        var lent_gen: u32 = 0;
+        var write_slice: []u8 = undefined;
+        const lend_queue = c.queue_id;
+
+        if (zc_tx) {
+            if (shm.lendAcquireTokenForQueue(shm_ctx, lend_queue)) |token| {
+                if (shm.lendGetSlice(shm_ctx, lend_queue, token.chunk_idx, req.buf.len)) |slice| {
+                    buf_idx = token.chunk_idx;
+                    lent_gen = token.generation;
+                    is_lent = true;
+                    write_slice = slice;
+                    _ = shm.g_lend_hit_count.fetchAdd(1, .monotonic);
+                } else {
+                    _ = shm.lendReturnChunkForQueueWithGen(shm_ctx, lend_queue, token.chunk_idx, token.generation);
+                }
+            }
+        }
+        if (!is_lent) {
+            if (zc_tx) _ = shm.g_lend_spill_count.fetchAdd(1, .monotonic);
+            const shm_idx = shm_ctx.allocBufferWithWatermark(false) orelse {
+                c.mutex.unlock();
+                if (pushed > 0) break;
+                return error.WouldBlock;
+            };
+            buf_idx = shm_idx;
+            const buf_offset = @as(usize, shm_idx) * capacity;
+            write_slice = buffers[buf_offset .. buf_offset + capacity];
+        }
+
         if (req.buf.len > write_slice.len) {
-            shm_ctx.releaseBuffer(buf_idx);
+            if (is_lent) {
+                _ = shm.lendReturnChunkForQueueWithGen(shm_ctx, lend_queue, buf_idx, lent_gen);
+            } else {
+                shm_ctx.releaseBuffer(buf_idx);
+            }
             c.mutex.unlock();
             _ = stats.g_tx_truncated.fetchAdd(1, .monotonic);
             if (pushed > 0) break;
             return error.MessageTooBig;
         }
-        @memcpy(write_slice[0..req.buf.len], req.buf);
-        const ok = shard_direct_tx.pushCopy(shm_ctx, route, req.conn_id, buf_idx, 0, @intCast(req.buf.len), 0);
+        const write_len = req.buf.len;
+        @memcpy(write_slice[0..write_len], req.buf[0..write_len]);
+
+        const ok = if (is_lent)
+            shard_direct_tx.pushLent(shm_ctx, route, req.conn_id, buf_idx, 0, @intCast(write_len), lent_gen)
+        else
+            shard_direct_tx.pushCopy(shm_ctx, route, req.conn_id, buf_idx, 0, @intCast(write_len), 0);
         const tx_efd = c.tx_eventfd;
         if (!ok) {
-            shm_ctx.releaseBuffer(buf_idx);
+            if (is_lent) {
+                _ = shm.lendReturnChunkForQueueWithGen(shm_ctx, lend_queue, buf_idx, lent_gen);
+            } else {
+                shm_ctx.releaseBuffer(buf_idx);
+            }
             c.mutex.unlock();
             _ = stats.ipc_tx_push_fail.fetchAdd(1, .monotonic);
             if (pushed > 0) break;
@@ -865,9 +962,11 @@ fn sendBatchMultiDirectIn(
     }
 
     if (pushed == 0) return 0;
-    for (unique_fds[0..fd_count]) |ufd| addPendingTxFd(ufd, conn_ctx);
-    tx_tls.pending += pushed;
-    if (tx_tls.pending >= TX_NOTIFY_BATCH_THRESHOLD) flushPendingTxNotify();
+    if (anyAppShardSleeping(shm_ctx)) {
+        for (unique_fds[0..fd_count]) |ufd| addPendingTxFd(ufd, conn_ctx);
+        tx_tls.pending += pushed;
+        if (tx_tls.pending >= TX_NOTIFY_BATCH_THRESHOLD) flushPendingTxNotify();
+    }
     return pushed;
 }
 
