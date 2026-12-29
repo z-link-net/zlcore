@@ -208,6 +208,114 @@ test "udp: batch transfers only the pushed prefix and preserves caller buffers o
     try testing.expectEqual(@as(u32, 63), header.free_stack_top);
 }
 
+test "udp: shard-direct wakes sleeping shard once per published single or batch prefix" {
+    const testing = std.testing;
+    const sd = zabi.shard_direct_shm;
+    const layout = try sd.computeLayout(1, 2, 2);
+    const region = try testing.allocator.alignedAlloc(u8, std.mem.Alignment.fromByteUnits(4096), layout.total_size);
+    defer testing.allocator.free(region);
+    const region_header: *sd.ShardDirectRegionHeader = @ptrCast(@alignCast(region.ptr));
+    sd.initHeader(region_header, 1, 1, layout);
+    for (0..layout.lane_count) |i| {
+        sd.laneControlPtr(region, layout, i).* = .{
+            .capacity = layout.ring_capacity,
+            .mask = layout.ring_mask,
+            .epoch = 1,
+        };
+    }
+
+    const header = try testing.allocator.create(shm.ShmPoolHeader);
+    defer testing.allocator.destroy(header);
+    header.* = std.mem.zeroes(shm.ShmPoolHeader);
+    header.buffer_count = 8;
+    header.buffer_size = 8;
+    header.free_stack_top = 7;
+    var free_stack: [8]u32 = undefined;
+    for (1..8) |i| free_stack[i - 1] = @intCast(i);
+    var refs: [8]std.atomic.Value(u32) = undefined;
+    for (&refs) |*ref| ref.* = .init(0);
+    var backing: [64]u8 = undefined;
+    var shm_ctx: shm.ShmContext = .{
+        .pool_header = header,
+        .free_stack = &free_stack,
+        .ref_counts = &refs,
+        .buffers = &backing,
+        .buffer_count = 8,
+        .buffer_size = 8,
+        .shard_direct_region = region,
+        .shard_direct_layout = layout,
+    };
+    defer _ = shm_ctx.drainLocalMagazine();
+    const old_worker = shm.tl_worker_id;
+    defer shm.tl_worker_id = old_worker;
+    shm.tl_worker_id = 0;
+    var ipc_ctx: ipc.IpcContext = .{};
+    const table = try testing.allocator.create(udp.UdpTableContext);
+    defer testing.allocator.destroy(table);
+    table.* = .{ .shm_ctx = &shm_ctx, .ipc_ctx = &ipc_ctx };
+    defer table.sockets.deinit();
+    const handle: udp.UdpHandle = 777004;
+    const sock = try udp.UdpSocket.create(handle, 4444);
+    defer udp.releaseSock(sock);
+    try table.sockets.put(handle, sock);
+    // 满环是预期背压，不让热日志采样把错误返回测试判为失败。
+    table.tx_full_logs.store(1, .monotonic);
+
+    const lane_index = @import("shard_direct_tx.zig").laneIndex(layout, 0, 0);
+    const lane = sd.laneControlPtr(region, layout, lane_index);
+    const wake0 = sd.shardWakeSeqPtr(region, layout, 0) orelse return error.TestUnexpectedResult;
+    const wake1 = sd.shardWakeSeqPtr(region, layout, 1) orelse return error.TestUnexpectedResult;
+    const sleep0 = zabi.shm_pool.ShmWakeFlags.appWorkerSleepingBit(0) orelse return error.TestUnexpectedResult;
+    const sleep1 = zabi.shm_pool.ShmWakeFlags.appWorkerSleepingBit(1) orelse return error.TestUnexpectedResult;
+    const Destination = struct { family: enum { ipv4, ipv6 }, ip: u32, port: u16 };
+    const Datagram = struct { data: []const u8, dst: Destination };
+    const dst: Destination = .{ .family = .ipv4, .ip = 1, .port = 80 };
+    const messages = [_]Datagram{
+        .{ .data = "first", .dst = dst },
+        .{ .data = "second", .dst = dst },
+        .{ .data = "third", .dst = dst },
+    };
+    const Case = struct { single: bool, count: usize, occupied: u64, pushed: usize };
+    const cases = [_]Case{
+        .{ .single = true, .count = 1, .occupied = 0, .pushed = 1 },
+        .{ .single = false, .count = 2, .occupied = 0, .pushed = 2 },
+        .{ .single = false, .count = 3, .occupied = 0, .pushed = 2 },
+        .{ .single = true, .count = 1, .occupied = 2, .pushed = 0 },
+        .{ .single = false, .count = 2, .occupied = 2, .pushed = 0 },
+    };
+    for ([_]bool{ false, true }) |sleeping| {
+        // 另一 shard 始终睡眠，验证只有目标 shard 0 收到通知。
+        header.flags.store(sleep1 | (if (sleeping) sleep0 else 0), .seq_cst);
+        for (cases) |case| {
+            lane.read_index.store(0, .release);
+            lane.write_index.store(case.occupied, .release);
+            const before = wake0.load(.acquire);
+            defer {
+                // 仅归还本用例实际发布的槽位，模拟消费者完成。
+                const end = lane.write_index.load(.acquire);
+                var pos = case.occupied;
+                while (pos < end) : (pos += 1) {
+                    shm_ctx.releaseBuffer(sd.slotDescPtr(region, layout, lane_index, pos).buf_index);
+                }
+                _ = shm_ctx.drainLocalMagazine();
+            }
+            if (case.single) {
+                if (case.pushed == 0) {
+                    try testing.expectError(error.WouldBlock, udp.udpSendToIn(table, handle, dst.ip, dst.port, "x"));
+                } else {
+                    try testing.expectEqual(@as(usize, 1), try udp.udpSendToIn(table, handle, dst.ip, dst.port, "x"));
+                }
+            } else {
+                try testing.expectEqual(case.pushed, udp.udpSendBatchIn(table, handle, messages[0..case.count]));
+            }
+            try testing.expectEqual(case.occupied + case.pushed, lane.write_index.load(.acquire));
+            const expected_delta: u32 = if (sleeping and case.pushed > 0) 1 else 0;
+            try testing.expectEqual(before + expected_delta, wake0.load(.acquire));
+            try testing.expectEqual(@as(u32, 0), wake1.load(.acquire));
+        }
+    }
+}
+
 test "P1-3: udp.sampleHotLog emits first occurrence then every 1024th" {
     const testing = std.testing;
     var ctr = std.atomic.Value(u64).init(0);

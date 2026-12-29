@@ -74,19 +74,11 @@ pub fn notifyTxFd(tx_fd: i32) void {
     notifyTxFdIn(&conn.default_conn_table, tx_fd);
 }
 
-fn anyAppShardSleeping(shm_ctx: *const shm.ShmContext) bool {
-    const header = shm_ctx.pool_header orelse return true;
-    const sleeping = header.flags.load(.seq_cst) & zabi.shm_pool.ShmWakeFlags.APP_WORKER_SLEEPING_MASK;
-    return sleeping != 0;
-}
-
 inline fn shouldDeferSharedTxNotify(owner: *conn.ConnTableContext, tx_fd: i32) bool {
     if (tx_fd < 0 or tx_fd != owner.ipc_ctx.app_tx_eventfd) return false;
-    // Shard-Direct：AppShard worker 在 futex 睡眠前发布自身位图位；无 worker
-    // 睡眠时消费 lane 不依赖旧共享 eventfd，跳过逐批 write 内核唤醒。
-    if (owner.shm_ctx.shard_direct_layout != null) {
-        return !anyAppShardSleeping(owner.shm_ctx);
-    }
+    // Shard-Direct：TX 唤醒走共享 lane 唤醒字直达目标 AppShard worker，
+    // 旧共享 app_tx_eventfd 路径一律跳过。
+    if (owner.shm_ctx.shard_direct_layout != null) return true;
     const header = owner.shm_ctx.pool_header orelse return false;
     const flags = header.flags.load(.seq_cst);
     if ((flags & zabi.shm_pool.ShmWakeFlags.DAEMON_WAKE_AWARE) == 0) return false;
@@ -277,7 +269,7 @@ test "transfer: shared app tx wake defers while daemon is awake and flushes whil
     try std.testing.expect(!hasPendingTxNotify());
 }
 
-test "transfer: shard-direct shared tx wake follows app worker sleep mask" {
+test "transfer: shard-direct always defers legacy eventfd wake to direct lane wake" {
     const Fake = struct {
         var attempts: usize = 0;
         fn write(_: i32, _: [*]const u8, _: usize) usize {
@@ -301,23 +293,15 @@ test "transfer: shard-direct shared tx wake follows app worker sleep mask" {
     shm.default_context.pool_header = &header;
     shm.default_context.shard_direct_layout = std.mem.zeroes(zabi.shard_direct_shm.Layout);
 
-    // 所有 AppShard worker 忙轮询：lane 消费自轮询，跳过 eventfd write。
+    // 无论 AppShard worker 是否睡眠，旧共享 eventfd 均被直接唤醒路径取代。
+    notifyTxFdIn(&conn.default_conn_table, 123456);
+    try std.testing.expect(!hasPendingTxNotify());
+    const sleep_bit = zabi.shm_pool.ShmWakeFlags.appWorkerSleepingBit(1) orelse return error.TestUnexpectedResult;
+    _ = header.flags.fetchOr(sleep_bit, .seq_cst);
     notifyTxFdIn(&conn.default_conn_table, 123456);
     try std.testing.expect(!hasPendingTxNotify());
     flushPendingTxNotifyWith(Fake.write);
     try std.testing.expectEqual(@as(usize, 0), Fake.attempts);
-
-    // 任一 worker 进入 futex 睡眠：必须落盘共享 eventfd 以唤醒。
-    const sleep_bit = zabi.shm_pool.ShmWakeFlags.appWorkerSleepingBit(1) orelse return error.TestUnexpectedResult;
-    _ = header.flags.fetchOr(sleep_bit, .seq_cst);
-    notifyTxFdIn(&conn.default_conn_table, 123456);
-    try std.testing.expect(hasPendingTxNotify());
-    flushPendingTxNotifyWith(Fake.write);
-    try std.testing.expectEqual(@as(usize, 1), Fake.attempts);
-
-    _ = header.flags.fetchAnd(~sleep_bit, .seq_cst);
-    notifyTxFdIn(&conn.default_conn_table, 123456);
-    try std.testing.expect(!hasPendingTxNotify());
 }
 
 test "transfer: interrupted eventfd wake retries and reports exhaustion" {
@@ -451,7 +435,12 @@ pub fn sendIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, conn_i
     // 消除逐 send()/逐批响应一次 eventfd write syscall 的开销。
     // 活跃度保障: waitOn 进入阻塞/epoll_wait 前必定 flushPendingTxNotify，
     // 故批处理不会造成 TX 数据滞留。
-    if (c.tx_eventfd >= 0) notifyTxFdIn(conn_ctx, c.tx_eventfd);
+    // Shard-Direct：直接唤醒目标 AppShard worker，跳过旧共享 eventfd 链路。
+    if (direct_route) |route| {
+        shard_direct_tx.wakeShardIfSleeping(shm_ctx, route.shard);
+    } else if (c.tx_eventfd >= 0) {
+        notifyTxFdIn(conn_ctx, c.tx_eventfd);
+    }
 
     return write_len;
 }
@@ -496,7 +485,7 @@ fn sendLentDirectIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, 
         return error.WouldBlock;
     }
     stats.noteTxPushOk(1);
-    if (c.tx_eventfd >= 0) notifyTxFdIn(conn_ctx, c.tx_eventfd);
+    shard_direct_tx.wakeShardIfSleeping(shm_ctx, route.shard);
     return buf.len;
 }
 
@@ -863,8 +852,7 @@ fn sendBatchMultiDirectIn(
             break :blk shm_ctx.hasUmemMapped();
         });
     var pushed: usize = 0;
-    var unique_fds: [16]i32 = [_]i32{-1} ** 16;
-    var fd_count: usize = 0;
+    var wake_shards: u32 = 0;
 
     for (reqs) |req| {
         const c = conn.getConnCachedIn(conn_ctx, req.conn_id) orelse {
@@ -931,7 +919,6 @@ fn sendBatchMultiDirectIn(
             shard_direct_tx.pushLent(shm_ctx, route, req.conn_id, buf_idx, 0, @intCast(write_len), lent_gen)
         else
             shard_direct_tx.pushCopy(shm_ctx, route, req.conn_id, buf_idx, 0, @intCast(write_len), 0);
-        const tx_efd = c.tx_eventfd;
         if (!ok) {
             if (is_lent) {
                 _ = shm.lendReturnChunkForQueueWithGen(shm_ctx, lend_queue, buf_idx, lent_gen);
@@ -946,26 +933,15 @@ fn sendBatchMultiDirectIn(
         c.mutex.unlock();
         stats.noteTxPushOk(1);
         pushed += 1;
-        if (tx_efd >= 0) {
-            var found = false;
-            for (unique_fds[0..fd_count]) |ufd| {
-                if (ufd == tx_efd) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found and fd_count < unique_fds.len) {
-                unique_fds[fd_count] = tx_efd;
-                fd_count += 1;
-            }
-        }
+        wake_shards |= @as(u32, 1) << @intCast(route.shard);
     }
 
     if (pushed == 0) return 0;
-    if (anyAppShardSleeping(shm_ctx)) {
-        for (unique_fds[0..fd_count]) |ufd| addPendingTxFd(ufd, conn_ctx);
-        tx_tls.pending += pushed;
-        if (tx_tls.pending >= TX_NOTIFY_BATCH_THRESHOLD) flushPendingTxNotify();
+    var shards = wake_shards;
+    while (shards != 0) {
+        const shard: u16 = @intCast(@ctz(shards));
+        shards &= shards - 1;
+        shard_direct_tx.wakeShardIfSleeping(shm_ctx, shard);
     }
     return pushed;
 }

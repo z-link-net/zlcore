@@ -415,6 +415,7 @@ pub fn udpSendToIn(table: *UdpTableContext, handle: UdpHandle, dst_ip: u32, dst_
             }
             return error.WouldBlock;
         }
+        shard_direct_tx.wakeShardIfSleeping(table.shm_ctx, 0);
     } else {
         const push_res = table.shm_ctx.txPushWithStatus(desc);
         if (!push_res.ok) {
@@ -543,6 +544,7 @@ fn finishUdpBatchIn(table: *UdpTableContext, sock: *UdpSocket, descs: []const Sh
                 }
                 pushed += 1;
             }
+            if (pushed > 0) shard_direct_tx.wakeShardIfSleeping(table.shm_ctx, 0);
         } else {
             for (descs, is_internal_alloc) |desc, internal| {
                 if (internal) table.shm_ctx.releaseBuffer(desc.buf_index);
