@@ -377,6 +377,11 @@ pub fn sendIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, conn_i
     c.mutex.lock();
     defer c.mutex.unlock();
 
+    return sendCopyLocked(shm_ctx, conn_ctx, c, conn_id, buf);
+}
+
+fn sendCopyLocked(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, c: *conn.Connection, conn_id: u64, buf: []const u8) !usize {
+    if (@atomicLoad(u64, &c.conn_id, .acquire) != conn_id) return error.BadFd;
     if (c.getState() == .closed) return error.ConnectionResetByPeer;
 
     // P3 D3.2: 协商到 Shard-Direct region 后，copy TX 直接发布到
@@ -460,23 +465,23 @@ fn sendLentDirectIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, 
         _ = stats.ipc_send_badfd.fetchAdd(1, .monotonic);
         return error.BadFd;
     };
+    c.mutex.lock();
+    defer c.mutex.unlock();
+    if (@atomicLoad(u64, &c.conn_id, .acquire) != conn_id) return error.BadFd;
     if (c.getState() == .closed) return error.ConnectionResetByPeer;
     const route = shard_direct_tx.routeFor(shm_ctx, c.shard_id) orelse {
         _ = stats.ipc_send_badfd.fetchAdd(1, .monotonic);
         return error.BadFd;
     };
-    // UMEM/借出池不可用或单 chunk 放不下时保持旧语义回退 copy。
-    if (!shm_ctx.hasUmemMapped()) {
-        if (!ipc_client.enableZeroCopyTxThrottled()) return sendIn(shm_ctx, conn_ctx, conn_id, buf);
-    }
-    if (shm_ctx.pool_header == null) return sendIn(shm_ctx, conn_ctx, conn_id, buf);
+    // UMEM 由控制面准备。缺少映射时在当前 lane 提交 copy。
+    if (!shm_ctx.hasUmemMapped() or shm_ctx.pool_header == null) return sendCopyLocked(shm_ctx, conn_ctx, c, conn_id, buf);
     const queue_id = c.queue_id;
-    const token = shm.lendAcquireTokenForQueue(shm_ctx, queue_id) orelse return sendIn(shm_ctx, conn_ctx, conn_id, buf);
+    const token = shm.lendAcquireTokenForQueue(shm_ctx, queue_id) orelse return sendCopyLocked(shm_ctx, conn_ctx, c, conn_id, buf);
     const chunk = token.chunk_idx;
     const gen = token.generation;
     const slice = shm.lendGetSlice(shm_ctx, queue_id, chunk, buf.len) orelse {
         _ = shm.lendReturnChunkForQueueWithGen(shm_ctx, queue_id, chunk, gen);
-        return sendIn(shm_ctx, conn_ctx, conn_id, buf);
+        return sendCopyLocked(shm_ctx, conn_ctx, c, conn_id, buf);
     };
     @memcpy(slice[0..buf.len], buf[0..buf.len]);
     if (!shard_direct_tx.pushLent(shm_ctx, route, conn_id, chunk, 0, @intCast(buf.len), gen)) {
@@ -843,14 +848,8 @@ fn sendBatchMultiDirectIn(
     const buffers = shm_ctx.buffers orelse return error.WouldBlock;
     if (shm_ctx.buffer_size == 0) return error.WouldBlock;
     const capacity = @as(usize, shm_ctx.buffer_size);
-    const zc_tx = isZeroCopyTxEnabled() and
-        shm.lendTxMode(shm_ctx) == .zero_copy and
-        (shm_ctx.hasUmemMapped() or blk: {
-            ipc_client.enableZeroCopyTx() catch {
-                swallowed.note(.zc_enable);
-            };
-            break :blk shm_ctx.hasUmemMapped();
-        });
+    const zc_tx = isZeroCopyTxEnabled() and shm_ctx.hasUmemMapped() and
+        shm.lendTxMode(shm_ctx) == .zero_copy;
     var pushed: usize = 0;
     var wake_shards: u32 = 0;
 
@@ -860,7 +859,7 @@ fn sendBatchMultiDirectIn(
             break;
         };
         c.mutex.lock();
-        if (c.getState() == .closed) {
+        if (@atomicLoad(u64, &c.conn_id, .acquire) != req.conn_id or c.getState() == .closed) {
             c.mutex.unlock();
             break;
         }
@@ -1249,6 +1248,9 @@ test "transfer: shard-direct sendLentIn publishes lent descriptor and returns ch
 
     var header = std.mem.zeroes(shm.ShmPoolHeader);
     header.lend_queue_count = 1;
+    header.buffer_count = 3;
+    header.buffer_size = 8;
+    header.free_stack_top = 2;
     header.lend_queues[0].chunk_base = 1;
     header.lend_queues[0].chunk_count = 2;
     header.lend_queues[0].free_count = std.atomic.Value(u32).init(2);
@@ -1256,12 +1258,21 @@ test "transfer: shard-direct sendLentIn publishes lent descriptor and returns ch
     header.umem_chunk_size = 4096;
     header.umem_size = umem.len;
 
+    var free_stack = [_]u32{ 1, 2 };
+    var ref_counts = [_]std.atomic.Value(u32){.init(0)} ** 3;
+    var buffers: [24]u8 = @splat(0);
     var shm_ctx = shm.ShmContext{
         .pool_header = &header,
+        .free_stack = &free_stack,
+        .ref_counts = &ref_counts,
+        .buffers = &buffers,
+        .buffer_size = 8,
+        .buffer_count = 3,
         .lend_stack = lend_stack,
         .shard_direct_region = region,
         .shard_direct_layout = layout,
     };
+    defer _ = shm_ctx.drainLocalMagazine();
     shm_ctx.umem_maps[0] = umem.ptr;
 
     const old_worker = shm.tl_worker_id;
@@ -1308,4 +1319,32 @@ test "transfer: shard-direct sendLentIn publishes lent descriptor and returns ch
     lane.read_index.store(0, .release);
     try testing.expectError(error.WouldBlock, sendLentIn(&shm_ctx, &table, 78, payload[0..]));
     try testing.expectEqual(@as(u32, 2), header.lend_queues[0].free_count.load(.acquire));
+
+    // 模拟已消费的槽；借出载荷超限时，仍在同一连接锁内发布 copy 前缀。
+    lane.read_index.store(2, .release);
+    const oversized = [_]u8{0x5a} ** 4097;
+    try testing.expectEqual(@as(usize, 8), try sendLentIn(&shm_ctx, &table, 78, &oversized));
+    const fallback = sd.slotDescPtr(region, layout, lane_index, 2).*;
+    try testing.expectEqual(@as(u8, @intFromEnum(sd.SubmitKind.copy_tx)), fallback.kind);
+    try testing.expectEqual(@as(u64, 78), fallback.conn_id);
+    try testing.expectEqual(@as(u32, 2), header.lend_queues[0].free_count.load(.acquire));
+    shm_ctx.releaseBuffer(fallback.buf_index);
+    _ = shm_ctx.drainLocalMagazine();
+    try testing.expectEqual(@as(u32, 2), header.free_stack_top);
+
+    // 未准备 UMEM 时，单次与批量发送继续发布到 direct copy lane。
+    lane.read_index.store(3, .release);
+    shm_ctx.umem_maps[0] = null;
+    try testing.expectEqual(@as(usize, 8), try sendLentIn(&shm_ctx, &table, 78, payload[0..8]));
+    try testing.expectEqual(@as(usize, 1), try sendBatchMultiIn(&shm_ctx, &table, &.{.{ .conn_id = 78, .buf = payload[8..16] }}));
+    for (3..5) |index| {
+        const copy = sd.slotDescPtr(region, layout, lane_index, index).*;
+        try testing.expectEqual(@as(u8, @intFromEnum(sd.SubmitKind.copy_tx)), copy.kind);
+        shm_ctx.releaseBuffer(copy.buf_index);
+    }
+    _ = shm_ctx.drainLocalMagazine();
+    try testing.expectEqual(@as(u32, 2), header.free_stack_top);
+    connection.setState(.closed);
+    try testing.expectError(error.ConnectionResetByPeer, sendLentIn(&shm_ctx, &table, 78, payload[0..]));
+    try testing.expectEqual(@as(u64, 5), lane.write_index.load(.acquire));
 }
