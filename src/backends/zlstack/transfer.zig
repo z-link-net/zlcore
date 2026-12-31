@@ -377,27 +377,21 @@ pub fn sendIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, conn_i
     c.mutex.lock();
     defer c.mutex.unlock();
 
-    return sendCopyLocked(shm_ctx, conn_ctx, c, conn_id, buf);
+    return sendCopyLocked(shm_ctx, c, conn_id, buf);
 }
 
-fn sendCopyLocked(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, c: *conn.Connection, conn_id: u64, buf: []const u8) !usize {
+fn sendCopyLocked(shm_ctx: *shm.ShmContext, c: *conn.Connection, conn_id: u64, buf: []const u8) !usize {
     if (@atomicLoad(u64, &c.conn_id, .acquire) != conn_id) return error.BadFd;
     if (c.getState() == .closed) return error.ConnectionResetByPeer;
 
-    // P3 D3.2: 协商到 Shard-Direct region 后，copy TX 直接发布到
-    // per-(worker, shard) SPSC lane；未知路由 fail-closed，不回退旧 ring。
-    const direct_route: ?shard_direct_tx.Route = if (shard_direct_tx.isAttached(shm_ctx)) blk: {
-        const route = shard_direct_tx.routeFor(shm_ctx, c.shard_id) orelse {
-            _ = stats.ipc_send_badfd.fetchAdd(1, .monotonic);
-            return error.BadFd;
-        };
-        break :blk route;
-    } else null;
+    // 唯一数据面路径：Shard-Direct copy TX 直接发布到 per-(worker, shard) SPSC lane；
+    // 未 attach 或未知路由 fail-closed。
+    const route = shard_direct_tx.routeFor(shm_ctx, c.shard_id) orelse {
+        _ = stats.ipc_send_badfd.fetchAdd(1, .monotonic);
+        return error.BadFd;
+    };
 
-    // POSIX 部分写契约（docs/03_api.md：send 返回"已写字节数"）：
-    // buf 超过单个 SHM buffer 时只写前缀并返回实际写入量，调用方按
-    // `sent += n` 续发剩余（pipeline / tls_engine / decouple_adapter 均如此）。
-    // 这里若 fail-closed，>2048B 的普通响应与 16KB TLS 握手会被直接中断。
+    // POSIX 部分写契约：buf 超过单个 SHM buffer 时只写前缀并返回实际写入量。
     if (shm_ctx.buffer_size == 0) return error.WouldBlock;
     if (buf.len == 0) return 0;
     const buffer_size = @as(usize, shm_ctx.buffer_size);
@@ -411,42 +405,13 @@ fn sendCopyLocked(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, c:
     const slice = buffers[buf_offset .. buf_offset + buffer_size];
     @memcpy(slice[0..write_len], buf[0..write_len]);
 
-    if (direct_route) |route| {
-        if (!shard_direct_tx.pushCopy(shm_ctx, route, conn_id, buf_idx, 0, @intCast(write_len), 0)) {
-            shm_ctx.releaseBuffer(buf_idx);
-            _ = stats.ipc_tx_push_fail.fetchAdd(1, .monotonic);
-            return error.WouldBlock;
-        }
-    } else {
-        const desc = ShmDescriptor{
-            .conn_id = conn_id,
-            .buf_index = buf_idx,
-            .offset = 0,
-            .len = @intCast(write_len),
-            .flags = 0,
-        };
-
-        const push_res = shm_ctx.txPushWithStatus(desc);
-        if (!push_res.ok) {
-            shm_ctx.releaseBuffer(buf_idx);
-            _ = stats.ipc_tx_push_fail.fetchAdd(1, .monotonic);
-            return error.WouldBlock;
-        }
+    if (!shard_direct_tx.pushCopy(shm_ctx, route, conn_id, buf_idx, 0, @intCast(write_len), 0)) {
+        shm_ctx.releaseBuffer(buf_idx);
+        _ = stats.ipc_tx_push_fail.fetchAdd(1, .monotonic);
+        return error.WouldBlock;
     }
     stats.noteTxPushOk(1);
-
-    // P0-PERF 优化: 并入 notifyTxFd 批量聚合——累计 64 次才 flush 一次，
-    // 由 poll.waitOn 在无即时 RX/本地工作边界 flush，busy 快路径每 16 轮兜底，
-    // 消除逐 send()/逐批响应一次 eventfd write syscall 的开销。
-    // 活跃度保障: waitOn 进入阻塞/epoll_wait 前必定 flushPendingTxNotify，
-    // 故批处理不会造成 TX 数据滞留。
-    // Shard-Direct：直接唤醒目标 AppShard worker，跳过旧共享 eventfd 链路。
-    if (direct_route) |route| {
-        shard_direct_tx.wakeShardIfSleeping(shm_ctx, route.shard);
-    } else if (c.tx_eventfd >= 0) {
-        notifyTxFdIn(conn_ctx, c.tx_eventfd);
-    }
-
+    shard_direct_tx.wakeShardIfSleeping(shm_ctx, route.shard);
     return write_len;
 }
 
@@ -474,14 +439,14 @@ fn sendLentDirectIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, 
         return error.BadFd;
     };
     // UMEM 由控制面准备。缺少映射时在当前 lane 提交 copy。
-    if (!shm_ctx.hasUmemMapped() or shm_ctx.pool_header == null) return sendCopyLocked(shm_ctx, conn_ctx, c, conn_id, buf);
+    if (!shm_ctx.hasUmemMapped() or shm_ctx.pool_header == null) return sendCopyLocked(shm_ctx, c, conn_id, buf);
     const queue_id = c.queue_id;
-    const token = shm.lendAcquireTokenForQueue(shm_ctx, queue_id) orelse return sendCopyLocked(shm_ctx, conn_ctx, c, conn_id, buf);
+    const token = shm.lendAcquireTokenForQueue(shm_ctx, queue_id) orelse return sendCopyLocked(shm_ctx, c, conn_id, buf);
     const chunk = token.chunk_idx;
     const gen = token.generation;
     const slice = shm.lendGetSlice(shm_ctx, queue_id, chunk, buf.len) orelse {
         _ = shm.lendReturnChunkForQueueWithGen(shm_ctx, queue_id, chunk, gen);
-        return sendCopyLocked(shm_ctx, conn_ctx, c, conn_id, buf);
+        return sendCopyLocked(shm_ctx, c, conn_id, buf);
     };
     @memcpy(slice[0..buf.len], buf[0..buf.len]);
     if (!shard_direct_tx.pushLent(shm_ctx, route, conn_id, chunk, 0, @intCast(buf.len), gen)) {
@@ -495,36 +460,8 @@ fn sendLentDirectIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, 
 }
 
 pub fn sendLentIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, conn_id: u64, buf: []const u8) !usize {
-    // P4 D4.2/D4.5: direct 模式把 lent chunk 提交发布到协商 lane；
-    // 消费端直接调用 sendLentLocked，绕过旧 LentAsyncState slot/gate/done 路径。
-    if (shard_direct_tx.isAttached(shm_ctx)) return sendLentDirectIn(shm_ctx, conn_ctx, conn_id, buf);
-    const c = conn.getConnCachedIn(conn_ctx, conn_id) orelse return error.BadFd;
-    // 首次调用时懒加载 UMEM 共享映射；失败则回退拷贝路径。
-    // Phase 8 / Task 12.5: 节流版——失败后 100ms 冷却内不再发起 UDS 探测
-    // （每次探测都是一次完整命令往返），冷却结束由下一次 send 重新尝试。
-    if (!shm_ctx.hasUmemMapped()) {
-        if (!ipc_client.enableZeroCopyTxThrottled()) return sendIn(shm_ctx, conn_ctx, conn_id, buf);
-    }
-    // 借出池不可用（未启用/耗尽）→ 回退拷贝路径
-    if (shm_ctx.pool_header == null) return sendIn(shm_ctx, conn_ctx, conn_id, buf);
-    const queue_id = c.queue_id;
-    const token = shm.lendAcquireTokenForQueue(shm_ctx, queue_id) orelse return sendIn(shm_ctx, conn_ctx, conn_id, buf);
-    const chunk = token.chunk_idx;
-    const gen = token.generation;
-    const slice = shm.lendGetSlice(shm_ctx, queue_id, chunk, buf.len) orelse {
-        _ = shm.lendReturnChunkForQueueWithGen(shm_ctx, queue_id, chunk, gen);
-        return sendIn(shm_ctx, conn_ctx, conn_id, buf);
-    };
-    @memcpy(slice[0..buf.len], buf[0..buf.len]);
-    if (!shm.lendPushTxWithGen(shm_ctx, conn_id, chunk, 0, @intCast(buf.len), gen)) {
-        _ = shm.lendReturnChunkForQueueWithGen(shm_ctx, queue_id, chunk, gen);
-        return error.WouldBlock;
-    }
-    // 历史任务14/15 修复: FLAG_LENT 描述符已入 TX 环，必须通知 daemon 消费，
-    // 否则 daemon 阻塞在 app_tx_eventfd 上时零拷贝包将滞留。走 notifyTxFd
-    // 批量聚合（阈值 64 或 waitOn 循环边界 flush），消除逐包 eventfd write。
-    if (c.tx_eventfd >= 0) notifyTxFdIn(conn_ctx, c.tx_eventfd);
-    return buf.len;
+    // 唯一数据面路径：Shard-Direct lent TX 由 AppShard 直接消费。
+    return sendLentDirectIn(shm_ctx, conn_ctx, conn_id, buf);
 }
 
 const RingDrain = struct {
@@ -947,160 +884,7 @@ fn sendBatchMultiDirectIn(
 
 pub fn sendBatchMultiIn(shm_ctx: *shm.ShmContext, conn_ctx: *conn.ConnTableContext, reqs: []const SendRequest) anyerror!usize {
     if (reqs.len == 0) return 0;
-    if (shard_direct_tx.isAttached(shm_ctx)) return sendBatchMultiDirectIn(shm_ctx, conn_ctx, reqs);
-    const buffers = shm_ctx.buffers orelse return error.WouldBlock;
-
-    // P2-8: 同 conn 批量锁优化——如果连续多个请求属于同一连接，
-    // 可以复用已持有的锁避免重复 lock/unlock 开销。
-    // 当前实现按前缀契约在首个失败处 break，同 conn 连续请求天然复用缓存行。
-    // 进一步优化（合并同 conn 锁）需改变前缀契约，暂保持当前行为。
-    var descs: [128]ShmDescriptor = undefined;
-    var lend_queues: [128]u32 = undefined;
-    var unique_fds: [16]i32 = [_]i32{-1} ** 16;
-    var fd_count: usize = 0;
-    var count: usize = 0;
-
-    const max_batch = @min(reqs.len, descs.len);
-
-    // Phase 8 / Task 12.3: 三重门控——①用户配置开关（forced_off 语义保留）；
-    // ②daemon Lend Arbiter 水位快照（copy 模式不尝试借出，省一次失败 CAS）；
-    // ③UMEM 已映射。mode=copy（旧 daemon/耗尽/低水位）时自动走 SHM 拷贝通道。
-    const zc_tx = isZeroCopyTxEnabled() and
-        shm.lendTxMode(shm_ctx) == .zero_copy and
-        (shm_ctx.hasUmemMapped() or blk: {
-            ipc_client.enableZeroCopyTx() catch {
-                // 启用失败会走拷贝路径（功能不丢），但需要计数以便定位降级。
-                swallowed.note(.zc_enable);
-            };
-            break :blk shm_ctx.hasUmemMapped();
-        });
-
-    for (reqs[0..max_batch]) |req| {
-        const c = conn.getConnCachedIn(conn_ctx, req.conn_id) orelse {
-            _ = stats.ipc_send_badfd.fetchAdd(1, .monotonic);
-            // 调用方将返回计数视为成功前缀
-            // 处理 reqs。遇到首个无效条目即停止，避免后续成功
-            // 被错误归属到别的连接。
-            break;
-        };
-        c.mutex.lock();
-        if (c.getState() == .closed) {
-            c.mutex.unlock();
-            // 保持 sendBatchMulti 的前缀计数契约：worker 会在
-            // 下一轮重新排队此请求及其后的所有请求。
-            break;
-        }
-
-        var buf_idx: u32 = 0;
-        var is_lent = false;
-        var lent_gen: u32 = 0;
-        var write_slice: []u8 = undefined;
-
-        if (zc_tx) {
-            if (shm.lendAcquireTokenForQueue(shm_ctx, c.queue_id)) |token| {
-                if (shm.lendGetSlice(shm_ctx, c.queue_id, token.chunk_idx, req.buf.len)) |slice| {
-                    buf_idx = token.chunk_idx;
-                    lent_gen = token.generation;
-                    is_lent = true;
-                    write_slice = slice;
-                    // Phase 8 / Task 12.4 观测: 零拷贝命中
-                    _ = shm.g_lend_hit_count.fetchAdd(1, .monotonic);
-                } else {
-                    _ = shm.lendReturnChunkForQueueWithGen(shm_ctx, c.queue_id, token.chunk_idx, token.generation);
-                }
-            }
-        }
-
-        if (!is_lent) {
-            // Phase 8 / Task 12.4 观测: mode=zero_copy 但借出失败 → 溢出拷贝
-            // （设计 §4 fail-safe：自动降级写 SHM ring，绝不阻塞）
-            if (zc_tx) _ = shm.g_lend_spill_count.fetchAdd(1, .monotonic);
-            const shm_idx = shm_ctx.allocBufferWithWatermark(false) orelse {
-                c.mutex.unlock();
-                if (count > 0) break;
-                return error.WouldBlock;
-            };
-            buf_idx = shm_idx;
-            const buf_offset = @as(usize, shm_idx) * @as(usize, shm_ctx.buffer_size);
-            write_slice = buffers[buf_offset .. buf_offset + shm_ctx.buffer_size];
-        }
-
-        if (req.buf.len > write_slice.len) {
-            // 批量接口按"成功条数"返回，无法表达部分写：超长请求 fail-closed，
-            // 由调用方按 maxSendPayload() 切片（未切片时本轮前缀返回、下轮报错关连接）。
-            if (is_lent) {
-                _ = shm.lendReturnChunkForQueueWithGen(shm_ctx, c.queue_id, buf_idx, lent_gen);
-            } else {
-                shm_ctx.releaseBuffer(buf_idx);
-            }
-            c.mutex.unlock();
-            _ = stats.g_tx_truncated.fetchAdd(1, .monotonic);
-            // 保持 sendBatchMulti 的前缀计数契约：已成功的部分照常返回。
-            if (count > 0) break;
-            return error.MessageTooBig;
-        }
-
-        const write_len = req.buf.len;
-        @memcpy(write_slice[0..write_len], req.buf[0..write_len]);
-
-        descs[count] = ShmDescriptor{
-            .conn_id = req.conn_id,
-            .buf_index = buf_idx,
-            .offset = 0,
-            .len = @intCast(write_len),
-            .flags = if (is_lent) zabi.ipc.ShmDescriptor.packLendFlags(lent_gen) else 0,
-        };
-        lend_queues[count] = c.queue_id;
-
-        const tx_efd = c.tx_eventfd;
-        c.mutex.unlock();
-
-        if (tx_efd >= 0) {
-            var found = false;
-            for (unique_fds[0..fd_count]) |ufd| {
-                if (ufd == tx_efd) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found and fd_count < unique_fds.len) {
-                unique_fds[fd_count] = tx_efd;
-                fd_count += 1;
-            }
-        }
-
-        count += 1;
-    }
-
-    if (count == 0) return 0;
-
-    // 真正批量推送：通过 txPushBatchWithStatus 一次性预留槽位并原子写入
-    const push_res = shm_ctx.txPushBatchWithStatus(descs[0..count]);
-    const pushed = push_res.pushed;
-    if (pushed > 0) {
-        stats.noteTxPushOk(pushed);
-    }
-
-    // 如果队列已满导致部分未能推送，释放未推入的 SHM 缓冲或归还借出 chunk
-    if (pushed < count) {
-        for (descs[pushed..count], lend_queues[pushed..count]) |desc, lend_queue| reclaimUnsubmitted(shm_ctx, desc, lend_queue);
-        if (pushed == 0) return error.WouldBlock;
-    }
-
-    for (unique_fds[0..fd_count]) |ufd| {
-        addPendingTxFd(ufd, conn_ctx);
-    }
-    tx_tls.pending += pushed;
-
-    // 仅累计到批量阈值再落盘：原实现在此处无条件 flush，使每批响应都触发一次
-    // eventfd_write 系统调用（实测 zlwebserver 约 1.5 次 write()/请求、108k/s）。
-    // 活跃度由 poll.waitOn 保证：无即时 RX/本地工作时必定 flush，busy 快路径
-    // 每 16 轮兜底 flush 一次，持续繁忙流则由本阈值（64）兜底。
-    if (tx_tls.pending >= TX_NOTIFY_BATCH_THRESHOLD) {
-        flushPendingTxNotify();
-    }
-
-    return pushed;
+    return sendBatchMultiDirectIn(shm_ctx, conn_ctx, reqs);
 }
 
 test "transfer: recv reports terminal RX failure raised by its own drain immediately" {

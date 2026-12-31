@@ -323,14 +323,6 @@ pub fn udpCloseIn(table: *UdpTableContext, handle: UdpHandle) !void {
     sock.rx_eventfd = -1;
     sock.mutex.unlock();
 
-    // 关闭 fd 前先落盘本线程挂起的 TX 通知：避免 fd 号被复用后，
-    // 延迟 flush 把 eventfd 计数写到无关 fd 上。
-    // 另一线程的发送者可能已把共享 fd 留在了自己的通知批次中。
-    // 在所有已准入发送完成后唤醒 daemon；
-    // 仅冲刷本线程批次无法发布发送者的批次。
-    if (table.ipc_ctx.app_tx_eventfd >= 0) transfer.notifyTxFd(table.ipc_ctx.app_tx_eventfd);
-    transfer.flushPendingTxNotify();
-
     if (rx_fd >= 0) {
         _ = std.os.linux.close(rx_fd);
     }
@@ -403,41 +395,18 @@ pub fn udpSendToIn(table: *UdpTableContext, handle: UdpHandle, dst_ip: u32, dst_
         .flags = ShmDescriptor.FLAG_UDP,
     };
 
-    if (shard_direct_tx.isAttached(table.shm_ctx)) {
-        const route = shard_direct_tx.routeFor(table.shm_ctx, 0) orelse {
-            table.shm_ctx.releaseBuffer(buf_ptr_idx);
-            return error.BadFd;
-        };
-        if (!shard_direct_tx.pushCopy(table.shm_ctx, route, desc.conn_id, desc.buf_index, desc.offset, desc.len, @intCast(desc.flags))) {
-            table.shm_ctx.releaseBuffer(buf_ptr_idx);
-            if (sampleHotLog(&table.tx_full_logs)) {
-                std.log.err("[UDP_SENDTO_ERR] shard_direct push returned false (WouldBlock, sampled 1/1024)", .{});
-            }
-            return error.WouldBlock;
+    const route = shard_direct_tx.routeFor(table.shm_ctx, 0) orelse {
+        table.shm_ctx.releaseBuffer(buf_ptr_idx);
+        return error.BadFd;
+    };
+    if (!shard_direct_tx.pushCopy(table.shm_ctx, route, desc.conn_id, desc.buf_index, desc.offset, desc.len, @intCast(desc.flags))) {
+        table.shm_ctx.releaseBuffer(buf_ptr_idx);
+        if (sampleHotLog(&table.tx_full_logs)) {
+            std.log.err("[UDP_SENDTO_ERR] shard_direct push returned false (WouldBlock, sampled 1/1024)", .{});
         }
-        shard_direct_tx.wakeShardIfSleeping(table.shm_ctx, 0);
-    } else {
-        const push_res = table.shm_ctx.txPushWithStatus(desc);
-        if (!push_res.ok) {
-            table.shm_ctx.releaseBuffer(buf_ptr_idx);
-            if (sampleHotLog(&table.tx_full_logs)) {
-                std.log.err("[UDP_SENDTO_ERR] txPush returned false (WouldBlock, sampled 1/1024)", .{});
-            }
-            return error.WouldBlock;
-        }
+        return error.WouldBlock;
     }
-
-    // 原子读取 tx_eventfd：并发 close 已置 -1 时退回 app 级共享 eventfd，
-    // 保证 daemon 仍能被唤醒消费本描述符（daemon 负责丢弃已关闭连接的数据）。
-    const sock_tx_fd = sock.tx_eventfd.load(.acquire);
-    const tx_fd = if (sock_tx_fd >= 0) sock_tx_fd else table.ipc_ctx.app_tx_eventfd;
-    if (tx_fd >= 0) {
-        transfer.notifyTxFd(tx_fd);
-        // 私有 fd 可能被另一线程关闭；在释放 socket 锁前
-        // 先冲刷它。共享 app fd 会在已准入发送者
-        // 完成后由 udpClose 显式唤醒。
-        if (tx_fd != table.ipc_ctx.app_tx_eventfd) transfer.flushPendingTxNotify();
-    }
+    shard_direct_tx.wakeShardIfSleeping(table.shm_ctx, 0);
 
     return write_len;
 }
@@ -501,7 +470,7 @@ pub fn udpSendBatchIn(table: *UdpTableContext, handle: UdpHandle, msgs: anytype)
             // 槽位 0 保留，绝不转移给 daemon。
             if (buf_ptr_idx == 0) break;
             for (descs[0..valid_count]) |prior| {
-                if (prior.buf_index == buf_ptr_idx) return finishUdpBatchIn(table, sock, descs[0..valid_count], is_internal_alloc[0..valid_count]);
+                if (prior.buf_index == buf_ptr_idx) return finishUdpBatchIn(table, descs[0..valid_count], is_internal_alloc[0..valid_count]);
             }
             write_len = @min(buf_size, dlen);
             is_internal_alloc[valid_count] = false;
@@ -524,55 +493,31 @@ pub fn udpSendBatchIn(table: *UdpTableContext, handle: UdpHandle, msgs: anytype)
         valid_count += 1;
     }
 
-    return finishUdpBatchIn(table, sock, descs[0..valid_count], is_internal_alloc[0..valid_count]);
+    return finishUdpBatchIn(table, descs[0..valid_count], is_internal_alloc[0..valid_count]);
 }
 
-fn finishUdpBatchIn(table: *UdpTableContext, sock: *UdpSocket, descs: []const ShmDescriptor, is_internal_alloc: []const bool) usize {
+fn finishUdpBatchIn(table: *UdpTableContext, descs: []const ShmDescriptor, is_internal_alloc: []const bool) usize {
     if (descs.len == 0) return 0;
 
     var pushed: usize = 0;
-    if (shard_direct_tx.isAttached(table.shm_ctx)) {
-        // P3: UDP copy TX 统一投递到 shard 0 的 per-worker lane，由 shard 0
-        // 直接消费并按流解析目标协议分片。未知路由 fail-closed。
-        if (shard_direct_tx.routeFor(table.shm_ctx, 0)) |route| {
-            for (descs, is_internal_alloc) |d, _| {
-                if (!shard_direct_tx.pushCopy(table.shm_ctx, route, d.conn_id, d.buf_index, d.offset, d.len, @intCast(d.flags))) {
-                    for (descs[pushed..], is_internal_alloc[pushed..]) |rest, rest_internal| {
-                        if (rest_internal) table.shm_ctx.releaseBuffer(rest.buf_index);
-                    }
-                    break;
-                }
-                pushed += 1;
-            }
-            if (pushed > 0) shard_direct_tx.wakeShardIfSleeping(table.shm_ctx, 0);
-        } else {
-            for (descs, is_internal_alloc) |desc, internal| {
-                if (internal) table.shm_ctx.releaseBuffer(desc.buf_index);
-            }
+    // 唯一数据面路径：UDP copy TX 统一投递到 shard 0 的 per-worker lane，由 shard 0
+    // 直接消费并按流解析目标协议分片。未 attach 或未知路由 fail-closed。
+    const route = shard_direct_tx.routeFor(table.shm_ctx, 0) orelse {
+        for (descs, is_internal_alloc) |desc, internal| {
+            if (internal) table.shm_ctx.releaseBuffer(desc.buf_index);
         }
-    } else {
-        pushed = table.shm_ctx.txPushBatch(descs);
-        if (pushed < descs.len) {
-            // 关键防护（P0.1 租约守恒）：仅释放本函数内部临时申请的描述符。
-            // 调用方预租借（is_shm == true）的缓冲区所有权在调用方，由其统一通过 releaseTxBuffer 释放，
-            // 杜绝双重释放 (double-free) 导致 SHM 空闲链表损坏。
-            for (descs[pushed..], is_internal_alloc[pushed..]) |d, internal| {
-                if (internal) {
-                    table.shm_ctx.releaseBuffer(d.buf_index);
-                }
+        return 0;
+    };
+    for (descs, is_internal_alloc) |d, _| {
+        if (!shard_direct_tx.pushCopy(table.shm_ctx, route, d.conn_id, d.buf_index, d.offset, d.len, @intCast(d.flags))) {
+            for (descs[pushed..], is_internal_alloc[pushed..]) |rest, rest_internal| {
+                if (rest_internal) table.shm_ctx.releaseBuffer(rest.buf_index);
             }
+            break;
         }
+        pushed += 1;
     }
-
-    if (pushed > 0) {
-        const sock_tx_fd = sock.tx_eventfd.load(.acquire);
-        const tx_fd = if (sock_tx_fd >= 0) sock_tx_fd else table.ipc_ctx.app_tx_eventfd;
-        if (tx_fd >= 0) {
-            transfer.notifyTxFd(tx_fd);
-            if (tx_fd != table.ipc_ctx.app_tx_eventfd) transfer.flushPendingTxNotify();
-        }
-    }
-
+    if (pushed > 0) shard_direct_tx.wakeShardIfSleeping(table.shm_ctx, 0);
     return pushed;
 }
 

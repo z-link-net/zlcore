@@ -545,12 +545,15 @@ pub fn initRuntimeWithRegistrationDeadlineIn(zlctx: *ZlstackContext, deadline_ms
     zlctx.ipc_ctx.udp_auto_supported.store(resp.negotiated_capabilities & zabi.ipc.NEG_CAP_UDP_AUTO != 0, .release);
     zlctx.ipc_ctx.peer_passthrough_supported.store(resp.negotiated_capabilities & zabi.ipc.NEG_CAP_PEER_PASSTHROUGH_V2 != 0, .release);
     zlctx.shm_ctx.registered_pool_memory = mapped.memory;
-    if (resp.negotiated_capabilities & zabi.ipc.NEG_CAP_SHARD_DIRECT != 0) {
-        _ = attachShardDirectIn(zlctx, zlctx.ipc_ctx.uds_fd, deadline_ms) catch |err| {
-            zlctx.releaseShardDirect();
-            std.log.warn("initRuntime: shard_direct attach failed: {any}; falling back to legacy data path", .{err});
-        };
+    if (resp.negotiated_capabilities & zabi.ipc.NEG_CAP_SHARD_DIRECT == 0) {
+        std.log.err("initRuntime: daemon does not support shard-direct; legacy data path has been removed", .{});
+        return error.NotSupported;
     }
+    _ = attachShardDirectIn(zlctx, zlctx.ipc_ctx.uds_fd, deadline_ms) catch |err| {
+        zlctx.releaseShardDirect();
+        std.log.err("initRuntime: shard_direct attach failed: {any}", .{err});
+        return err;
+    };
     zlctx.runtime_ctx.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
     // Task 5.1: 记录协商后的控制环 ABI 信息，便于运维诊断容量是否匹配预期
     if (zlctx.shm_ctx.control_shm != null) {
