@@ -62,6 +62,12 @@ cacheline 睡眠槽 `store(1, .seq_cst)`（v7，无共享 flags/count RMW）；d
 稳态（距上次建连 > 2000ms）下启用 busy-skip 配额：连续 4 次空轮询后获得 7 次
 跳过配额，减少 `epoll_wait(0)` 系统调用。
 
+POSIX 嵌套 epoll 的零超时补拉默认只在外层 worker epoll 返回
+`EPOLL_POSIX_TAG` 时执行。可用环境变量调整：
+
+- `ZLSTACK_POSIX_WAIT_ON_ZERO=false` 完全关闭补拉。
+- `ZLSTACK_POSIX_WAIT_ON_ZERO_ONLY_READY=false` 保留每轮补拉，用于未挂载嵌套 epoll 的旧集成。
+
 **关键**：控制面待办（close 队列 / pending RX / accept 待取 / RX 环有数据）时
 **不允许**跳过系统调用。
 

@@ -21,7 +21,6 @@ const pending_rx = @import("pending_rx.zig");
 
 const SocketEvent = socket_traits.SocketEvent;
 
-
 /// busy-poll 跳过配额的前置门控：存在任何控制面/环上待办时不得跳过系统调用。
 inline fn hasControlPlaneWork() bool {
     if (close_queue.default_close_queue.pending_close_count.load(.acquire) > 0) return true;
@@ -230,6 +229,7 @@ fn waitOnImplIn(zlctx: *ZlstackContext, worker_id: u16, timeout_ms: i32, kernel_
     }
 
     var ev_count: usize = 0;
+    var saw_posix_ready = false;
     if (should_syscall) {
         // P0-PERF 2026-09-01: clock_gettime 采样化。perf 实测每次 waitOn 前后
         // 两次 clock_gettime 占 ~5.6% CPU（vDSO 虽有 ~20-30ns，但高频 busy-poll
@@ -297,6 +297,7 @@ fn waitOnImplIn(zlctx: *ZlstackContext, worker_id: u16, timeout_ms: i32, kernel_
             // Plan v2.2: 嵌套 POSIX epoll 就绪！跳过 drainEventfd（防止对 epoll fd 触发 read 报错 EINVAL）
             // 计为就绪事件退出睡眠，由 Worker 统一在 reapOnBatch 中收割 posix_socket 事件
             count += 1;
+            saw_posix_ready = true;
             continue;
         }
         const fd = event.data.fd;
@@ -379,7 +380,9 @@ fn waitOnImplIn(zlctx: *ZlstackContext, worker_id: u16, timeout_ms: i32, kernel_
 
     // Plan v2.2 Scheme A: 若底层 ws.epoll_fd 醒来，立即驱动非阻塞 POSIX epoll 填充 tl_events
     const posix = @import("../../impl/posix/socket.zig");
-    _ = posix.waitOn(worker_id, 0) catch 0;
+    if (posix.shouldWaitOnZero(saw_posix_ready)) {
+        _ = posix.waitOn(worker_id, 0) catch 0;
+    }
 
     return count + local_len;
 }

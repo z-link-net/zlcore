@@ -830,6 +830,42 @@ const AsyncConnectSlot = struct {
 threadlocal var tl_async_conns: [1024]AsyncConnectSlot = undefined;
 threadlocal var tl_async_count: usize = 0;
 
+const WaitOnZeroPolicy = struct {
+    enabled: bool = true,
+    only_on_ready: bool = true,
+};
+threadlocal var tl_wait_on_zero_policy: ?WaitOnZeroPolicy = null;
+
+fn parseEnvBool(raw: []const u8, fallback: bool) bool {
+    if (std.ascii.eqlIgnoreCase(raw, "1") or std.ascii.eqlIgnoreCase(raw, "true") or std.ascii.eqlIgnoreCase(raw, "yes")) return true;
+    if (std.ascii.eqlIgnoreCase(raw, "0") or std.ascii.eqlIgnoreCase(raw, "false") or std.ascii.eqlIgnoreCase(raw, "no")) return false;
+    return fallback;
+}
+
+fn waitOnZeroPolicy() WaitOnZeroPolicy {
+    if (tl_wait_on_zero_policy) |policy| return policy;
+    const policy = WaitOnZeroPolicy{
+        .enabled = if (std.c.getenv("ZLSTACK_POSIX_WAIT_ON_ZERO")) |raw|
+            parseEnvBool(std.mem.span(raw), true)
+        else
+            true,
+        .only_on_ready = if (std.c.getenv("ZLSTACK_POSIX_WAIT_ON_ZERO_ONLY_READY")) |raw|
+            parseEnvBool(std.mem.span(raw), true)
+        else
+            true,
+    };
+    tl_wait_on_zero_policy = policy;
+    return policy;
+}
+
+/// 是否允许 zlcore poll 在没有嵌套 POSIX readiness 事件时调用零超时 epoll。
+/// 默认只在外层 worker epoll 返回 EPOLL_POSIX_TAG 后调用，避免每轮重复 epoll_wait(0)。
+pub fn shouldWaitOnZero(saw_posix_ready: bool) bool {
+    const policy = waitOnZeroPolicy();
+    if (!policy.enabled) return false;
+    return !policy.only_on_ready or saw_posix_ready;
+}
+
 /// 完成判定并收敛一个 pending 外联：cancelled 优先（回收孤儿 fd）；用
 /// poll(POLLOUT, timeout=0) 非阻塞探测就绪——**未就绪直接返回、不写 done**。
 /// 关键：EINPROGRESS 期间 SO_ERROR 恒为 0，若据此即判"已连接"，会在真实 RTT
