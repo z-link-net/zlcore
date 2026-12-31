@@ -127,7 +127,7 @@ pub fn build(b: *std.Build) void {
     // 对两个后端都运行，确保默认工作区门禁能发现它们。
     {
         const backend_test_mod = b.createModule(.{
-            .root_source_file = b.path("src/zlstack_backend_tests.zig"),
+            .root_source_file = b.path("src/zlstack_backend_test.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,

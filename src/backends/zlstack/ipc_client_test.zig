@@ -446,14 +446,14 @@ test "ipc client: registration response enforces descriptor ownership and count"
     };
     for ([_]struct { status: i32, count: u8 }{
         .{ .status = 0, .count = 1 },
-        .{ .status = 0, .count = 3 },
         .{ .status = -1, .count = 2 },
+        .{ .status = -1, .count = 4 },
     }) |case| {
         var record = try Factory.record(case.status, case.count);
         const fds = record.fds;
         var rx: i32 = 111;
         var tx: i32 = 222;
-        try std.testing.expectError(error.InvalidResponse, ipc_client.decodeCommandResponse(ipc_client.RegisterAppResp, .register_app, &record, &rx, &tx));
+        try std.testing.expectError(error.InvalidResponse, ipc_client.decodeCommandResponse(ipc_client.RegisterAppResp, .register_app, &record, &rx, &tx, null));
         try std.testing.expectEqual(@as(i32, -1), rx);
         try std.testing.expectEqual(@as(i32, -1), tx);
         record.closeFds();
@@ -463,21 +463,21 @@ test "ipc client: registration response enforces descriptor ownership and count"
     defer legacy.closeFds();
     var legacy_rx: i32 = 111;
     var legacy_tx: i32 = 222;
-    _ = try ipc_client.decodeCommandResponse(ipc_client.RegisterAppResp, .register_app, &legacy, &legacy_rx, &legacy_tx);
+    _ = try ipc_client.decodeCommandResponse(ipc_client.RegisterAppResp, .register_app, &legacy, &legacy_rx, &legacy_tx, null);
     try std.testing.expectEqual(@as(i32, -1), legacy_rx);
     try std.testing.expectEqual(@as(i32, -1), legacy_tx);
     var success = try Factory.record(0, 2);
     defer success.closeFds();
     var rx: i32 = -1;
     var tx: i32 = -1;
-    _ = try ipc_client.decodeCommandResponse(ipc_client.RegisterAppResp, .register_app, &success, &rx, &tx);
+    _ = try ipc_client.decodeCommandResponse(ipc_client.RegisterAppResp, .register_app, &success, &rx, &tx, null);
     try std.testing.expectEqual(@as(u8, 0), success.fd_count);
     try std.testing.expect(rx >= 0 and tx >= 0 and rx != tx);
     _ = std.os.linux.close(rx);
     _ = std.os.linux.close(tx);
     var failure = try Factory.record(-1, 0);
     defer failure.closeFds();
-    _ = try ipc_client.decodeCommandResponse(ipc_client.RegisterAppResp, .register_app, &failure, &rx, &tx);
+    _ = try ipc_client.decodeCommandResponse(ipc_client.RegisterAppResp, .register_app, &failure, &rx, &tx, null);
     try std.testing.expectEqual(@as(i32, -1), rx);
     try std.testing.expectEqual(@as(i32, -1), tx);
 }
@@ -497,89 +497,117 @@ test "ipc client: unsolicited descriptors stay owned by the record" {
     record.fds[0] = fd_a;
     record.fds[1] = fd_b;
     @memset(record.payload[0..record.payload_len], 0);
-    try std.testing.expectError(error.InvalidResponse, ipc_client.decodeCommandResponse(zabi.ipc.GetDnsConfigResp, .get_dns_config, &record, null, null));
+    try std.testing.expectError(error.InvalidResponse, ipc_client.decodeCommandResponse(zabi.ipc.GetDnsConfigResp, .get_dns_config, &record, null, null, null));
     record.closeFds();
     try std.testing.expectEqual(std.os.linux.E.BADF, std.os.linux.errno(std.os.linux.fcntl(fd_a, std.os.linux.F.GETFD, 0)));
     try std.testing.expectEqual(std.os.linux.E.BADF, std.os.linux.errno(std.os.linux.fcntl(fd_b, std.os.linux.F.GETFD, 0)));
 }
 
-test "ipc client: ownership prepare refuses an unadvertised command" {
-    const old_state = runtime.default_runtime.init_state.load(.acquire);
-    const old_supported = ipc.default_ipc.udp_ownership_prepare_supported.load(.acquire);
-    defer {
-        runtime.default_runtime.init_state.store(old_state, .release);
-        ipc.default_ipc.udp_ownership_prepare_supported.store(old_supported, .release);
-    }
-    runtime.default_runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
-    ipc.default_ipc.udp_ownership_prepare_supported.store(false, .release);
-    try std.testing.expectError(error.Unsupported, ipc_client.prepareUdpOwnership());
+test "ipc client: accept response v2 peer fields and legacy zero-extension" {
+    const testing = std.testing;
+    var record = ipc.IpcRecord{
+        .header = .{ .msg_type = .accept_conn, .len = @sizeOf(zabi.ipc.AcceptConnResp) },
+        .payload_len = @sizeOf(zabi.ipc.AcceptConnResp),
+        .fd_count = 0,
+    };
+    const v2 = zabi.ipc.AcceptConnResp{
+        .status = 0,
+        .conn_id = 42,
+        .peer_ip4 = 0x6401A8C0,
+        .peer_port = 0x5000,
+        .peer_family = 2,
+        .generation = 77,
+        .peer_ip6 = [_]u8{0} ** 16,
+    };
+    @memcpy(record.payload[0..@sizeOf(zabi.ipc.AcceptConnResp)], std.mem.asBytes(&v2));
+    const decoded = try ipc_client.decodeCommandResponse(zabi.ipc.AcceptConnResp, .accept_conn, &record, null, null, null);
+    try testing.expectEqual(@as(u64, 42), decoded.conn_id);
+    try testing.expectEqual(@as(u32, 0x6401A8C0), decoded.peer_ip4);
+    try testing.expectEqual(@as(u16, 0x5000), decoded.peer_port);
+    try testing.expectEqual(@as(u16, 2), decoded.peer_family);
+    try testing.expectEqual(@as(u64, 77), decoded.generation);
+
+    var legacy_record = ipc.IpcRecord{
+        .header = .{ .msg_type = .accept_conn, .len = zabi.ipc.ACCEPT_CONN_RESP_LEGACY_SIZE },
+        .payload_len = zabi.ipc.ACCEPT_CONN_RESP_LEGACY_SIZE,
+        .fd_count = 0,
+    };
+    const legacy = zabi.ipc.AcceptConnRespV1{ .status = 0, .conn_id = 43 };
+    @memcpy(legacy_record.payload[0..zabi.ipc.ACCEPT_CONN_RESP_LEGACY_SIZE], std.mem.asBytes(&legacy));
+    const old_decoded = try ipc_client.decodeCommandResponse(zabi.ipc.AcceptConnResp, .accept_conn, &legacy_record, null, null, null);
+    try testing.expectEqual(@as(u64, 43), old_decoded.conn_id);
+    try testing.expectEqual(@as(u16, 0), old_decoded.peer_family);
+    try testing.expectEqual(@as(u32, 0), old_decoded.peer_ip4);
+    try testing.expectEqual(@as(u64, 0), old_decoded.generation);
 }
 
-test "ipc client: ownership response checks metadata and transfers exactly one fd" {
-    var source = try zabi.udp_ownership.Mapping.create(8);
-    defer source.deinit();
-    const duplicate_raw = std.os.linux.fcntl(source.fd, std.os.linux.F.DUPFD_CLOEXEC, 0);
-    if (std.os.linux.errno(duplicate_raw) != .SUCCESS) return error.TestDuplicateFailed;
-    var record = ipc.IpcRecord{
-        .header = .{ .msg_type = .prepare_udp_ownership, .len = @sizeOf(zabi.ipc.PrepareUdpOwnershipResp) },
-        .payload_len = @sizeOf(zabi.ipc.PrepareUdpOwnershipResp),
-        .fd_count = 1,
+test "ipc client: register response installs per-worker rx eventfds when caps granted" {
+    var ic = ipc.IpcContext{};
+    var record = blk: {
+        var result = ipc.IpcRecord{
+            .header = .{ .msg_type = .register_app, .len = @sizeOf(ipc_client.RegisterAppResp) },
+            .payload_len = @sizeOf(ipc_client.RegisterAppResp),
+        };
+        errdefer result.closeFds();
+        var response = std.mem.zeroes(ipc_client.RegisterAppResp);
+        response.status = 0;
+        response.negotiated_capabilities = zabi.ipc.NEG_CAP_WORKER_RX_EFD;
+        @memcpy(result.payload[0..@sizeOf(ipc_client.RegisterAppResp)], std.mem.asBytes(&response));
+        while (result.fd_count < 4) : (_ = result.fd_count) {
+            const raw = std.os.linux.eventfd(0, std.os.linux.EFD.CLOEXEC);
+            if (std.os.linux.errno(raw) != .SUCCESS) {
+                result.closeFds();
+                return error.EventfdFailed;
+            }
+            result.fds[result.fd_count] = @intCast(raw);
+            result.fd_count += 1;
+        }
+        break :blk result;
     };
     defer record.closeFds();
-    record.fds[0] = @intCast(duplicate_raw);
-    var response = zabi.ipc.PrepareUdpOwnershipResp{
-        .entry_count = 8,
-        .mapped_bytes = source.memory.len,
-        .incarnation = source.table.header.pool_incarnation,
+    var rx: i32 = -1;
+    var tx: i32 = -1;
+    _ = try ipc_client.decodeCommandResponse(ipc_client.RegisterAppResp, .register_app, &record, &rx, &tx, &ic);
+    try std.testing.expectEqual(@as(u32, 2), ic.app_rx_worker_count);
+    try std.testing.expect(ic.app_rx_worker_eventfds[0] >= 0);
+    try std.testing.expect(ic.app_rx_worker_eventfds[1] >= 0);
+    try std.testing.expectEqual(@as(usize, 0), record.fd_count);
+    try std.testing.expect(ic.isAppRxWorkerEventfd(ic.app_rx_worker_eventfds[0]));
+    try std.testing.expectEqual(ic.app_rx_worker_eventfds[0], ic.appRxWorkerEventfd(0));
+    try std.testing.expectEqual(ic.app_rx_worker_eventfds[1], ic.appRxWorkerEventfd(1));
+    // worker 3 回绕到 index 1（n=2）
+    try std.testing.expectEqual(ic.app_rx_worker_eventfds[1], ic.appRxWorkerEventfd(3));
+    ic.deinit();
+}
+
+test "ipc client: ungranted extra register fds are closed without ctx install" {
+    var ic = ipc.IpcContext{};
+    defer ic.deinit();
+    var record = blk: {
+        var result = ipc.IpcRecord{
+            .header = .{ .msg_type = .register_app, .len = @sizeOf(ipc_client.RegisterAppResp) },
+            .payload_len = @sizeOf(ipc_client.RegisterAppResp),
+        };
+        errdefer result.closeFds();
+        var response = std.mem.zeroes(ipc_client.RegisterAppResp);
+        response.status = 0;
+        @memcpy(result.payload[0..@sizeOf(ipc_client.RegisterAppResp)], std.mem.asBytes(&response));
+        while (result.fd_count < 3) : (_ = result.fd_count) {
+            const raw = std.os.linux.eventfd(0, std.os.linux.EFD.CLOEXEC);
+            if (std.os.linux.errno(raw) != .SUCCESS) {
+                result.closeFds();
+                return error.EventfdFailed;
+            }
+            result.fds[result.fd_count] = @intCast(raw);
+            result.fd_count += 1;
+        }
+        break :blk result;
     };
-    @memcpy(record.payload[0..@sizeOf(@TypeOf(response))], std.mem.asBytes(&response));
-    record.fd_count = 0;
-    try std.testing.expectError(error.InvalidResponse, ipc_client.decodePreparedUdpOwnership(&record, 8));
-    record.fd_count = 1;
-    response.version = 2;
-    @memcpy(record.payload[0..@sizeOf(@TypeOf(response))], std.mem.asBytes(&response));
-    try std.testing.expectError(error.InvalidResponse, ipc_client.decodePreparedUdpOwnership(&record, 8));
-    response.version = 1;
-    response.mapped_bytes -= 1;
-    @memcpy(record.payload[0..@sizeOf(@TypeOf(response))], std.mem.asBytes(&response));
-    try std.testing.expectError(error.InvalidResponse, ipc_client.decodePreparedUdpOwnership(&record, 8));
-    response.mapped_bytes += 1;
-    @memcpy(record.payload[0..@sizeOf(@TypeOf(response))], std.mem.asBytes(&response));
-    try std.testing.expectError(error.InvalidResponse, ipc_client.decodePreparedUdpOwnership(&record, 7));
-    response.incarnation[0] ^= 1;
-    @memcpy(record.payload[0..@sizeOf(@TypeOf(response))], std.mem.asBytes(&response));
-    try std.testing.expectError(error.InvalidResponse, ipc_client.decodePreparedUdpOwnership(&record, 8));
-    response.incarnation[0] ^= 1;
-    @memcpy(record.payload[0..@sizeOf(@TypeOf(response))], std.mem.asBytes(&response));
-    var received = try ipc_client.decodePreparedUdpOwnership(&record, 8);
-    defer received.deinit();
-    record.closeFds();
-    const generation = try (try source.table.cell(1)).begin();
-    try (try source.table.cell(1)).publish(generation);
-    try (try received.table.cell(1)).claim(generation);
-    try (try received.table.cell(1)).release(generation);
-}
-
-test "ipc client: ownership activate refuses an unadvertised command" {
-    const old_state = runtime.default_runtime.init_state.load(.acquire);
-    const old_supported = ipc.default_ipc.udp_ownership_prepare_supported.load(.acquire);
-    defer {
-        runtime.default_runtime.init_state.store(old_state, .release);
-        ipc.default_ipc.udp_ownership_prepare_supported.store(old_supported, .release);
-    }
-    runtime.default_runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
-    ipc.default_ipc.udp_ownership_prepare_supported.store(false, .release);
-    try std.testing.expectError(error.Unsupported, ipc_client.activateUdpOwnership([_]u8{0} ** 16));
-}
-
-test "ipc client: ownership requires both prepare and activate capabilities" {
-    const ownership_caps = zabi.ipc.NEG_CAP_UDP_OWNERSHIP_PREPARE | zabi.ipc.NEG_CAP_UDP_OWNERSHIP_ACTIVATE;
-    const prepare_only = zabi.ipc.NEG_CAP_UDP_OWNERSHIP_PREPARE;
-    const activate_only = zabi.ipc.NEG_CAP_UDP_OWNERSHIP_ACTIVATE;
-    try std.testing.expectError(error.UnsupportedUdpOwnershipProtocol, ipc_client.requireUdpOwnershipCapabilities(0));
-    try std.testing.expectError(error.UnsupportedUdpOwnershipProtocol, ipc_client.requireUdpOwnershipCapabilities(prepare_only));
-    try std.testing.expectError(error.UnsupportedUdpOwnershipProtocol, ipc_client.requireUdpOwnershipCapabilities(activate_only));
-    try ipc_client.requireUdpOwnershipCapabilities(ownership_caps);
-    // 前向兼容：忽略未知能力位。
-    try ipc_client.requireUdpOwnershipCapabilities(ownership_caps | (@as(u64, 1) << 40));
+    defer record.closeFds();
+    const extra_fd = record.fds[2];
+    var rx: i32 = -1;
+    var tx: i32 = -1;
+    _ = try ipc_client.decodeCommandResponse(ipc_client.RegisterAppResp, .register_app, &record, &rx, &tx, &ic);
+    try std.testing.expectEqual(@as(u32, 0), ic.app_rx_worker_count);
+    try std.testing.expectEqual(std.os.linux.E.BADF, std.os.linux.errno(std.os.linux.fcntl(extra_fd, std.os.linux.F.GETFD, 0)));
 }

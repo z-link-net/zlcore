@@ -44,9 +44,10 @@ pub fn CacheAligned(comptime T: type) type;  // [T] padded to CACHE_LINE_SIZE
 
 ### 3.1 need_wakeup 唤醒优化
 
-Worker 进入 `epoll_wait` 睡眠前 `markAppSleeping()`（`fetchAdd(1, .release)`），
-daemon 投递前检查 `app_sleeping_count`：为 0 表示所有 worker 在忙轮询，**跳过**
-`write(eventfd)`（零内核调用）。醒来后 `clearAppSleeping()`。
+Worker 进入 `epoll_wait` 睡眠前 `markAppSleepingFor(worker_id)`：对自身独占
+cacheline 睡眠槽 `store(1, .seq_cst)`（v7，无共享 flags/count RMW）；daemon
+投递前检查对应 worker 睡眠槽（或全局判定）：全部槽位为 0 表示所有 worker 在忙轮询，
+**跳过** `write(eventfd)`（零内核调用）。醒来后 `clearAppSleepingFor(worker_id)`。
 
 双检协议：置位后再次确认 RX 环 / 本地事件队列无待处理数据才真正入睡。
 
@@ -60,6 +61,12 @@ daemon 投递前检查 `app_sleeping_count`：为 0 表示所有 worker 在忙�
 
 稳态（距上次建连 > 2000ms）下启用 busy-skip 配额：连续 4 次空轮询后获得 7 次
 跳过配额，减少 `epoll_wait(0)` 系统调用。
+
+POSIX 嵌套 epoll 的零超时补拉默认只在外层 worker epoll 返回
+`EPOLL_POSIX_TAG` 时执行。可用环境变量调整：
+
+- `ZLSTACK_POSIX_WAIT_ON_ZERO=false` 完全关闭补拉。
+- `ZLSTACK_POSIX_WAIT_ON_ZERO_ONLY_READY=false` 保留每轮补拉，用于未挂载嵌套 epoll 的旧集成。
 
 **关键**：控制面待办（close 队列 / pending RX / accept 待取 / RX 环有数据）时
 **不允许**跳过系统调用。

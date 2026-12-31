@@ -212,7 +212,10 @@ fn registerAppOnFdIn(zlctx: *ZlstackContext, fd: i32, pid: i32, worker_count: u3
         // 事件（Accept/Close）。daemon 协商器会将 capacity 向上对齐到 2 的幂且
         // 不超过 131072；旧版 daemon（仅支持 v1）会忽略此字段并回退到 32768。
         .min_ring_capacity = 131072,
-        .requested_abi_version = 2,
+        // Stage3-①: 请求 per-worker RX 唤醒 eventfd（旧 daemon 忽略更高版本值，
+        // peer_passthrough_v2 判定为 >=3 仍然成立）。
+        // D1.6: 同时请求 ABI v5 以协商 Shard-Direct 独立 region；旧 daemon 忽略更高版本。
+        .requested_abi_version = zabi.ipc.ABI_VERSION_REQUEST_SHARD_DIRECT,
     };
     return issueIpcCommandWithDeadlineIn(zlctx, fd, RegisterAppResp, .register_app, req, &zlctx.ipc_ctx.app_rx_eventfd, &zlctx.ipc_ctx.app_tx_eventfd, deadline_ms);
 }
@@ -286,12 +289,8 @@ fn closeIpcConnectionWithCauseIn(zlctx: *ZlstackContext, cause: CloseCause) void
     zlctx.ipc_ctx.ipc_connection_count = 0;
     // 命令所有者在自己的 defer 中丢弃待处理响应。
     // 在此访问该线程栈会与其完成过程竞争。
+    zlctx.releaseShardDirect();
     _ = shm.shmDrainLocalMagazine();
-    if (zlctx.shm_ctx.udp_ownership_mapping) |*mapping| {
-        mapping.deinit();
-        zlctx.shm_ctx.udp_ownership_mapping = null;
-        zlctx.shm_ctx.udp_ownership_table = null;
-    }
 }
 
 fn closeIpcConnectionWithCause(cause: CloseCause) void {
@@ -367,11 +366,6 @@ pub const RegisteredPoolMapping = struct {
     memory: []align(std.heap.page_size_min) u8,
     regions: zabi.shm_pool.ShmPool.PoolRegionOffsets,
 };
-
-pub fn requireUdpOwnershipCapabilities(capabilities: u64) !void {
-    const required = zabi.ipc.NEG_CAP_UDP_OWNERSHIP_PREPARE | zabi.ipc.NEG_CAP_UDP_OWNERSHIP_ACTIVATE;
-    if ((capabilities & required) != required) return error.UnsupportedUdpOwnershipProtocol;
-}
 
 // 映射与校验完成前不发布全局指针；失败由本函数撤销映射和 fd，
 // 上层 initRuntime 的回滚负责关闭 UDS，使 daemon 能撤销本次注册。
@@ -515,10 +509,6 @@ pub fn initRuntimeWithRegistrationDeadlineIn(zlctx: *ZlstackContext, deadline_ms
         return error.RegisterAppFailed;
     }
 
-    // 所有组件都使用所有权协议。在映射或发布任何共享池指针之前，
-    // 拒绝尚未完成的协商。
-    try requireUdpOwnershipCapabilities(resp.negotiated_capabilities);
-
     worker_epoll.registerAppRxEventfdInWorkerEpollsIn(zlctx.worker_ctx);
 
     const mapped = try mapRegisteredPool(resp);
@@ -534,6 +524,10 @@ pub fn initRuntimeWithRegistrationDeadlineIn(zlctx: *ZlstackContext, deadline_ms
 
     // 此后的指针发布不可失败；校验错误不会留下指向已撤销映射的全局状态。
     zlctx.shm_ctx.pool_header = header;
+    const shard_count: usize = header.shard_count;
+    zlctx.shm_ctx.shard_count = shard_count;
+    zlctx.shm_ctx.rx_sub_rings = @as([*]zabi.shm_pool.ShmSubRing, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + reg.rx_sub_rings)))))[0..shard_count].ptr;
+    zlctx.shm_ctx.udp_rx_sub_rings = @as([*]zabi.shm_pool.ShmSubRing, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + reg.udp_rx_sub_rings)))))[0..shard_count].ptr;
 
     zlctx.shm_ctx.rx_ring = @as([*]shm.ShmSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + reg.rx_ring)))));
     zlctx.shm_ctx.tx_ring = @as([*]shm.ShmSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(base_addr + reg.tx_ring)))));
@@ -549,28 +543,17 @@ pub fn initRuntimeWithRegistrationDeadlineIn(zlctx: *ZlstackContext, deadline_ms
 
     zlctx.ipc_ctx.dns_config_supported.store(resp.negotiated_capabilities & zabi.ipc.NEG_CAP_DNS_CONFIG != 0, .release);
     zlctx.ipc_ctx.udp_auto_supported.store(resp.negotiated_capabilities & zabi.ipc.NEG_CAP_UDP_AUTO != 0, .release);
-    const ownership_caps = zabi.ipc.NEG_CAP_UDP_OWNERSHIP_PREPARE | zabi.ipc.NEG_CAP_UDP_OWNERSHIP_ACTIVATE;
-    const ownership_supported = (resp.negotiated_capabilities & ownership_caps) == ownership_caps;
-    zlctx.ipc_ctx.udp_ownership_prepare_supported.store(ownership_supported, .release);
-
-    if (ownership_supported) {
-        const mapping = prepareUdpOwnershipInternalIn(zlctx) catch |err| {
-            std.log.warn("prepareUdpOwnership failed during init: {any}", .{err});
-            rollbackPreReadyInitIn(zlctx);
-            return err;
-        };
-        zlctx.shm_ctx.udp_ownership_mapping = mapping;
-        zlctx.shm_ctx.udp_ownership_table = mapping.table;
-        activateUdpOwnershipInternalIn(zlctx, mapping.table.header.pool_incarnation) catch |err| {
-            std.log.warn("activateUdpOwnership failed during init: {any}", .{err});
-            if (zlctx.shm_ctx.udp_ownership_mapping) |*m| m.deinit();
-            zlctx.shm_ctx.udp_ownership_mapping = null;
-            zlctx.shm_ctx.udp_ownership_table = null;
-            rollbackPreReadyInitIn(zlctx);
-            return err;
-        };
-    }
+    zlctx.ipc_ctx.peer_passthrough_supported.store(resp.negotiated_capabilities & zabi.ipc.NEG_CAP_PEER_PASSTHROUGH_V2 != 0, .release);
     zlctx.shm_ctx.registered_pool_memory = mapped.memory;
+    if (resp.negotiated_capabilities & zabi.ipc.NEG_CAP_SHARD_DIRECT == 0) {
+        std.log.err("initRuntime: daemon does not support shard-direct; legacy data path has been removed", .{});
+        return error.NotSupported;
+    }
+    _ = attachShardDirectIn(zlctx, zlctx.ipc_ctx.uds_fd, deadline_ms) catch |err| {
+        zlctx.releaseShardDirect();
+        std.log.err("initRuntime: shard_direct attach failed: {any}", .{err});
+        return err;
+    };
     zlctx.runtime_ctx.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
     // Task 5.1: 记录协商后的控制环 ABI 信息，便于运维诊断容量是否匹配预期
     if (zlctx.shm_ctx.control_shm != null) {
@@ -582,6 +565,74 @@ pub fn initRuntimeWithRegistrationDeadlineIn(zlctx: *ZlstackContext, deadline_ms
 
 pub fn initRuntimeWithRegistrationDeadline(deadline_ms: ?u64) !void {
     return initRuntimeWithRegistrationDeadlineIn(default_zlstack_context, deadline_ms);
+}
+
+/// D1.5/D1.6 客户端 attach：请求独立 Shard-Direct region、接收 memfd、校验并映射。
+pub fn attachShardDirectIn(zlctx: *ZlstackContext, fd: i32, deadline_ms: ?u64) !zabi.ipc.ShardDirectAttachResp {
+    if (!zlctx.ipc_ctx.ipc_connected or !isUdsFdIn(zlctx.ipc_ctx, fd)) return error.NotConnected;
+    const req = zabi.ipc.ShardDirectAttachReq{};
+    var region_fd: i32 = -1;
+    const resp = try issueIpcCommandWithDeadlineIn(
+        zlctx,
+        fd,
+        zabi.ipc.ShardDirectAttachResp,
+        .shard_direct_attach,
+        req,
+        &region_fd,
+        null,
+        deadline_ms,
+    );
+    if (resp.status != @intFromEnum(zabi.Error.SUCCESS)) {
+        if (region_fd >= 0) _ = std.os.linux.close(region_fd);
+        return error.ShardDirectAttachFailed;
+    }
+    if (region_fd < 0 or resp.region_size == 0) {
+        if (region_fd >= 0) _ = std.os.linux.close(region_fd);
+        return error.InvalidResponse;
+    }
+    const mapped = std.os.linux.mmap(
+        null,
+        @intCast(resp.region_size),
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .SHARED },
+        region_fd,
+        0,
+    );
+    if (std.os.linux.errno(mapped) != .SUCCESS) {
+        _ = std.os.linux.close(region_fd);
+        return error.MmapFailed;
+    }
+    const mapped_ptr: [*]align(4096) u8 = @ptrFromInt(@as(usize, @bitCast(mapped)));
+    const mapping = mapped_ptr[0..@intCast(resp.region_size)];
+    const header: *zabi.shard_direct_shm.ShardDirectRegionHeader = @ptrCast(@alignCast(mapping.ptr));
+    const layout = zabi.shard_direct_shm.validateHeader(header, mapping.len) catch |err| {
+        std.posix.munmap(mapping);
+        _ = std.os.linux.close(region_fd);
+        return err;
+    };
+    if (layout.worker_count != resp.worker_count or
+        layout.shard_count != resp.shard_count or
+        layout.lane_count != @as(usize, @intCast(resp.lane_count)) or
+        layout.ring_capacity != resp.ring_capacity or
+        layout.slot_stride != resp.slot_stride or
+        layout.total_size != @as(usize, @intCast(resp.region_size)) or
+        layout.layout_hash != resp.layout_hash or
+        layout.lanes_offset != @as(usize, @intCast(resp.lanes_offset)) or
+        layout.slots_offset != @as(usize, @intCast(resp.slots_offset)))
+    {
+        std.posix.munmap(mapping);
+        _ = std.os.linux.close(region_fd);
+        return error.InvalidResponse;
+    }
+    zlctx.releaseShardDirect();
+    zlctx.shard_direct_fd = region_fd;
+    zlctx.shard_direct_mapping = mapping;
+    zlctx.shard_direct_header = header;
+    zlctx.shard_direct_layout = layout;
+    zlctx.shm_ctx.shard_direct_region = mapping;
+    zlctx.shm_ctx.shard_direct_header = header;
+    zlctx.shm_ctx.shard_direct_layout = layout;
+    return resp;
 }
 
 /// 检查 fd 是否属于任一 UDS 连接。
@@ -734,25 +785,73 @@ pub fn waitForIpcResponseOnConn(c: *ipc.IpcConnection, pending: *PendingCommand)
 
 // 在请求的两个输出都填充前，record 持有其描述符。
 // 出错时，由调用方的 closeFds defer 负责每个 fd。
-pub fn decodeCommandResponse(comptime Resp: type, msg_type: IpcMsgType, record: *ipc.IpcRecord, rx_fd_out: ?*i32, tx_fd_out: ?*i32) !Resp {
+pub fn decodeCommandResponse(comptime Resp: type, msg_type: IpcMsgType, record: *ipc.IpcRecord, rx_fd_out: ?*i32, tx_fd_out: ?*i32, ipc_ctx_in: ?*ipc.IpcContext) !Resp {
     if (rx_fd_out) |out| out.* = -1;
     if (tx_fd_out) |out| out.* = -1;
-    if (record.payload_len != @sizeOf(Resp)) return error.InvalidResponse;
-    const response: *align(1) const Resp = @ptrCast(record.payload[0..@sizeOf(Resp)].ptr);
+    var legacy_storage: Resp = undefined;
+    var response_storage: Resp = undefined;
+    const is_legacy = record.payload_len != @sizeOf(Resp);
+    if (is_legacy) {
+        const accepted = if (comptime Resp == zabi.ipc.AcceptConnResp)
+            (record.payload_len == zabi.ipc.ACCEPT_CONN_RESP_LEGACY_SIZE)
+        else if (comptime Resp == zabi.ipc.AcceptBatchResp)
+            (record.payload_len == zabi.ipc.ACCEPT_BATCH_RESP_LEGACY_SIZE)
+        else
+            false;
+        if (!accepted) return error.InvalidResponse;
+        legacy_storage = std.mem.zeroes(Resp);
+        @memcpy(std.mem.asBytes(&legacy_storage)[0..record.payload_len], record.payload[0..record.payload_len]);
+    } else {
+        response_storage = @as(*align(1) const Resp, @ptrCast(record.payload[0..@sizeOf(Resp)].ptr)).*;
+    }
+    const response: *const Resp = if (is_legacy) &legacy_storage else &response_storage;
     if (msg_type == .register_app) {
         if (comptime Resp != RegisterAppResp) return error.InvalidResponse;
         // 旧版注册可以合法地使用每连接 eventfd。
         if (response.status == 0) {
-            if (record.fd_count != 0 and record.fd_count != 2) return error.InvalidResponse;
+            if (record.fd_count != 0 and record.fd_count < 2) return error.InvalidResponse;
+            if (record.fd_count > 2 + zabi.ipc.MAX_WORKER_RX_EFDS) return error.InvalidResponse;
         } else if (record.fd_count != 0) return error.InvalidResponse;
     }
+    if (msg_type == .shard_direct_attach) {
+        if (comptime Resp != zabi.ipc.ShardDirectAttachResp) return error.InvalidResponse;
+        if (response.status == @intFromEnum(zabi.Error.SUCCESS)) {
+            if (record.fd_count != 1) return error.InvalidResponse;
+            const out = rx_fd_out orelse return error.InvalidResponse;
+            if (record.fds[0] < 0) return error.InvalidResponse;
+            out.* = record.fds[0];
+            record.fd_count = 0;
+        } else if (record.fd_count != 0) return error.InvalidResponse;
+        return response.*;
+    }
     if (record.fd_count != 0) {
-        if (record.fd_count != 2) return error.InvalidResponse;
+        if (record.fd_count < 2) return error.InvalidResponse;
         const rx = rx_fd_out orelse return error.InvalidResponse;
         const tx = tx_fd_out orelse return error.InvalidResponse;
         if (rx == tx or record.fds[0] < 0 or record.fds[1] < 0 or record.fds[0] == record.fds[1]) return error.InvalidResponse;
         rx.* = record.fds[0];
         tx.* = record.fds[1];
+        // Stage3-①: register_app 响应 fd[2..] 为 per-worker RX eventfd，
+        // 仅当 daemon 宣告 NEG_CAP_WORKER_RX_EFD 时安装；多余/未协商 fd 关闭。
+        if (comptime Resp == RegisterAppResp) {
+            const extra: usize = record.fd_count - 2;
+            if (extra > 0) {
+                const granted = (response.negotiated_capabilities & zabi.ipc.NEG_CAP_WORKER_RX_EFD) != 0;
+                var consumed = false;
+                if (granted) {
+                    if (ipc_ctx_in) |ic| {
+                        if (extra <= ic.app_rx_worker_eventfds.len) {
+                            for (0..extra) |i| ic.app_rx_worker_eventfds[i] = record.fds[2 + i];
+                            ic.app_rx_worker_count = @intCast(extra);
+                            consumed = true;
+                        }
+                    }
+                }
+                if (!consumed) {
+                    for (0..extra) |i| _ = std.os.linux.close(record.fds[2 + i]);
+                }
+            }
+        }
         record.fd_count = 0;
     }
     return response.*;
@@ -797,7 +896,7 @@ pub fn issueIpcCommandOnConn(
     };
     var record = pending.takeResponse() orelse return error.MissingResponse;
     defer record.closeFds();
-    return decodeCommandResponse(Resp, msg_type, &record, rx_fd_out, tx_fd_out);
+    return decodeCommandResponse(Resp, msg_type, &record, rx_fd_out, tx_fd_out, null);
 }
 
 pub fn issueIpcCommandOnConnIn(
@@ -837,7 +936,7 @@ pub fn issueIpcCommandOnConnIn(
     };
     var record = pending.takeResponse() orelse return error.MissingResponse;
     defer record.closeFds();
-    return decodeCommandResponse(Resp, msg_type, &record, rx_fd_out, tx_fd_out);
+    return decodeCommandResponse(Resp, msg_type, &record, rx_fd_out, tx_fd_out, null);
 }
 
 // accept / acceptBatch 相关逻辑已拆分至 ipc_client_accept.zig
@@ -890,7 +989,7 @@ fn issueIpcCommandWithDeadlineIn(zlctx: *ZlstackContext, fd: i32, comptime Resp:
     };
     var record = pending.takeResponse() orelse return error.MissingResponse;
     defer record.closeFds();
-    return decodeCommandResponse(Resp, msg_type, &record, rx_fd_out, tx_fd_out);
+    return decodeCommandResponse(Resp, msg_type, &record, rx_fd_out, tx_fd_out, if (msg_type == .register_app) zlctx.ipc_ctx else null);
 }
 
 fn issueIpcCommandWithDeadline(fd: i32, comptime Resp: type, msg_type: IpcMsgType, req: anytype, rx_fd_out: ?*i32, tx_fd_out: ?*i32, deadline_ms: ?u64) !Resp {
@@ -1328,13 +1427,6 @@ pub fn testCacheBoundListener(listener_id: u64, ops: anytype) !u64 {
 const ipc_client_ext = @import("ipc_client_ext.zig");
 pub const getDnsConfig = ipc_client_ext.getDnsConfig;
 pub const getDnsConfigIn = ipc_client_ext.getDnsConfigIn;
-pub const prepareUdpOwnershipInternal = ipc_client_ext.prepareUdpOwnershipInternal;
-pub const prepareUdpOwnershipInternalIn = ipc_client_ext.prepareUdpOwnershipInternalIn;
-pub const prepareUdpOwnership = ipc_client_ext.prepareUdpOwnership;
-pub const activateUdpOwnershipInternal = ipc_client_ext.activateUdpOwnershipInternal;
-pub const activateUdpOwnershipInternalIn = ipc_client_ext.activateUdpOwnershipInternalIn;
-pub const activateUdpOwnership = ipc_client_ext.activateUdpOwnership;
-pub const decodePreparedUdpOwnership = ipc_client_ext.decodePreparedUdpOwnership;
 pub const supportsUdpAuto = ipc_client_ext.supportsUdpAuto;
 pub const supportsUdpAutoIn = ipc_client_ext.supportsUdpAutoIn;
 
@@ -1359,6 +1451,44 @@ pub fn sendSyncRecordIn(zlctx: *ZlstackContext, msg_type: IpcMsgType, payload: [
 
 pub fn sendSyncRecord(msg_type: IpcMsgType, payload: []const u8) !ipc.IpcRecord {
     return sendSyncRecordIn(default_zlstack_context, msg_type, payload);
+}
+
+test "ipc_client: shard_direct_attach decodes one region fd" {
+    var record = ipc.IpcRecord{
+        .header = .{
+            .msg_type = .shard_direct_attach,
+            .reserved = 0,
+            .len = @sizeOf(zabi.ipc.ShardDirectAttachResp),
+        },
+        .payload_len = @sizeOf(zabi.ipc.ShardDirectAttachResp),
+    };
+    const expected = zabi.ipc.ShardDirectAttachResp{
+        .status = 0,
+        .worker_count = 2,
+        .shard_count = 2,
+        .lane_count = 8,
+        .ring_capacity = 256,
+        .slot_stride = 128,
+        .region_size = 264_320,
+        .layout_hash = 123,
+        .lanes_offset = 128,
+        .slots_offset = 2176,
+    };
+    @memcpy(record.payload[0..record.payload_len], std.mem.asBytes(&expected));
+    record.fds[0] = 99;
+    record.fd_count = 1;
+    var region_fd: i32 = -1;
+    const decoded = try decodeCommandResponse(
+        zabi.ipc.ShardDirectAttachResp,
+        .shard_direct_attach,
+        &record,
+        &region_fd,
+        null,
+        null,
+    );
+    try std.testing.expectEqual(@as(i32, 0), decoded.status);
+    try std.testing.expectEqual(@as(i32, 99), region_fd);
+    try std.testing.expectEqual(@as(u8, 0), record.fd_count);
 }
 
 comptime {

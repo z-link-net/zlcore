@@ -120,6 +120,16 @@ pub const Signature = struct {
     }
 };
 
+/// 回源 mTLS：对客户端 CertificateVerify 的待签消息签名，写入 out。
+fn signForClientAuth(ctx: *anyopaque, message: []const u8, out: []u8) anyerror!zlquic.client_tls.ClientSignature {
+    const creds: *const CertificateCredentials = @ptrCast(@alignCast(ctx));
+    const sig = try creds.sign(message);
+    const bytes = sig.slice();
+    if (bytes.len > out.len) return error.BufferTooSmall;
+    @memcpy(out[0..bytes.len], bytes);
+    return .{ .scheme = sig.scheme, .len = bytes.len };
+}
+
 /// 服务端 X.509 证书与签名密钥对（P-256 或实验性 ML-DSA-65）
 pub const CertificateCredentials = struct {
     cert_der: []const u8,
@@ -198,6 +208,37 @@ pub const CertificateCredentials = struct {
             if (self.cert_entries) |entries| alloc.free(entries);
             if (self.ocsp_response) |response| alloc.free(response);
         }
+    }
+
+    /// 构造 TLS Certificate 消息体（context(1)=0 + u24 列表长度 + 条目），供回源 mTLS 使用。
+    /// 返回调用方拥有的缓冲区；`cert_entries` 存在时直接复用，否则从 `cert_der` 生成单条目。
+    pub fn buildClientCertificateBody(self: *const CertificateCredentials, allocator: std.mem.Allocator) ![]u8 {
+        const entries_len = if (self.cert_entries) |entries| entries.len else 3 + self.cert_der.len + 2;
+        var out = try allocator.alloc(u8, 4 + entries_len);
+        out[0] = 0;
+        out[1] = @intCast((entries_len >> 16) & 0xFF);
+        out[2] = @intCast((entries_len >> 8) & 0xFF);
+        out[3] = @intCast(entries_len & 0xFF);
+        if (self.cert_entries) |entries| {
+            @memcpy(out[4..][0..entries.len], entries);
+        } else {
+            const der = self.cert_der;
+            var p: usize = 4;
+            out[p] = @intCast((der.len >> 16) & 0xFF);
+            out[p + 1] = @intCast((der.len >> 8) & 0xFF);
+            out[p + 2] = @intCast(der.len & 0xFF);
+            p += 3;
+            @memcpy(out[p..][0..der.len], der);
+            p += der.len;
+            out[p] = 0;
+            out[p + 1] = 0;
+        }
+        return out;
+    }
+
+    /// 绑定证书链与签名回调，供 `zlquic.client_tls.ClientAuth` 使用（回源 mTLS）。
+    pub fn clientAuth(self: *const CertificateCredentials, cert_chain: []const u8) zlquic.client_tls.ClientAuth {
+        return .{ .cert_chain = cert_chain, .sign_ctx = @constCast(self), .signFn = signForClientAuth };
     }
 
     pub fn loadFromPem(allocator: std.mem.Allocator, cert_pem: []const u8, key_pem: []const u8) !CertificateCredentials {

@@ -78,19 +78,20 @@ pub const impl = struct {
     pub const default_runtime = @import("impl/default/default_runtime.zig");
     pub const default_event_loop = @import("impl/default/default_event_loop.zig");
     pub const default_worker = @import("impl/default/default_worker.zig");
-    pub const default_buffer_pool = @import("impl/default/default_buffer_pool.zig");
     pub const default_config = @import("impl/default/default_config.zig");
     pub const default_logger = @import("impl/default/default_logger.zig");
     pub const default_resource_limit = @import("impl/default/default_resource_limit.zig");
-    pub const default_task_pool = @import("impl/default/default_task_pool.zig");
     pub const default_metrics = @import("impl/default/default_metrics.zig");
-    pub const default_crypto = @import("impl/default/default_crypto.zig");
     pub const default_tls = @import("impl/tls/sw_engine.zig");
     pub const custom_bio = @import("impl/tls/custom_bio.zig");
     pub const tls_record = @import("impl/tls/tls_record.zig");
     pub const tls_handshake = @import("impl/tls/tls_handshake.zig");
+    pub const tls_sni = @import("impl/tls/tls_sni.zig");
     /// 纯 Zig TLS 1.3 over TCP 客户端（DoT/DoH），支持 ML-DSA 等服务端证书策略。
     pub const tls_client = @import("impl/tls/tls_tcp_client.zig");
+    /// 缓冲驱动（非阻塞）TLS 1.3 over TCP 客户端，面向事件循环/代理回源。
+    pub const tls_client_async = @import("impl/tls/tls_tcp_client_async.zig");
+    pub const tls_client_auth = @import("impl/tls/tls_client_auth.zig");
     pub const sm_crypto = @import("impl/tls/sm_crypto.zig");
     pub const posix_socket = @import("impl/posix/socket.zig");
 
@@ -217,7 +218,10 @@ test {
     _ = @import("impl/tls/sm_crypto.zig");
     _ = @import("impl/tls/tls_record.zig");
     _ = @import("impl/tls/tls_handshake.zig");
+    _ = @import("impl/tls/tls_handshake_test.zig");
     _ = @import("impl/tls/tls_tcp_client.zig");
+    _ = @import("impl/tls/tls_tcp_client_async.zig");
+    _ = @import("impl/tls/tls_client_auth.zig");
     _ = @import("impl/quic/quic_crypto.zig");
     _ = @import("impl/quic/quic_tls_handshake.zig");
     _ = @import("impl/quic/quic_transport.zig");

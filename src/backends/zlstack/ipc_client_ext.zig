@@ -1,4 +1,4 @@
-//! 扩展控制面 IPC 辅助：DNS 配置与 UDP 所有权 sidecar 设置。
+//! 扩展控制面 IPC 辅助：DNS 配置。
 const std = @import("std");
 const zabi = @import("zlstack_abi");
 const ipc = @import("ipc.zig");
@@ -30,63 +30,6 @@ pub fn validateDnsConfig(resp: zabi.ipc.GetDnsConfigResp) !void {
     for (resp.servers[0..resp.server_count]) |server| {
         if (server.port == 0 or server.reserved != 0 or server.ipv4[0] == 0 or server.ipv4[0] == 127 or server.ipv4[0] >= 224) return error.InvalidDnsConfig;
     }
-}
-
-/// 仅在 initRuntime 之后调用；缺少能力位表示旧版 daemon。
-pub fn prepareUdpOwnershipInternalIn(zlctx: *ZlstackContext) !zabi.udp_ownership.Mapping {
-    if (!zlctx.ipc_ctx.udp_ownership_prepare_supported.load(.acquire)) return error.Unsupported;
-    runtime.lockControlMutexIn(zlctx.runtime_ctx, "prepareUdpOwnership");
-    defer zlctx.runtime_ctx.control_mutex.unlock();
-    const req = zabi.ipc.PrepareUdpOwnershipReq{};
-    var record = try ipc_client.sendSyncRecordIn(zlctx, .prepare_udp_ownership, std.mem.asBytes(&req));
-    defer record.closeFds();
-    return decodePreparedUdpOwnership(&record, zlctx.shm_ctx.buffer_count);
-}
-
-pub fn prepareUdpOwnershipInternal() !zabi.udp_ownership.Mapping {
-    return prepareUdpOwnershipInternalIn(default_zlstack_context);
-}
-
-pub fn prepareUdpOwnership() !zabi.udp_ownership.Mapping {
-    try ipc_client.initRuntime();
-    return prepareUdpOwnershipInternal();
-}
-
-pub fn activateUdpOwnershipInternalIn(zlctx: *ZlstackContext, incarnation: [16]u8) !void {
-    if (!zlctx.ipc_ctx.udp_ownership_prepare_supported.load(.acquire)) return error.Unsupported;
-    runtime.lockControlMutexIn(zlctx.runtime_ctx, "activateUdpOwnership");
-    defer zlctx.runtime_ctx.control_mutex.unlock();
-    const req = zabi.ipc.ActivateUdpOwnershipReq{ .incarnation = incarnation };
-    var record = try ipc_client.sendSyncRecordIn(zlctx, .activate_udp_ownership, std.mem.asBytes(&req));
-    defer record.closeFds();
-    if (record.payload_len != @sizeOf(zabi.ipc.ActivateUdpOwnershipResp)) return error.InvalidResponse;
-    const resp: *align(1) const zabi.ipc.ActivateUdpOwnershipResp = @ptrCast(record.payload[0..@sizeOf(zabi.ipc.ActivateUdpOwnershipResp)].ptr);
-    if (resp.status != 0) return ipc_client.mapIpcError(resp.status);
-    if (resp.version != 1 or resp.reserved != 0 or !std.mem.eql(u8, &resp.incarnation, &incarnation)) {
-        return error.InvalidResponse;
-    }
-}
-
-pub fn activateUdpOwnershipInternal(incarnation: [16]u8) !void {
-    return activateUdpOwnershipInternalIn(default_zlstack_context, incarnation);
-}
-
-pub fn activateUdpOwnership(incarnation: [16]u8) !void {
-    try ipc_client.initRuntime();
-    return activateUdpOwnershipInternal(incarnation);
-}
-
-pub fn decodePreparedUdpOwnership(record: *ipc.IpcRecord, expected_count: u32) !zabi.udp_ownership.Mapping {
-    if (record.payload_len != @sizeOf(zabi.ipc.PrepareUdpOwnershipResp)) return error.InvalidResponse;
-    const resp: *align(1) const zabi.ipc.PrepareUdpOwnershipResp = @ptrCast(record.payload[0..@sizeOf(zabi.ipc.PrepareUdpOwnershipResp)].ptr);
-    if (resp.status != 0) {
-        if (record.fd_count != 0) return error.InvalidResponse;
-        return ipc_client.mapIpcError(resp.status);
-    }
-    if (record.fd_count != 1 or record.fds[0] < 0 or resp.version != 1 or resp.reserved != 0 or resp.entry_count != expected_count) return error.InvalidResponse;
-    const size = zabi.udp_ownership.Table.requiredBytes(expected_count) catch return error.InvalidResponse;
-    if (resp.mapped_bytes != size) return error.InvalidResponse;
-    return zabi.udp_ownership.Mapping.attach(record.fds[0], expected_count, resp.incarnation) catch return error.InvalidResponse;
 }
 
 pub fn supportsUdpAutoIn(zlctx: *ZlstackContext) bool {

@@ -350,7 +350,8 @@ const RxConsumer = struct {
     conn_ctx: *conn.ConnTableContext,
     pending_rx_ctx: *pending_rx.PendingRxContext,
     wake_mask: u128 = 0,
-    recent_conns: [64]u64 = [_]u64{0} ** 64,
+    // 只读写 [0..recent_count) 前缀；避免每次 drain 初始化时 memset 512B。
+    recent_conns: [64]u64 = undefined,
     recent_count: usize = 0,
     control_retry: bool = false,
 
@@ -462,14 +463,40 @@ pub fn drainRxForWait(worker_id: u16) RxDrain {
     return drainRxForWaitIn(default_zlstack_context, worker_id);
 }
 
+/// 轮询等待路径专用：仅消费本 worker 归属的 RX 子环（不跨环窃取），
+/// 配合 accept 时的 owner=shard 对齐消除跨 worker queue_eventfd 唤醒。
+pub fn drainRxOwnForWaitIn(zlctx: *ZlstackContext, worker_id: u16) RxDrain {
+    return drainRxRingDetailedModeIn(zlctx, worker_id, std.heap.c_allocator, std.heap.c_allocator, true);
+}
+
 fn drainRxRingDetailedIn(zlctx: *ZlstackContext, caller_worker_id: ?u16, rx_allocator: std.mem.Allocator, event_allocator: std.mem.Allocator) RxDrain {
+    return drainRxRingDetailedModeIn(zlctx, caller_worker_id, rx_allocator, event_allocator, false);
+}
+
+fn drainRxRingDetailedModeIn(zlctx: *ZlstackContext, caller_worker_id: ?u16, rx_allocator: std.mem.Allocator, event_allocator: std.mem.Allocator, own_only: bool) RxDrain {
     if (@as(runtime.InitState, @enumFromInt(zlctx.runtime_ctx.init_state.load(.acquire))) != .ready) return .{};
-    var consumer = RxConsumer{ .zlctx = zlctx, .caller_worker_id = caller_worker_id, .rx_allocator = rx_allocator, .event_allocator = event_allocator, .conn_ctx = zlctx.conn_ctx, .pending_rx_ctx = zlctx.pending_rx_ctx };
+    // 显式逐字段初始化（不用结构体字面量默认值）:LLVM 在字面量含
+    // `recent_conns = undefined` 时会把它与相邻 `recent_count = 0` 的零写
+    // 合并为整段 520B memset,每次 drain 都清零一遍大数组（profile 中 web
+    // 侧 memset 占 5.7%）。逐字段赋值后跳过 recent_conns 初始化。
+    var consumer: RxConsumer = undefined;
+    consumer.zlctx = zlctx;
+    consumer.caller_worker_id = caller_worker_id;
+    consumer.rx_allocator = rx_allocator;
+    consumer.event_allocator = event_allocator;
+    consumer.conn_ctx = zlctx.conn_ctx;
+    consumer.pending_rx_ctx = zlctx.pending_rx_ctx;
+    consumer.wake_mask = 0;
+    consumer.recent_count = 0;
+    consumer.control_retry = false;
     var count: usize = 0;
     while (true) {
-        const consumed = shm.poolRxConsumeForWorkerIn(zlctx.shm_ctx, caller_worker_id, &consumer, RxConsumer.consume);
+        const consumed = if (own_only)
+            shm.poolRxConsumeOwnForWorkerIn(zlctx.shm_ctx, caller_worker_id, &consumer, RxConsumer.consume)
+        else
+            shm.poolRxConsumeForWorkerIn(zlctx.shm_ctx, caller_worker_id, &consumer, RxConsumer.consume);
         if (consumed == 0) break;
-        _ = stats.ipc_rx_pop_count.fetchAdd(consumed, .monotonic);
+        stats.noteRxPopCount(consumed);
         count += consumed;
         for (0..128) |bit| {
             if (consumer.wake_mask & (@as(u128, 1) << @intCast(bit)) != 0)
@@ -567,19 +594,33 @@ test "event_queue: real SHM ring drain returns rejected OOM descriptors exactly 
         pool.unlink();
         pool.close();
     }
-    const saved = .{ shm.default_context.pool_header, shm.default_context.rx_ring, shm.default_context.ref_counts, shm.default_context.free_stack };
+    const saved = .{
+        shm.default_context.pool_header,
+        shm.default_context.rx_ring,
+        shm.default_context.ref_counts,
+        shm.default_context.free_stack,
+        shm.default_context.rx_sub_rings,
+        shm.default_context.udp_rx_sub_rings,
+        shm.default_context.shard_count,
+    };
     const saved_state = runtime.default_runtime.init_state.load(.acquire);
     defer {
         shm.default_context.pool_header = saved[0];
         shm.default_context.rx_ring = saved[1];
         shm.default_context.ref_counts = saved[2];
         shm.default_context.free_stack = saved[3];
+        shm.default_context.rx_sub_rings = saved[4];
+        shm.default_context.udp_rx_sub_rings = saved[5];
+        shm.default_context.shard_count = saved[6];
         runtime.default_runtime.init_state.store(saved_state, .release);
     }
     shm.default_context.pool_header = pool.header;
     shm.default_context.rx_ring = pool.rx_ring.ptr;
     shm.default_context.ref_counts = pool.ref_counts.ptr;
     shm.default_context.free_stack = pool.free_stack.ptr;
+    shm.default_context.rx_sub_rings = pool.rx_sub_rings.ptr;
+    shm.default_context.udp_rx_sub_rings = pool.udp_rx_sub_rings.ptr;
+    shm.default_context.shard_count = pool.header.shard_count;
     runtime.default_runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
     worker_epoll.initTestWorkers();
     const id: u64 = 0xAABB;
@@ -668,14 +709,23 @@ test "event_queue: SHM control edges retain the ring suffix and retry in order" 
     }
     const saved_header = shm.default_context.pool_header;
     const saved_ring = shm.default_context.rx_ring;
+    const saved_rx_sub_rings = shm.default_context.rx_sub_rings;
+    const saved_udp_sub_rings = shm.default_context.udp_rx_sub_rings;
+    const saved_shard_count = shm.default_context.shard_count;
     const saved_state = runtime.default_runtime.init_state.load(.acquire);
     defer {
         shm.default_context.pool_header = saved_header;
         shm.default_context.rx_ring = saved_ring;
+        shm.default_context.rx_sub_rings = saved_rx_sub_rings;
+        shm.default_context.udp_rx_sub_rings = saved_udp_sub_rings;
+        shm.default_context.shard_count = saved_shard_count;
         runtime.default_runtime.init_state.store(saved_state, .release);
     }
     shm.default_context.pool_header = pool.header;
     shm.default_context.rx_ring = pool.rx_ring.ptr;
+    shm.default_context.rx_sub_rings = pool.rx_sub_rings.ptr;
+    shm.default_context.udp_rx_sub_rings = pool.udp_rx_sub_rings.ptr;
+    shm.default_context.shard_count = pool.header.shard_count;
     runtime.default_runtime.init_state.store(@intFromEnum(runtime.InitState.ready), .release);
     worker_epoll.initTestWorkers();
 

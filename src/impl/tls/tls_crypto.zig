@@ -114,4 +114,3 @@ pub fn hmacDigest(kind: HashKind, key: []const u8, msg: []const u8, out: []u8) v
         },
     }
 }
-

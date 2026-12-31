@@ -59,6 +59,11 @@ pub const IpcContext = struct {
     /// App 级共享通知通道（替代逐连接 eventfd）。
     app_rx_eventfd: i32 = -1,
     app_tx_eventfd: i32 = -1,
+    /// Stage3-①: daemon 下发的 per-worker RX 唤醒 eventfd（register_app 响应
+    /// fd[2..]，仅当 NEG_CAP_WORKER_RX_EFD 置位）。worker w 只等待
+    /// app_rx_worker_eventfds[w % app_rx_worker_count]，RX 数据面唤醒无惊群。
+    app_rx_worker_eventfds: [zabi.ipc.MAX_WORKER_RX_EFDS]i32 = [_]i32{-1} ** zabi.ipc.MAX_WORKER_RX_EFDS,
+    app_rx_worker_count: u32 = 0,
     /// 本上下文的在途控制命令槽位（0 = 空闲）。
     in_flight_slot: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     /// 串行化本上下文的关闭/拆除。
@@ -72,7 +77,7 @@ pub const IpcContext = struct {
     /// 与会话 daemon 协商的能力集。
     dns_config_supported: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     udp_auto_supported: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    udp_ownership_prepare_supported: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    peer_passthrough_supported: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// 多连接 IPC 池：每个连接独立处理 IPC 消息，实现并行 accept_conn 处理。
     ipc_connections: [MAX_IPC_CONNECTIONS]IpcConnection = [_]IpcConnection{.{}} ** MAX_IPC_CONNECTIONS,
     ipc_connection_count: usize = 0,
@@ -129,7 +134,26 @@ pub const IpcContext = struct {
         if (self.queue_eventfd >= 0) _ = std.os.linux.close(self.queue_eventfd);
         if (self.app_rx_eventfd >= 0) _ = std.os.linux.close(self.app_rx_eventfd);
         if (self.app_tx_eventfd >= 0 and self.app_tx_eventfd != self.app_rx_eventfd) _ = std.os.linux.close(self.app_tx_eventfd);
+        for (0..@min(@as(usize, @intCast(self.app_rx_worker_count)), self.app_rx_worker_eventfds.len)) |i| {
+            if (self.app_rx_worker_eventfds[i] >= 0) _ = std.os.linux.close(self.app_rx_worker_eventfds[i]);
+        }
         self.* = .{};
+    }
+
+    /// 本 worker 的 per-worker RX 唤醒 fd；未协商时 -1。
+    pub inline fn appRxWorkerEventfd(self: *const IpcContext, worker_id: u16) i32 {
+        const n: usize = @intCast(self.app_rx_worker_count);
+        if (n == 0) return -1;
+        return self.app_rx_worker_eventfds[@mod(@as(usize, worker_id), n)];
+    }
+
+    /// 判断 fd 是否 per-worker RX 唤醒 fd（防止 per-conn 清理路径误关）。
+    pub fn isAppRxWorkerEventfd(self: *const IpcContext, fd: i32) bool {
+        if (fd < 0) return false;
+        for (0..@min(@as(usize, @intCast(self.app_rx_worker_count)), self.app_rx_worker_eventfds.len)) |i| {
+            if (self.app_rx_worker_eventfds[i] == fd) return true;
+        }
+        return false;
     }
 };
 
@@ -262,16 +286,16 @@ pub fn createBackendPoller() !void {
 
 pub fn drainEventfd(fd: i32) void {
     var counter: u64 = undefined;
-    while (true) {
-        const rc = std.os.linux.read(fd, @ptrCast(&counter), @sizeOf(u64));
-        const errno = std.os.linux.errno(rc);
-        if (errno == .SUCCESS) continue;
-        if (errno == .AGAIN) return;
-        // P1-2: 非 EAGAIN 错误（EBADF/EIO 等）不应被静默吞掉，至少计数留痕。
-        // 使用 swallowed.note 而非日志，因为此函数在热路径（每轮 waitOn）调用。
-        swallowed.note(.ipc_best_effort);
-        return;
-    }
+    // 所有链路 eventfd 均以默认 counter 模式创建（无 EFD_SEMAPHORE）：一次 read
+    // 返回并清零整个计数；此前的 while(read()!=EAGAIN) 在每次唤醒多一次必然
+    // EAGAIN 的 read 系统调用（strace 中 read EAGAIN ~49%，即该冗余读取）。
+    // 读后新到达的计数由 level-triggered epoll 在下轮 waitOn 立即再次就绪。
+    const rc = std.os.linux.read(fd, @ptrCast(&counter), @sizeOf(u64));
+    const errno = std.os.linux.errno(rc);
+    if (errno == .SUCCESS or errno == .AGAIN) return;
+    // P1-2: 非 EAGAIN 错误（EBADF/EIO 等）不应被静默吞掉，至少计数留痕。
+    // 使用 swallowed.note 而非日志，因为此函数在热路径（每轮 waitOn）调用。
+    swallowed.note(.ipc_best_effort);
 }
 
 fn decodeIpcMsgType(raw: u8) ?zabi.ipc.IpcMsgType {
@@ -288,12 +312,11 @@ fn decodeIpcMsgType(raw: u8) ?zabi.ipc.IpcMsgType {
         @intFromEnum(zabi.ipc.IpcMsgType.bind_udp_port) => .bind_udp_port,
         @intFromEnum(zabi.ipc.IpcMsgType.get_dns_config) => .get_dns_config,
         @intFromEnum(zabi.ipc.IpcMsgType.bind_udp_auto) => .bind_udp_auto,
-        @intFromEnum(zabi.ipc.IpcMsgType.prepare_udp_ownership) => .prepare_udp_ownership,
-        @intFromEnum(zabi.ipc.IpcMsgType.activate_udp_ownership) => .activate_udp_ownership,
         @intFromEnum(zabi.ipc.IpcMsgType.register_worker) => .register_worker,
         @intFromEnum(zabi.ipc.IpcMsgType.handoff_takeover) => .handoff_takeover,
         @intFromEnum(zabi.ipc.IpcMsgType.share_umem) => .share_umem,
         @intFromEnum(zabi.ipc.IpcMsgType.set_tls_crypto) => .set_tls_crypto,
+        @intFromEnum(zabi.ipc.IpcMsgType.shard_direct_attach) => .shard_direct_attach,
         else => null,
     };
 }
@@ -463,14 +486,16 @@ pub fn recvIpcRecordNonBlocking(fd: i32) !?IpcRecord {
     // register_app 共享通道模式返回 2 个 fd（rx/tx eventfd），旧模式返回 0 个 fd；
     // 批量 accept 在共享通道模式返回 0 个 fd，旧模式返回 2*count 个 fd。
     if (record.header.msg_type == .register_app) {
-        if (record.fd_count != 2 and record.fd_count != 0) return error.UnexpectedFdCount;
-    } else if (record.header.msg_type == .prepare_udp_ownership) {
-        const status = std.mem.readInt(i32, record.payload[0..@sizeOf(i32)], .little);
-        const expected: u8 = if (status == 0) 1 else 0;
-        if (record.fd_count != expected) return error.UnexpectedFdCount;
+        // 共享通道 2 fd；legacy 0 fd；Stage3-① per-worker 唤醒为 2..2+MAX。
+        if (record.fd_count != 0 and record.fd_count < 2) return error.UnexpectedFdCount;
+        if (record.fd_count > 2 + zabi.ipc.MAX_WORKER_RX_EFDS) return error.UnexpectedFdCount;
     } else if (record.header.msg_type == .share_umem) {
         // 历史任务15: 成功时 1 个 UMEM memfd，失败时 0 个。
         if (record.fd_count > 1) return error.UnexpectedFdCount;
+    } else if (record.header.msg_type == .shard_direct_attach) {
+        // Shard-Direct region attach: 成功时最多 1 个 region memfd，失败时 0 个。
+        const is_success = std.mem.readInt(i32, record.payload[0..@sizeOf(i32)], .little) == @intFromEnum(zabi.Error.SUCCESS);
+        if (record.fd_count > 1 or (!is_success and record.fd_count != 0)) return error.UnexpectedFdCount;
     } else if (record.header.msg_type == .accept_conn_batch) {
         const is_success = std.mem.readInt(i32, record.payload[0..@sizeOf(i32)], .little) == @intFromEnum(zabi.Error.SUCCESS);
         const legacy_expected: u8 = if (is_success)
@@ -534,21 +559,6 @@ test "ipc: empty and short responses close SCM_RIGHTS descriptors" {
         if (fd_status == .BADF) candidate_open = false;
         try std.testing.expectEqual(std.os.linux.E.BADF, fd_status);
     }
-}
-
-test "ipc: ownership response requires one fd only on success" {
-    var sockets: [2]i32 = undefined;
-    if (std.os.linux.errno(std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.SEQPACKET, 0, &sockets)) != .SUCCESS) return error.TestSocketPairFailed;
-    defer _ = std.os.linux.close(sockets[0]);
-    defer _ = std.os.linux.close(sockets[1]);
-    var response = zabi.ipc.PrepareUdpOwnershipResp{};
-    try sendIpcRecord(sockets[0], .prepare_udp_ownership, std.mem.asBytes(&response));
-    try std.testing.expectError(error.UnexpectedFdCount, recvIpcRecordNonBlocking(sockets[1]));
-    response.status = @intFromEnum(zabi.Error.INVALID);
-    try sendIpcRecord(sockets[0], .prepare_udp_ownership, std.mem.asBytes(&response));
-    var record = (try recvIpcRecordNonBlocking(sockets[1])) orelse return error.TestUnexpectedResult;
-    defer record.closeFds();
-    try std.testing.expectEqual(@as(u8, 0), record.fd_count);
 }
 
 test "ipc: unexpected credentials do not leak following SCM_RIGHTS" {

@@ -55,157 +55,112 @@ test "udp: batch rejects oversized datagram before acquiring a buffer" {
     try testing.expectError(error.MessageTooLong, udp.udpSendTo(handle, 1, 80, "123456789"));
 }
 
-test "udp: batch transfers only the pushed prefix and preserves caller buffers on full ring" {
+test "udp: shard-direct wakes sleeping shard once per published single or batch prefix" {
     const testing = std.testing;
-    const allocator = testing.allocator;
-    const handle: udp.UdpHandle = 777003;
-    const sock = try udp.UdpSocket.create(handle, 4444);
-    {
-        errdefer udp.releaseSock(sock);
-        udp.default_udp_table.mutex.lock();
-        defer udp.default_udp_table.mutex.unlock();
-        try udp.default_udp_table.sockets.put(handle, sock);
-    }
-    defer {
-        udp.default_udp_table.mutex.lock();
-        _ = udp.default_udp_table.sockets.remove(handle);
-        udp.default_udp_table.mutex.unlock();
-        const idx = udp.udpCacheIdx(handle);
-        udp.default_udp_table.cache[idx].handle.store(0, .release);
-        udp.default_udp_table.cache[idx].sock.store(0, .monotonic);
-        udp.releaseSock(sock);
+    const sd = zabi.shard_direct_shm;
+    const layout = try sd.computeLayout(1, 2, 2);
+    const region = try testing.allocator.alignedAlloc(u8, std.mem.Alignment.fromByteUnits(4096), layout.total_size);
+    defer testing.allocator.free(region);
+    const region_header: *sd.ShardDirectRegionHeader = @ptrCast(@alignCast(region.ptr));
+    sd.initHeader(region_header, 1, 1, layout);
+    for (0..layout.lane_count) |i| {
+        sd.laneControlPtr(region, layout, i).* = .{
+            .capacity = layout.ring_capacity,
+            .mask = layout.ring_mask,
+            .epoch = 1,
+        };
     }
 
-    const saved_shm = shm.default_context;
-    const saved_tx_fd = ipc.default_ipc.app_tx_eventfd;
-    const header = try allocator.create(shm.ShmPoolHeader);
-    defer allocator.destroy(header);
-    const free_stack = try allocator.alloc(u32, 64);
-    defer allocator.free(free_stack);
-    const refs = try allocator.alloc(std.atomic.Value(u32), 64);
-    defer allocator.free(refs);
-    const backing = try allocator.alloc(u8, 64 * 8);
-    defer allocator.free(backing);
-    var ring: [2]shm.ShmSlot = undefined;
-    defer {
-        _ = shm.shmDrainLocalMagazine();
-        shm.default_context = saved_shm;
-        ipc.default_ipc.app_tx_eventfd = saved_tx_fd;
-    }
-    try testing.expectEqual(@as(usize, 0), shm.localMagazineCount());
+    const header = try testing.allocator.create(shm.ShmPoolHeader);
+    defer testing.allocator.destroy(header);
     header.* = std.mem.zeroes(shm.ShmPoolHeader);
-    header.buffer_count = 64;
+    header.buffer_count = 8;
     header.buffer_size = 8;
-    header.ring_capacity = 2;
-    header.ring_mask = 1;
-    header.free_stack_top = 63;
-    for (1..64) |i| free_stack[i - 1] = @intCast(i);
-    for (refs) |*ref| ref.* = .init(0);
-    for (&ring, 0..) |*slot, i| {
-        slot.* = .{ .sequence = .init(i), .desc = undefined };
-    }
-    shm.default_context = .{
+    header.free_stack_top = 7;
+    var free_stack: [8]u32 = undefined;
+    for (1..8) |i| free_stack[i - 1] = @intCast(i);
+    var refs: [8]std.atomic.Value(u32) = undefined;
+    for (&refs) |*ref| ref.* = .init(0);
+    var backing: [64]u8 = undefined;
+    var shm_ctx: shm.ShmContext = .{
         .pool_header = header,
-        .tx_ring = &ring,
-        .ref_counts = refs.ptr,
-        .free_stack = free_stack.ptr,
-        .buffers = backing.ptr,
+        .free_stack = &free_stack,
+        .ref_counts = &refs,
+        .buffers = &backing,
+        .buffer_count = 8,
         .buffer_size = 8,
-        .buffer_count = 64,
+        .shard_direct_region = region,
+        .shard_direct_layout = layout,
     };
-    ipc.default_ipc.app_tx_eventfd = -1;
+    defer _ = shm_ctx.drainLocalMagazine();
+    const old_worker = shm.tl_worker_id;
+    defer shm.tl_worker_id = old_worker;
+    shm.tl_worker_id = 0;
+    var ipc_ctx: ipc.IpcContext = .{};
+    const table = try testing.allocator.create(udp.UdpTableContext);
+    defer testing.allocator.destroy(table);
+    table.* = .{ .shm_ctx = &shm_ctx, .ipc_ctx = &ipc_ctx };
+    defer table.sockets.deinit();
+    const handle: udp.UdpHandle = 777004;
+    const sock = try udp.UdpSocket.create(handle, 4444);
+    defer udp.releaseSock(sock);
+    try table.sockets.put(handle, sock);
+    // 满环是预期背压，不让热日志采样把错误返回测试判为失败。
+    table.tx_full_logs.store(1, .monotonic);
 
-    // 当另一线程关闭此 socket 时，发送者可能停止轮询。
-    // 成功的批次必须在发送者退出前发布其通知。
-    const raw_eventfd = std.os.linux.eventfd(0, std.os.linux.EFD.NONBLOCK | std.os.linux.EFD.CLOEXEC);
-    try testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(raw_eventfd));
-    const eventfd: i32 = @intCast(raw_eventfd);
-    defer _ = std.os.linux.close(eventfd);
-    transfer.flushPendingTxNotify();
-    sock.tx_eventfd.store(eventfd, .release);
-
-    const borrowed = udp.udpAllocTxBuffer() orelse return error.TestUnexpectedResult;
-    const borrowed_idx: u32 = @intCast((@intFromPtr(borrowed.ptr) - @intFromPtr(backing.ptr)) / 8);
-    _ = shm.shmDrainLocalMagazine();
-    try testing.expectEqual(@as(u32, 62), header.free_stack_top);
-    udp.udpReleaseTxBuffer(borrowed[1..]);
-    udp.udpReleaseTxBuffer(borrowed[0..4]);
-    const borrowed_offset = @intFromPtr(borrowed.ptr) - @intFromPtr(backing.ptr);
-    udp.udpReleaseTxBuffer(backing[borrowed_offset + 1 ..][0..8]);
-    try testing.expectEqual(@as(usize, 0), shm.localMagazineCount());
-
+    const lane_index = @import("shard_direct_tx.zig").laneIndex(layout, 0, 0);
+    const lane = sd.laneControlPtr(region, layout, lane_index);
+    const wake0 = sd.shardWakeSeqPtr(region, layout, 0) orelse return error.TestUnexpectedResult;
+    const wake1 = sd.shardWakeSeqPtr(region, layout, 1) orelse return error.TestUnexpectedResult;
+    const sleep0 = zabi.shm_pool.ShmWakeFlags.appWorkerSleepingBit(0) orelse return error.TestUnexpectedResult;
+    const sleep1 = zabi.shm_pool.ShmWakeFlags.appWorkerSleepingBit(1) orelse return error.TestUnexpectedResult;
     const Destination = struct { family: enum { ipv4, ipv6 }, ip: u32, port: u16 };
     const Datagram = struct { data: []const u8, dst: Destination };
-    const dst = Destination{ .family = .ipv4, .ip = 1, .port = 80 };
-    const reserved = [_]Datagram{.{ .data = backing[0..3], .dst = dst }};
-    try testing.expectEqual(@as(usize, 0), udp.udpSendBatch(handle, &reserved));
-    try testing.expectEqual(@as(u64, 0), header.tx_write_index.load(.acquire));
-    shm.default_context.buffer_size = 0;
-    const empty = [_]Datagram{.{ .data = backing[0..0], .dst = dst }};
-    try testing.expectEqual(@as(usize, 0), udp.udpSendBatch(handle, &empty));
-    shm.default_context.buffer_size = 8;
-    const msgs = [_]Datagram{
-        .{ .data = borrowed[0..3], .dst = dst },
+    const dst: Destination = .{ .family = .ipv4, .ip = 1, .port = 80 };
+    const messages = [_]Datagram{
+        .{ .data = "first", .dst = dst },
         .{ .data = "second", .dst = dst },
         .{ .data = "third", .dst = dst },
     };
-    try testing.expectEqual(@as(usize, 2), udp.udpSendBatch(handle, &msgs));
-    var notification: u64 = 0;
-    const read_result = std.os.linux.read(eventfd, @ptrCast(&notification), @sizeOf(u64));
-    try testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(read_result));
-    try testing.expectEqual(@as(u64, 1), notification);
-    try testing.expectEqual(@as(u64, 2), header.tx_write_index.load(.acquire));
-    try testing.expectEqual(borrowed_idx, ring[0].desc.buf_index);
-    try testing.expectEqualStrings("second", backing[ring[1].desc.buf_index * 8 ..][0..6]);
-    _ = shm.shmDrainLocalMagazine();
-    try testing.expectEqual(@as(u32, 61), header.free_stack_top);
-
-    // daemon 拥有已推送前缀；只有其完成才释放它。
-    shm.shmReleaseBuffer(ring[0].desc.buf_index);
-    shm.shmReleaseBuffer(ring[1].desc.buf_index);
-    _ = shm.shmDrainLocalMagazine();
-    try testing.expectEqual(@as(u32, 63), header.free_stack_top);
-
-    header.tx_write_index.store(0, .release);
-    header.tx_read_index.store(0, .release);
-    for (&ring, 0..) |*slot, i| slot.sequence.store(i, .release);
-    try testing.expectEqual(@as(usize, 1), try udp.udpSendTo(handle, 1, 80, "x"));
-    notification = 0;
-    const single_read = std.os.linux.read(eventfd, @ptrCast(&notification), @sizeOf(u64));
-    try testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(single_read));
-    try testing.expectEqual(@as(u64, 1), notification);
-    shm.shmReleaseBuffer(ring[0].desc.buf_index);
-    _ = shm.shmDrainLocalMagazine();
-    header.tx_write_index.store(0, .release);
-    header.tx_read_index.store(0, .release);
-    for (&ring, 0..) |*slot, i| slot.sequence.store(i, .release);
-    const once = udp.udpAllocTxBuffer() orelse return error.TestUnexpectedResult;
-    _ = shm.shmDrainLocalMagazine();
-    const repeated = [_]Datagram{
-        .{ .data = once[0..2], .dst = dst },
-        .{ .data = once[0..2], .dst = dst },
-        .{ .data = "after", .dst = dst },
+    const Case = struct { single: bool, count: usize, occupied: u64, pushed: usize };
+    const cases = [_]Case{
+        .{ .single = true, .count = 1, .occupied = 0, .pushed = 1 },
+        .{ .single = false, .count = 2, .occupied = 0, .pushed = 2 },
+        .{ .single = false, .count = 3, .occupied = 0, .pushed = 2 },
+        .{ .single = true, .count = 1, .occupied = 2, .pushed = 0 },
+        .{ .single = false, .count = 2, .occupied = 2, .pushed = 0 },
     };
-    try testing.expectEqual(@as(usize, 1), udp.udpSendBatch(handle, &repeated));
-    try testing.expectEqual(@as(u64, 1), header.tx_write_index.load(.acquire));
-    shm.shmReleaseBuffer(ring[0].desc.buf_index);
-    _ = shm.shmDrainLocalMagazine();
-    try testing.expectEqual(@as(u32, 63), header.free_stack_top);
-
-    header.tx_write_index.store(2, .release);
-    header.tx_read_index.store(0, .release);
-    const pending = udp.udpAllocTxBuffer() orelse return error.TestUnexpectedResult;
-    _ = shm.shmDrainLocalMagazine();
-    const full_msgs = [_]Datagram{
-        .{ .data = pending[0..2], .dst = dst },
-        .{ .data = "copy", .dst = dst },
-    };
-    try testing.expectEqual(@as(usize, 0), udp.udpSendBatch(handle, &full_msgs));
-    _ = shm.shmDrainLocalMagazine();
-    try testing.expectEqual(@as(u32, 62), header.free_stack_top);
-    udp.udpReleaseTxBuffer(pending);
-    _ = shm.shmDrainLocalMagazine();
-    try testing.expectEqual(@as(u32, 63), header.free_stack_top);
+    for ([_]bool{ false, true }) |sleeping| {
+        // 另一 shard 始终睡眠，验证只有目标 shard 0 收到通知。
+        header.flags.store(sleep1 | (if (sleeping) sleep0 else 0), .seq_cst);
+        for (cases) |case| {
+            lane.read_index.store(0, .release);
+            lane.write_index.store(case.occupied, .release);
+            const before = wake0.load(.acquire);
+            defer {
+                // 仅归还本用例实际发布的槽位，模拟消费者完成。
+                const end = lane.write_index.load(.acquire);
+                var pos = case.occupied;
+                while (pos < end) : (pos += 1) {
+                    shm_ctx.releaseBuffer(sd.slotDescPtr(region, layout, lane_index, pos).buf_index);
+                }
+                _ = shm_ctx.drainLocalMagazine();
+            }
+            if (case.single) {
+                if (case.pushed == 0) {
+                    try testing.expectError(error.WouldBlock, udp.udpSendToIn(table, handle, dst.ip, dst.port, "x"));
+                } else {
+                    try testing.expectEqual(@as(usize, 1), try udp.udpSendToIn(table, handle, dst.ip, dst.port, "x"));
+                }
+            } else {
+                try testing.expectEqual(case.pushed, udp.udpSendBatchIn(table, handle, messages[0..case.count]));
+            }
+            try testing.expectEqual(case.occupied + case.pushed, lane.write_index.load(.acquire));
+            const expected_delta: u32 = if (sleeping and case.pushed > 0) 1 else 0;
+            try testing.expectEqual(before + expected_delta, wake0.load(.acquire));
+            try testing.expectEqual(@as(u32, 0), wake1.load(.acquire));
+        }
+    }
 }
 
 test "P1-3: udp.sampleHotLog emits first occurrence then every 1024th" {
@@ -299,72 +254,6 @@ test "udp: pending close blocks the old handle only for its port" {
     try std.testing.expectError(error.WouldBlock, udp.rejectPendingRebind(port, 0x1234));
     try udp.rejectPendingRebind(port, 0x1235);
     try udp.rejectPendingRebind(other_port, 0x1234);
-}
-
-test "udp: close wakes the shared TX fd for another sender thread" {
-    const testing = std.testing;
-    const handle: udp.UdpHandle = 0xf123456791;
-    const raw_fd = std.os.linux.eventfd(0, std.os.linux.EFD.NONBLOCK | std.os.linux.EFD.CLOEXEC);
-    try testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(raw_fd));
-    const eventfd: i32 = @intCast(raw_fd);
-    defer _ = std.os.linux.close(eventfd);
-    const saved_fd = ipc.default_ipc.app_tx_eventfd;
-    ipc.default_ipc.app_tx_eventfd = eventfd;
-    defer ipc.default_ipc.app_tx_eventfd = saved_fd;
-    runtime.lockControlMutex("testSharedUdpWake");
-    const saved_closed = udp.default_udp_table.recently_closed[44006];
-    runtime.default_runtime.control_mutex.unlock();
-    defer {
-        runtime.lockControlMutex("testSharedUdpWakeCleanup");
-        udp.default_udp_table.recently_closed[44006] = saved_closed;
-        runtime.default_runtime.control_mutex.unlock();
-    }
-
-    const sock = try udp.UdpSocket.create(handle, 44006);
-    udp.default_udp_table.mutex.lock();
-    udp.default_udp_table.sockets.put(handle, sock) catch |err| {
-        udp.default_udp_table.mutex.unlock();
-        udp.releaseSock(sock);
-        return err;
-    };
-    udp.default_udp_table.mutex.unlock();
-    var closed = false;
-    // 单测夹具没有 daemon；在恢复共享 fd 前先退役
-    // 已排队的关闭，即使后续断言失败。
-    defer if (closed) @import("close_queue.zig").flushPendingCloses();
-    defer if (!closed) {
-        udp.default_udp_table.mutex.lock();
-        _ = udp.default_udp_table.sockets.remove(handle);
-        udp.default_udp_table.mutex.unlock();
-        udp.releaseSock(sock);
-    };
-    const c = try conn.allocConn();
-    c.conn_id = handle;
-    conn.putConnCached(handle, c) catch |err| {
-        conn.releaseConn(c);
-        return err;
-    };
-    defer if (!closed) {
-        if (conn.removeConnCached(handle)) |left| conn.releaseConn(left);
-    };
-
-    const Sender = struct {
-        fn run(s: *udp.UdpSocket, fd: i32) void {
-            s.mutex.lock();
-            defer s.mutex.unlock();
-            transfer.notifyTxFd(fd);
-        }
-    };
-    const thread = try std.Thread.spawn(.{}, Sender.run, .{ sock, eventfd });
-    thread.join();
-    var count: u64 = 0;
-    const before = std.os.linux.read(eventfd, @ptrCast(&count), @sizeOf(u64));
-    try testing.expectEqual(std.os.linux.E.AGAIN, std.os.linux.errno(before));
-    try udp.udpClose(handle);
-    closed = true;
-    const after = std.os.linux.read(eventfd, @ptrCast(&count), @sizeOf(u64));
-    try testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(after));
-    try testing.expectEqual(@as(u64, 1), count);
 }
 
 test "udp: retained socket operations reject after close" {
@@ -475,15 +364,17 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     }
     try testing.expectEqual(@as(usize, 0), shm.localMagazineCount());
     header.* = std.mem.zeroes(shm.ShmPoolHeader);
+    header.shard_count = 4;
     header.buffer_count = 5;
     header.buffer_size = 8;
     header.udp_sub_ring_capacity = 4;
     header.udp_sub_ring_mask = 3;
+    var subrings = std.mem.zeroes([4]zabi.shm_pool.ShmUdpSubRing);
     var refs: [5]std.atomic.Value(u32) = undefined;
     for (&refs) |*ref| ref.* = .init(1);
     var free_stack: [5]u32 = undefined;
     var backing: [40]u8 = @splat(0);
-    var ring: [4 * zabi.shm_pool.MAX_SHM_SHARDS]zabi.shm_pool.ShmUdpDesc = undefined;
+    var ring: [4 * 4]zabi.shm_pool.ShmUdpDesc = undefined;
     for (0..4) |i| {
         ring[i] = std.mem.zeroes(zabi.shm_pool.ShmUdpDesc);
         ring[i].slot_id = @intCast(i + 1);
@@ -492,9 +383,11 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
         ring[i].data_len = 1;
         backing[(i + 1) * 8] = @intCast('a' + i);
     }
-    header.udp_rx_sub_rings[0].write_index.store(4, .release);
+    subrings[0].write_index.store(4, .release);
     shm.default_context = .{
         .pool_header = header,
+        .udp_rx_sub_rings = &subrings,
+        .shard_count = 4,
         .udp_rx_ring = &ring,
         .buffers = &backing,
         .ref_counts = &refs,
@@ -540,22 +433,22 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     corrupt.dst_port = 41001;
     corrupt.data_offset = 7;
     corrupt.data_len = 2;
-    const read_before = header.udp_rx_sub_rings[0].read_index.load(.acquire);
+    const read_before = subrings[0].read_index.load(.acquire);
     ring[read_before & 3] = corrupt;
-    header.udp_rx_sub_rings[0].write_index.store(read_before + 1, .release);
+    subrings[0].write_index.store(read_before + 1, .release);
     try testing.expectError(error.InvalidUdpDescriptor, udp.udpRecv(first_handle, &output));
     try testing.expectError(error.InvalidUdpDescriptor, udp.recvZc(first_handle));
     try testing.expectError(error.InvalidUdpDescriptor, udp.recvUdpZc(first_handle));
     try testing.expectError(error.InvalidUdpDescriptor, shm.poolUdpRxClearPort(41001));
     var views: [1]@import("../../traits/socket.zig").UdpDatagramView = undefined;
     try testing.expectEqual(@as(usize, 0), udp.recvUdpBatchZc(first_handle, &views));
-    try testing.expectEqual(read_before, header.udp_rx_sub_rings[0].read_index.load(.acquire));
+    try testing.expectEqual(read_before, subrings[0].read_index.load(.acquire));
     try testing.expectEqual(@as(u32, 1), refs[corrupt_slot].load(.acquire));
     ring[read_before & 3].slot_id = 0;
     try testing.expectError(error.InvalidUdpDescriptor, udp.udpRecv(first_handle, &output));
     ring[read_before & 3].slot_id = header.buffer_count;
     try testing.expectError(error.InvalidUdpDescriptor, udp.udpRecv(first_handle, &output));
-    try testing.expectEqual(read_before, header.udp_rx_sub_rings[0].read_index.load(.acquire));
+    try testing.expectEqual(read_before, subrings[0].read_index.load(.acquire));
     ring[read_before & 3].slot_id = corrupt_slot;
     ring[read_before & 3].data_offset = 0;
     ring[read_before & 3].data_len = 1;
@@ -566,7 +459,7 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     // 批次返回其有效前缀，不消费损坏后缀。
     const prefix_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
     const suffix_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
-    const batch_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
+    const batch_read = subrings[0].read_index.load(.acquire);
     var item = std.mem.zeroes(zabi.shm_pool.ShmUdpDesc);
     item.dst_port = 41001;
     item.slot_id = prefix_slot;
@@ -576,10 +469,10 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     item.data_offset = 7;
     item.data_len = 2;
     ring[(batch_read + 1) & 3] = item;
-    header.udp_rx_sub_rings[0].write_index.store(batch_read + 2, .release);
+    subrings[0].write_index.store(batch_read + 2, .release);
     var pair: [2]@import("../../traits/socket.zig").UdpDatagramView = undefined;
     try testing.expectEqual(@as(usize, 1), udp.recvUdpBatchZc(first_handle, &pair));
-    try testing.expectEqual(batch_read + 1, header.udp_rx_sub_rings[0].read_index.load(.acquire));
+    try testing.expectEqual(batch_read + 1, subrings[0].read_index.load(.acquire));
     try testing.expectError(error.InvalidUdpDescriptor, udp.udpRecv(first_handle, &output));
     transfer.releaseZcBuffer(pair[0].lease_handle.?);
     ring[(batch_read + 1) & 3].data_offset = 0;
@@ -590,13 +483,13 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
 
     // 可拷贝的零拷贝视图不得两次归还同一池槽位。
     const leased_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
-    const lease_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
+    const lease_read = subrings[0].read_index.load(.acquire);
     var lease_desc = std.mem.zeroes(zabi.shm_pool.ShmUdpDesc);
     lease_desc.slot_id = leased_slot;
     lease_desc.dst_port = 41001;
     lease_desc.data_len = 1;
     ring[lease_read & 3] = lease_desc;
-    header.udp_rx_sub_rings[0].write_index.store(lease_read + 1, .release);
+    subrings[0].write_index.store(lease_read + 1, .release);
     const duplicate = try udp.recvUdpZc(first_handle);
     _ = shm.shmDrainLocalMagazine();
     transfer.releaseZcBuffer(duplicate.lease_handle.?);
@@ -610,18 +503,18 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     const reused_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
     shm.g_magazine_batch_refill = saved_refill;
     try testing.expectEqual(leased_slot, reused_slot);
-    const reused_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
+    const reused_read = subrings[0].read_index.load(.acquire);
     ring[reused_read & 3] = lease_desc;
-    header.udp_rx_sub_rings[0].write_index.store(reused_read + 1, .release);
+    subrings[0].write_index.store(reused_read + 1, .release);
     const current = try udp.recvUdpZc(first_handle);
     // 槽位被租用时，重复描述符不能被消费。
-    const busy_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
+    const busy_read = subrings[0].read_index.load(.acquire);
     ring[busy_read & 3] = lease_desc;
-    header.udp_rx_sub_rings[0].write_index.store(busy_read + 1, .release);
+    subrings[0].write_index.store(busy_read + 1, .release);
     try testing.expectError(error.UdpLeaseBusy, udp.recvUdpZc(first_handle));
     try testing.expectError(error.UdpLeaseBusy, udp.udpRecv(first_handle, &output));
     try testing.expectError(error.UdpLeaseBusy, shm.poolUdpRxClearPort(41001));
-    try testing.expectEqual(busy_read, header.udp_rx_sub_rings[0].read_index.load(.acquire));
+    try testing.expectEqual(busy_read, subrings[0].read_index.load(.acquire));
     const before_stale_release = shm.localMagazineCount();
     transfer.releaseZcBuffer(duplicate.lease_handle.?);
     try testing.expectEqual(before_stale_release, shm.localMagazineCount());
@@ -629,10 +522,10 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     try testing.expectError(error.UdpLeaseBusy, udp.recvUdpZc(first_handle));
     try testing.expectError(error.UdpLeaseBusy, udp.udpRecv(first_handle, &output));
     try testing.expectError(error.UdpLeaseBusy, shm.poolUdpRxClearPort(41001));
-    try testing.expectEqual(busy_read, header.udp_rx_sub_rings[0].read_index.load(.acquire));
+    try testing.expectEqual(busy_read, subrings[0].read_index.load(.acquire));
     try testing.expectEqual(before_stale_release, shm.localMagazineCount());
     // 测试夹具可证明重复项是合成的并恢复它。
-    header.udp_rx_sub_rings[0].read_index.store(busy_read + 1, .release);
+    subrings[0].read_index.store(busy_read + 1, .release);
     @import("udp_lease.zig").testOnlyUnquarantine(reused_slot);
     shm.shmReleaseBuffer(reused_slot);
     _ = shm.shmDrainLocalMagazine();
@@ -641,17 +534,17 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     // 拷贝/清理预留在归还前也会阻止零拷贝认领。
     const reserved_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
     lease_desc.slot_id = reserved_slot;
-    const reserved_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
+    const reserved_read = subrings[0].read_index.load(.acquire);
     ring[reserved_read & 3] = lease_desc;
-    header.udp_rx_sub_rings[0].write_index.store(reserved_read + 1, .release);
+    subrings[0].write_index.store(reserved_read + 1, .release);
     try @import("udp_lease.zig").reserve(reserved_slot);
     try testing.expectError(error.UdpLeaseBusy, udp.recvUdpZc(first_handle));
     try testing.expectEqual(@as(usize, 0), udp.recvUdpBatchZc(first_handle, &pair));
     try testing.expectError(error.UdpLeaseBusy, shm.poolUdpRxClearPort(41001));
-    try testing.expectEqual(reserved_read, header.udp_rx_sub_rings[0].read_index.load(.acquire));
+    try testing.expectEqual(reserved_read, subrings[0].read_index.load(.acquire));
     try testing.expectError(error.UdpLeaseBusy, @import("udp_lease.zig").releaseReserved(reserved_slot));
     try testing.expectError(error.UdpLeaseBusy, udp.recvUdpZc(first_handle));
-    header.udp_rx_sub_rings[0].read_index.store(reserved_read + 1, .release);
+    subrings[0].read_index.store(reserved_read + 1, .release);
     @import("udp_lease.zig").testOnlyUnquarantine(reserved_slot);
     shm.shmReleaseBuffer(reserved_slot);
     _ = shm.shmDrainLocalMagazine();
@@ -660,9 +553,9 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     // 两个并发释放中恰好只有一个将槽位归还到池。
     const concurrent_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
     lease_desc.slot_id = concurrent_slot;
-    const concurrent_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
+    const concurrent_read = subrings[0].read_index.load(.acquire);
     ring[concurrent_read & 3] = lease_desc;
-    header.udp_rx_sub_rings[0].write_index.store(concurrent_read + 1, .release);
+    subrings[0].write_index.store(concurrent_read + 1, .release);
     const concurrent = try udp.recvUdpZc(first_handle);
     _ = shm.shmDrainLocalMagazine();
     const Release = struct {
@@ -684,157 +577,22 @@ test "udp: socket receives isolate interleaved ports and transfer leases exactly
     defer shm.g_magazine_batch_refill = saved_refill;
     const old_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
     lease_desc.slot_id = old_slot;
-    const old_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
+    const old_read = subrings[0].read_index.load(.acquire);
     ring[old_read & 3] = lease_desc;
-    header.udp_rx_sub_rings[0].write_index.store(old_read + 1, .release);
+    subrings[0].write_index.store(old_read + 1, .release);
     const old_view = try udp.recvUdpZc(first_handle);
     transfer.releaseZcBuffer(old_view.lease_handle.?);
     const live_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(old_slot, live_slot);
-    const late_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
+    const late_read = subrings[0].read_index.load(.acquire);
     ring[late_read & 3] = lease_desc;
-    header.udp_rx_sub_rings[0].write_index.store(late_read + 1, .release);
+    subrings[0].write_index.store(late_read + 1, .release);
     const stale_view = try udp.recvUdpZc(first_handle);
     transfer.releaseZcBuffer(stale_view.lease_handle.?);
     const alias_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(live_slot, alias_slot);
     // 两个模拟所有者别名同一槽位：只归还一次。
     shm.shmReleaseBuffer(alias_slot);
-    _ = shm.shmDrainLocalMagazine();
-    try testing.expectEqual(@as(u32, 4), header.free_stack_top);
-}
-
-test "udp ownership: generation protection prevents stale descriptor from aliasing reused slot" {
-    if (comptime @bitSizeOf(usize) < 64) return;
-    const testing = std.testing;
-
-    const mapping_bytes = try zabi.udp_ownership.Table.requiredBytes(8);
-    const mmap_mem = try std.posix.mmap(null, std.heap.page_size_min, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
-    defer std.posix.munmap(mmap_mem);
-    const region = mmap_mem[0..mapping_bytes];
-    const incarnation = [_]u8{0x55} ** 16;
-    const ownership_table = try zabi.udp_ownership.Table.initialize(region, 8, incarnation);
-
-    const old_table = shm.default_context.udp_ownership_table;
-    defer shm.setUdpOwnershipTable(old_table);
-    shm.setUdpOwnershipTable(ownership_table);
-
-    const first_handle: udp.UdpHandle = 99881;
-    const first = try udp.UdpSocket.create(first_handle, 41005);
-    udp.default_udp_table.mutex.lock();
-    try udp.default_udp_table.sockets.put(first_handle, first);
-    udp.default_udp_table.mutex.unlock();
-    defer {
-        udp.default_udp_table.mutex.lock();
-        _ = udp.default_udp_table.sockets.remove(first_handle);
-        udp.default_udp_table.cache[udp.udpCacheIdx(first_handle)].handle.store(0, .release);
-        udp.default_udp_table.cache[udp.udpCacheIdx(first_handle)].sock.store(0, .monotonic);
-        udp.releaseSock(first);
-        udp.default_udp_table.mutex.unlock();
-    }
-
-    const header = try testing.allocator.create(shm.ShmPoolHeader);
-    defer testing.allocator.destroy(header);
-    const saved = shm.default_context;
-    const old_worker = shm.tl_worker_id;
-    defer {
-        _ = shm.shmDrainLocalMagazine();
-        shm.default_context = saved;
-        shm.tl_worker_id = old_worker;
-    }
-
-    header.* = std.mem.zeroes(shm.ShmPoolHeader);
-    header.buffer_count = 8;
-    header.buffer_size = 8;
-    header.udp_sub_ring_capacity = 4;
-    header.udp_sub_ring_mask = 3;
-    var refs: [8]std.atomic.Value(u32) = undefined;
-    for (&refs) |*ref| ref.* = .init(1);
-    var free_stack: [8]u32 = undefined;
-    var backing: [64]u8 = @splat(0);
-    var ring: [4 * zabi.shm_pool.MAX_SHM_SHARDS]zabi.shm_pool.ShmUdpDesc = undefined;
-    for (0..4) |i| {
-        ring[i] = std.mem.zeroes(zabi.shm_pool.ShmUdpDesc);
-    }
-
-    shm.default_context = .{
-        .pool_header = header,
-        .udp_rx_ring = &ring,
-        .buffers = &backing,
-        .ref_counts = &refs,
-        .free_stack = &free_stack,
-        .buffer_size = 8,
-        .buffer_count = 8,
-        .udp_ownership_table = ownership_table,
-    };
-    shm.tl_worker_id = 0;
-    for (1..5) |i| shm.shmReleaseBuffer(@intCast(i));
-    _ = shm.shmDrainLocalMagazine();
-    try testing.expectEqual(@as(u32, 4), header.free_stack_top);
-
-    // 1. 分配槽位并模拟 daemon 以代际 1 发布它
-    const old_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
-    const cell1 = try ownership_table.cell(old_slot);
-    const gen1 = try cell1.begin();
-    try cell1.publish(gen1);
-
-    var lease_desc = std.mem.zeroes(zabi.shm_pool.ShmUdpDesc);
-    lease_desc.slot_id = old_slot;
-    lease_desc.dst_port = 41005;
-    lease_desc.data_len = 1;
-    try zabi.udp_ownership.setDescriptorGeneration(&lease_desc, gen1);
-
-    const old_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
-    ring[old_read & 3] = lease_desc;
-    header.udp_rx_sub_rings[0].write_index.store(old_read + 1, .release);
-
-    // 进程内冲突发生在 sidecar 认领之后、而描述符
-    // 仍受环 drain 锁保护时。接收与端口清理
-    // 在失败时都必须让该描述符留在队列中。
-    shm.setUdpOwnershipTable(null);
-    _ = try udp_lease.claim(old_slot);
-    shm.setUdpOwnershipTable(ownership_table);
-    try testing.expectError(error.UdpLeaseBusy, udp.recvUdpZc(first_handle));
-    try testing.expectEqual(old_read, header.udp_rx_sub_rings[0].read_index.load(.acquire));
-    try testing.expect(!header.udp_rx_sub_rings[0].drain_lock.load(.acquire));
-    try cell1.claim(gen1);
-    try cell1.unclaim(gen1);
-    udp_lease.testOnlyReset(old_slot);
-    shm.setUdpOwnershipTable(null);
-    _ = try udp_lease.claim(old_slot);
-    shm.setUdpOwnershipTable(ownership_table);
-    try testing.expectError(error.UdpLeaseBusy, shm.poolUdpRxClearPort(41005));
-    try testing.expectEqual(old_read, header.udp_rx_sub_rings[0].read_index.load(.acquire));
-    try testing.expect(!header.udp_rx_sub_rings[0].drain_lock.load(.acquire));
-    try cell1.claim(gen1);
-    try cell1.unclaim(gen1);
-    udp_lease.testOnlyReset(old_slot);
-
-    // 2. 客户端接收并认领代际 1，然后释放它
-    const old_view = try udp.recvUdpZc(first_handle);
-    transfer.releaseZcBuffer(old_view.lease_handle.?);
-    _ = shm.shmDrainLocalMagazine();
-
-    // 3. 槽位被活动所有者重新分配；daemon 开始代际 2
-    const live_slot = shm.shmAllocBuffer() orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(old_slot, live_slot);
-    const gen2 = try cell1.begin();
-    try cell1.publish(gen2);
-
-    // 4. 过期描述符携带代际 1（旧代际）到达
-    const late_read = header.udp_rx_sub_rings[0].read_index.load(.acquire);
-    ring[late_read & 3] = lease_desc; // still has gen1!
-    header.udp_rx_sub_rings[0].write_index.store(late_read + 1, .release);
-
-    // 5. 接收过期描述符失败，因为代际 1 无法在代际 2 中认领 cell
-    try testing.expectError(error.UdpLeaseBusy, udp.recvUdpZc(first_handle));
-    try testing.expectEqual(late_read, header.udp_rx_sub_rings[0].read_index.load(.acquire));
-
-    // 活动槽位仍由活动所有者独占——无二次释放、无别名！
-    // 现在模拟活动所有者发布并消费代际 2
-    try zabi.udp_ownership.setDescriptorGeneration(&ring[late_read & 3], gen2);
-    const live_view = try udp.recvUdpZc(first_handle);
-    transfer.releaseZcBuffer(live_view.lease_handle.?);
     _ = shm.shmDrainLocalMagazine();
     try testing.expectEqual(@as(u32, 4), header.free_stack_top);
 }

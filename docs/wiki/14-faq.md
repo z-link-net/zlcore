@@ -37,7 +37,7 @@ cd /tmp/ngtcp2 && ./autogen.sh && ./configure --enable-lib-only && make -j$(npro
 | `initRuntime` | `void`（恒成功） | `!void`（需连接 daemon） |
 | 零拷贝接收 | threadlocal 缓冲 | SHM 借出 chunk，**必须** `releaseZcBuffer` |
 | 单条 send 上限 | 内核 socket buffer | SHM 单 buffer（默认 2048B） |
-| `peerAddr` | 返回真实 IPv4 | 一期恒 `null` |
+| `peerAddr` | 返回真实 IPv4/IPv6 | IPv4/IPv6 经 daemon peer passthrough v2 返回；旧 daemon 为 `null` |
 
 两者均通过 `isSocketApi` 编译期 23 项契约断言，调用方代码**完全相同**。
 

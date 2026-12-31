@@ -397,7 +397,7 @@ pub fn accept(listener_id: u64) !u64 {
 
     // 尽力而为关闭 Nagle：posix 路径与用户态栈的时延口径保持一致（keep-alive
     // 小响应场景避免 40ms 级停顿）；失败仅计入 sockopt 吞错计数，不阻塞 accept。
-    std.posix.setsockopt(conn_fd, std.os.linux.SOL.SOCKET, std.os.linux.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch {
+    std.posix.setsockopt(conn_fd, std.os.linux.IPPROTO.TCP, std.os.linux.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch {
         swallowed.note(.sockopt);
     };
 
@@ -413,17 +413,35 @@ pub fn accept(listener_id: u64) !u64 {
     return HandleCodec.encodePosixFd(conn_fd);
 }
 
-/// WAF：返回 TCP 连接对端 IPv4。仅 AF_INET 有效；IPv6/未知/非 fd → null。
+/// WAF：返回 TCP 连接对端 IPv4/IPv6。AF_INET 填 ip4；AF_INET6 中 IPv4-mapped
+/// 归一为 IPv4，原生 IPv6 填 ip6 并标记 family=AF_INET6。未知/非 fd → null。
 /// 每连接至多在 accept 后调用一次（非数据面热路径）：惰性 getpeername，无缓存/无生命周期负担。
 pub fn peerAddr(conn_id: u64) ?socket_traits.PeerAddr {
     const fd: std.posix.socket_t = HandleCodec.decodePosixFd(conn_id) orelse return null;
-    var sa: std.posix.sockaddr = undefined;
-    var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr);
-    std.posix.getpeername(fd, &sa, &len) catch return null;
-    if (sa.family != std.posix.AF.INET) return null; // 一期仅 IPv4
-    // sockaddr(family u16 + data[14]=16B) 与 sockaddr.in(16B) 位布局一致
-    const in: std.posix.sockaddr.in = @bitCast(sa);
-    return .{ .ip4 = in.addr, .port = in.port, .family = sa.family, .generation = 0 };
+    // 监听 socket 为 IPv6 双栈（IPV6_V6ONLY=0），IPv4 客户端以 ::ffff:a.b.c.d 形式出现；
+    // 必须用 storage 尺寸接收地址，否则 IPv6 sockaddr 会被截断。
+    var raw: [@sizeOf(std.posix.sockaddr.storage)]u8 align(@alignOf(std.posix.sockaddr.storage)) = undefined;
+    var len: std.posix.socklen_t = @intCast(raw.len);
+    std.posix.getpeername(fd, @ptrCast(&raw), &len) catch return null;
+    const family = std.mem.readInt(u16, raw[0..2], @import("builtin").cpu.arch.endian());
+    if (family == std.posix.AF.INET) {
+        var in: std.posix.sockaddr.in = undefined;
+        @memcpy(std.mem.asBytes(&in), raw[0..@sizeOf(std.posix.sockaddr.in)]);
+        return .{ .ip4 = in.addr, .port = in.port, .family = family, .generation = 0 };
+    }
+    if (family == std.posix.AF.INET6) {
+        var in6: std.posix.sockaddr.in6 = undefined;
+        @memcpy(std.mem.asBytes(&in6), raw[0..@sizeOf(std.posix.sockaddr.in6)]);
+        // IPv4-mapped（::ffff:a.b.c.d）归一为 IPv4；原生 IPv6 保留 16 字节地址。
+        const is_mapped = std.mem.allEqual(u8, in6.addr[0..10], 0) and in6.addr[10] == 0xff and in6.addr[11] == 0xff;
+        if (is_mapped) {
+            const ip_bytes: [4]u8 = in6.addr[12..16].*;
+            const ip4 = std.mem.readInt(u32, &ip_bytes, @import("builtin").cpu.arch.endian());
+            return .{ .ip4 = ip4, .port = in6.port, .family = std.posix.AF.INET, .generation = 0 };
+        }
+        return .{ .ip6 = in6.addr, .port = in6.port, .family = std.posix.AF.INET6, .generation = 0 };
+    }
+    return null;
 }
 
 pub fn acceptOn(listener_id: u64, worker_id: u16) !u64 {
@@ -812,6 +830,42 @@ const AsyncConnectSlot = struct {
 threadlocal var tl_async_conns: [1024]AsyncConnectSlot = undefined;
 threadlocal var tl_async_count: usize = 0;
 
+const WaitOnZeroPolicy = struct {
+    enabled: bool = true,
+    only_on_ready: bool = true,
+};
+threadlocal var tl_wait_on_zero_policy: ?WaitOnZeroPolicy = null;
+
+fn parseEnvBool(raw: []const u8, fallback: bool) bool {
+    if (std.ascii.eqlIgnoreCase(raw, "1") or std.ascii.eqlIgnoreCase(raw, "true") or std.ascii.eqlIgnoreCase(raw, "yes")) return true;
+    if (std.ascii.eqlIgnoreCase(raw, "0") or std.ascii.eqlIgnoreCase(raw, "false") or std.ascii.eqlIgnoreCase(raw, "no")) return false;
+    return fallback;
+}
+
+fn waitOnZeroPolicy() WaitOnZeroPolicy {
+    if (tl_wait_on_zero_policy) |policy| return policy;
+    const policy = WaitOnZeroPolicy{
+        .enabled = if (std.c.getenv("ZLSTACK_POSIX_WAIT_ON_ZERO")) |raw|
+            parseEnvBool(std.mem.span(raw), true)
+        else
+            true,
+        .only_on_ready = if (std.c.getenv("ZLSTACK_POSIX_WAIT_ON_ZERO_ONLY_READY")) |raw|
+            parseEnvBool(std.mem.span(raw), true)
+        else
+            true,
+    };
+    tl_wait_on_zero_policy = policy;
+    return policy;
+}
+
+/// 是否允许 zlcore poll 在没有嵌套 POSIX readiness 事件时调用零超时 epoll。
+/// 默认只在外层 worker epoll 返回 EPOLL_POSIX_TAG 后调用，避免每轮重复 epoll_wait(0)。
+pub fn shouldWaitOnZero(saw_posix_ready: bool) bool {
+    const policy = waitOnZeroPolicy();
+    if (!policy.enabled) return false;
+    return !policy.only_on_ready or saw_posix_ready;
+}
+
 /// 完成判定并收敛一个 pending 外联：cancelled 优先（回收孤儿 fd）；用
 /// poll(POLLOUT, timeout=0) 非阻塞探测就绪——**未就绪直接返回、不写 done**。
 /// 关键：EINPROGRESS 期间 SO_ERROR 恒为 0，若据此即判"已连接"，会在真实 RTT
@@ -1015,11 +1069,13 @@ pub fn reapOn(worker_id: u16) ?SocketEvent {
     }
 
     const typ: zabi.EventType = blk: {
-        if (ev.events & std.os.linux.EPOLL.ERR != 0 or ev.events & std.os.linux.EPOLL.HUP != 0) {
-            break :blk .err;
-        }
+        // 可读优先于 HUP/ERR：AF_UNIX 对端发送数据后立即关闭时内核会同时置
+        // EPOLLIN|EPOLLHUP，若先判 HUP 会丢弃已到达缓冲区的响应（随后再按 EOF 收敛）。
         if (ev.events & std.os.linux.EPOLL.IN != 0) {
             break :blk .recv_ready;
+        }
+        if (ev.events & std.os.linux.EPOLL.ERR != 0 or ev.events & std.os.linux.EPOLL.HUP != 0) {
+            break :blk .err;
         }
         if (ev.events & std.os.linux.EPOLL.RDHUP != 0) {
             break :blk .closed;
@@ -1060,8 +1116,13 @@ pub inline fn maxSendPayload() usize {
     return std.math.maxInt(usize);
 }
 
-// 批量发送多个请求（io_uring 跨 fd 合批；不可用时回退逐 fd）
-pub const sendBatchMulti = @import("send_batch.zig").sendBatchMulti;
+const send_batch = @import("send_batch.zig");
+
+/// 批量发送多个请求（io_uring 跨 fd 合批；不可用时回退逐 fd）。
+/// 薄转发而非重导出：保持 SocketApi 契约要求的 sendBatchMulti 声明。
+pub fn sendBatchMulti(reqs: []const SendRequest) !usize {
+    return send_batch.sendBatchMulti(reqs);
+}
 
 /// 明文 TCP 零拷贝发送文件体：从已验证的 file_fd 直接 sendfile 到连接 fd。
 pub fn sendFile(conn_id: u64, file_fd: i32, offset: *u64, count: usize) !usize {
@@ -1344,6 +1405,111 @@ pub fn recvUdpZc(handle: UdpHandle) !socket_traits.UdpDatagramView {
         .lease_handle = null,
         .gso_size = res.gso_size,
     };
+}
+
+// 内核 UDP 批量接收（recvmmsg + UDP_GRO cmsg）。
+// 批量视图各自指向线程本地池内的独立 64KiB 缓冲，生命周期到下一次
+// recvUdpBatchZc 调用为止（与 recvUdpZc 的线程本地缓冲契约一致）。
+// 单批上限 32：把每包一次 recvmsg 摊薄为 1/32 次 syscall，同时控制每线程
+// 池内存为 2MiB（8 worker ≈ 16MiB）。
+const UDP_BATCH_CAP = 32;
+const UDP_BATCH_BUF_SIZE = 65536;
+const UDP_GRO_OPT: i32 = 104;
+const IPPROTO_UDP_OPT: i32 = 17;
+
+const UdpBatchPool = struct {
+    const State = struct {
+        bufs: [UDP_BATCH_CAP][]u8 = undefined,
+        ready: bool = false,
+    };
+    threadlocal var state: State = .{};
+};
+
+fn ensureUdpBatchPool() bool {
+    if (UdpBatchPool.state.ready) return true;
+    var filled: usize = 0;
+    while (filled < UDP_BATCH_CAP) : (filled += 1) {
+        UdpBatchPool.state.bufs[filled] = std.heap.page_allocator.alloc(u8, UDP_BATCH_BUF_SIZE) catch {
+            for (0..filled) |i| std.heap.page_allocator.free(UdpBatchPool.state.bufs[i]);
+            return false;
+        };
+    }
+    UdpBatchPool.state.ready = true;
+    return true;
+}
+
+pub fn recvUdpBatchZc(handle: UdpHandle, out: []socket_traits.UdpDatagramView) usize {
+    if (out.len == 0) return 0;
+    const fd = HandleCodec.decodePosixFd(handle) orelse return 0;
+    if (!ensureUdpBatchPool()) return 0;
+    const cap = @min(out.len, UDP_BATCH_CAP);
+
+    var mmsgs: [UDP_BATCH_CAP]std.os.linux.mmsghdr = undefined;
+    var iovecs: [UDP_BATCH_CAP]std.posix.iovec = undefined;
+    var sa_storage: [UDP_BATCH_CAP]std.posix.sockaddr.storage = undefined;
+    var control: [UDP_BATCH_CAP][64]u8 align(8) = undefined;
+
+    for (0..cap) |i| {
+        const buf = UdpBatchPool.state.bufs[i];
+        iovecs[i] = .{ .base = buf.ptr, .len = buf.len };
+        control[i] = [_]u8{0} ** 64;
+        mmsgs[i] = .{
+            .hdr = .{
+                .name = @ptrCast(&sa_storage[i]),
+                .namelen = @sizeOf(std.posix.sockaddr.storage),
+                .iov = @ptrCast(&iovecs[i]),
+                .iovlen = 1,
+                .control = @ptrCast(&control[i]),
+                .controllen = control[i].len,
+                .flags = 0,
+            },
+            .len = 0,
+        };
+    }
+
+    // socket 以 SOCK_NONBLOCK 打开：批量取走当前队列中已就绪的数据报，
+    // 空队列返回 EAGAIN，按“本轮收完”返回 0。
+    const rc = std.os.linux.recvmmsg(fd, &mmsgs, @intCast(cap), 0, null);
+    if (std.os.linux.errno(rc) != .SUCCESS) return 0;
+    const received: usize = @intCast(rc);
+    if (received == 0) return 0;
+
+    var produced: usize = 0;
+    for (0..received) |i| {
+        const clipped = @min(@as(usize, mmsgs[i].len), @as(usize, UDP_BATCH_BUF_SIZE));
+        var gso_size: u16 = 0;
+        if (mmsgs[i].hdr.controllen >= @sizeOf(std.os.linux.cmsghdr) + @sizeOf(u16)) {
+            const c: *const std.os.linux.cmsghdr = @ptrCast(@alignCast(&control[i][0]));
+            if (c.level == IPPROTO_UDP_OPT and c.type == UDP_GRO_OPT and c.len >= @sizeOf(std.os.linux.cmsghdr) + @sizeOf(u16)) {
+                const seg: *const u16 = @ptrCast(@alignCast(@as([*]const u8, @ptrCast(c)) + @sizeOf(std.os.linux.cmsghdr)));
+                gso_size = seg.*;
+            }
+        }
+        const data = UdpBatchPool.state.bufs[i][0..clipped];
+        if (sa_storage[i].family == std.posix.AF.INET6) {
+            const from_in6: *const std.posix.sockaddr.in6 = @ptrCast(@alignCast(&sa_storage[i]));
+            const is_v4_mapped = std.mem.eql(u8, from_in6.addr[0..12], &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff });
+            const ip: u32 = if (is_v4_mapped) std.mem.readInt(u32, from_in6.addr[12..16], .native) else 0;
+            out[produced] = .{
+                .data = data,
+                .remote_ip = ip,
+                .remote_port = std.mem.bigToNative(u16, from_in6.port),
+                .local_port = 0,
+                .gso_size = gso_size,
+            };
+        } else {
+            const from_in: *const std.posix.sockaddr.in = @ptrCast(@alignCast(&sa_storage[i]));
+            out[produced] = .{
+                .data = data,
+                .remote_ip = from_in.addr,
+                .remote_port = std.mem.bigToNative(u16, from_in.port),
+                .local_port = 0,
+                .gso_size = gso_size,
+            };
+        }
+        produced += 1;
+    }
+    return produced;
 }
 
 pub fn releaseZcBuffer(zc_handle: *anyopaque) void {

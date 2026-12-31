@@ -14,7 +14,10 @@ const INNER_BUF_SIZE: usize = MAX_RECORD_PAYLOAD + 1;
 
 /// 线程局部复用缓冲区，避免每次加解密调用在栈上分配 ~16KB（P2-7）。
 /// 加解密路径均为单线程调用（每连接一个 worker），threadlocal 无竞争。
-threadlocal var tls_inner_buf: [INNER_BUF_SIZE]u8 = undefined;
+const TlsThreadCache = struct {
+    threadlocal var inner_buf: [INNER_BUF_SIZE]u8 = undefined;
+    threadlocal var aes_gcm: AesGcmKeyCtx = .{};
+};
 
 /// TLS 1.3 密码套件
 pub const CipherSuite = enum(u16) {
@@ -26,6 +29,104 @@ pub const CipherSuite = enum(u16) {
     // 后量子混合套件 (X25519 + ML-KEM-768)
     mlkem768_x25519_sha256 = 0xCCA8,
 };
+
+/// 线程局部 AES-GCM 上下文缓存：缓存已扩展的 AES key schedule 与 GHASH 子密钥 H，
+/// 连续多个 TLS 记录/包复用同一密钥时避免每条记录重新执行 AES key expansion。
+/// 按密钥内容校验，连接/密钥切换时自动重建，不会跨密钥误用。
+const AesGcmKeyCtx = struct {
+    const Aes128 = crypto.core.aes.Aes128;
+    const Aes256 = crypto.core.aes.Aes256;
+    const Aes128Enc = crypto.core.aes.AesEncryptCtx(Aes128);
+    const Aes256Enc = crypto.core.aes.AesEncryptCtx(Aes256);
+    const Ghash = crypto.onetimeauth.Ghash;
+    const modes = crypto.core.modes;
+    const zeros = [_]u8{0} ** 16;
+
+    valid: bool = false,
+    key: [32]u8 = [_]u8{0} ** 32,
+    key_len: usize = 0,
+    aes128: Aes128Enc = undefined,
+    aes256: Aes256Enc = undefined,
+    h: [16]u8 = undefined,
+    ghash: Ghash = undefined,
+
+    fn prepare(self: *AesGcmKeyCtx, is_128: bool, key: []const u8) void {
+        const klen: usize = if (is_128) 16 else 32;
+        if (self.valid and self.key_len == klen and std.mem.eql(u8, self.key[0..klen], key[0..klen])) return;
+        @memcpy(self.key[0..klen], key[0..klen]);
+        self.key_len = klen;
+        if (is_128) {
+            self.aes128 = Aes128Enc.init(key[0..16].*);
+            self.aes128.encrypt(&self.h, &zeros);
+        } else {
+            self.aes256 = Aes256Enc.init(key[0..32].*);
+            self.aes256.encrypt(&self.h, &zeros);
+        }
+        self.ghash = Ghash.initForBlockCount(&self.h, 128);
+        self.valid = true;
+    }
+
+    fn encrypt(self: *const AesGcmKeyCtx, is_128: bool, c: []u8, tag: *[16]u8, m: []const u8, ad: []const u8, npub: [12]u8) void {
+        var t: [16]u8 = undefined;
+        var j: [16]u8 = undefined;
+        j[0..12].* = npub;
+        std.mem.writeInt(u32, j[12..][0..4], 1, .big);
+        if (is_128) {
+            self.aes128.encrypt(&t, &j);
+        } else {
+            self.aes256.encrypt(&t, &j);
+        }
+        var mac = self.ghash;
+        mac.update(ad);
+        mac.pad();
+        std.mem.writeInt(u32, j[12..][0..4], 2, .big);
+        if (is_128) {
+            modes.ctr(Aes128Enc, self.aes128, c, m, j, .big);
+        } else {
+            modes.ctr(Aes256Enc, self.aes256, c, m, j, .big);
+        }
+        mac.update(c[0..m.len]);
+        mac.pad();
+        var final_block = self.h;
+        std.mem.writeInt(u64, final_block[0..8], @as(u64, ad.len) * 8, .big);
+        std.mem.writeInt(u64, final_block[8..16], @as(u64, m.len) * 8, .big);
+        mac.update(&final_block);
+        mac.final(tag);
+        for (t, 0..) |x, i| tag[i] ^= x;
+    }
+
+    fn decrypt(self: *const AesGcmKeyCtx, is_128: bool, m: []u8, c: []const u8, tag: [16]u8, ad: []const u8, npub: [12]u8) !void {
+        var t: [16]u8 = undefined;
+        var j: [16]u8 = undefined;
+        j[0..12].* = npub;
+        std.mem.writeInt(u32, j[12..][0..4], 1, .big);
+        if (is_128) {
+            self.aes128.encrypt(&t, &j);
+        } else {
+            self.aes256.encrypt(&t, &j);
+        }
+        var mac = self.ghash;
+        mac.update(ad);
+        mac.pad();
+        mac.update(c[0..m.len]);
+        mac.pad();
+        var final_block = self.h;
+        std.mem.writeInt(u64, final_block[0..8], @as(u64, ad.len) * 8, .big);
+        std.mem.writeInt(u64, final_block[8..16], @as(u64, m.len) * 8, .big);
+        mac.update(&final_block);
+        var computed_tag: [16]u8 = undefined;
+        mac.final(&computed_tag);
+        for (t, 0..) |x, i| computed_tag[i] ^= x;
+        if (!crypto.timing_safe.eql([16]u8, computed_tag, tag)) return error.AuthenticationFailed;
+        std.mem.writeInt(u32, j[12..][0..4], 2, .big);
+        if (is_128) {
+            modes.ctr(Aes128Enc, self.aes128, m, c, j, .big);
+        } else {
+            modes.ctr(Aes256Enc, self.aes256, m, c, j, .big);
+        }
+    }
+};
+
 
 /// 构建 TLS 1.3 nonce: IV XOR seq_num (RFC 8446 §5.3)
 pub fn buildNonce(iv: []const u8, seq: u64) [12]u8 {
@@ -61,10 +162,10 @@ pub fn encryptRecord(
         const header = out[0..5];
 
         // P2-7: 复用线程局部缓冲区，避免每次调用在栈上分配 ~16KB。
-        if (plaintext.len + 1 > tls_inner_buf.len) return error.RecordPayloadTooLarge;
-        @memcpy(tls_inner_buf[0..plaintext.len], plaintext);
-        tls_inner_buf[plaintext.len] = 0x17; // ContentType: application_data
-        const inner_pt = tls_inner_buf[0 .. plaintext.len + 1];
+        if (plaintext.len + 1 > TlsThreadCache.inner_buf.len) return error.RecordPayloadTooLarge;
+        @memcpy(TlsThreadCache.inner_buf[0..plaintext.len], plaintext);
+        TlsThreadCache.inner_buf[plaintext.len] = 0x17; // ContentType: application_data
+        const inner_pt = TlsThreadCache.inner_buf[0 .. plaintext.len + 1];
 
         const written = try encryptRecordWithAad(suite, key, iv, seq, inner_pt, header, out, 5);
         return written; // 返回密文长度 (含 1 字节真实类型 + 16 字节 tag)
@@ -93,31 +194,17 @@ pub fn encryptRecordWithAad(
 
     switch (suite) {
         .aes_128_gcm_sha256 => {
-            const Aes128Gcm = crypto.aead.aes_gcm.Aes128Gcm;
-            const tag_len = Aes128Gcm.tag_length;
+            const tag_len = crypto.aead.aes_gcm.Aes128Gcm.tag_length;
             if (offset + plaintext.len + tag_len > out.len) return error.BufferTooSmall;
-            Aes128Gcm.encrypt(
-                out[offset..][0..plaintext.len],
-                out[offset + plaintext.len ..][0..tag_len],
-                plaintext,
-                aad,
-                nonce,
-                key[0..16].*,
-            );
+            TlsThreadCache.aes_gcm.prepare(true, key[0..16]);
+            TlsThreadCache.aes_gcm.encrypt(true, out[offset..][0..plaintext.len], out[offset + plaintext.len ..][0..tag_len], plaintext, aad, nonce);
             return plaintext.len + tag_len;
         },
         .aes_256_gcm_sha384 => {
-            const Aes256Gcm = crypto.aead.aes_gcm.Aes256Gcm;
-            const tag_len = Aes256Gcm.tag_length;
+            const tag_len = crypto.aead.aes_gcm.Aes256Gcm.tag_length;
             if (offset + plaintext.len + tag_len > out.len) return error.BufferTooSmall;
-            Aes256Gcm.encrypt(
-                out[offset..][0..plaintext.len],
-                out[offset + plaintext.len ..][0..tag_len],
-                plaintext,
-                aad,
-                nonce,
-                key[0..32].*,
-            );
+            TlsThreadCache.aes_gcm.prepare(false, key[0..32]);
+            TlsThreadCache.aes_gcm.encrypt(false, out[offset..][0..plaintext.len], out[offset + plaintext.len ..][0..tag_len], plaintext, aad, nonce);
             return plaintext.len + tag_len;
         },
         .chacha20_poly1305_sha256 => {
@@ -144,17 +231,10 @@ pub fn encryptRecordWithAad(
             return plaintext.len + tag_len;
         },
         .mlkem768_x25519_sha256 => {
-            const Aes128Gcm = crypto.aead.aes_gcm.Aes128Gcm;
-            const tag_len = Aes128Gcm.tag_length;
+            const tag_len = crypto.aead.aes_gcm.Aes128Gcm.tag_length;
             if (offset + plaintext.len + tag_len > out.len) return error.BufferTooSmall;
-            Aes128Gcm.encrypt(
-                out[offset..][0..plaintext.len],
-                out[offset + plaintext.len ..][0..tag_len],
-                plaintext,
-                aad,
-                nonce,
-                key[0..16].*,
-            );
+            TlsThreadCache.aes_gcm.prepare(true, key[0..16]);
+            TlsThreadCache.aes_gcm.encrypt(true, out[offset..][0..plaintext.len], out[offset + plaintext.len ..][0..tag_len], plaintext, aad, nonce);
             return plaintext.len + tag_len;
         },
     }
@@ -178,7 +258,7 @@ pub fn decryptRecord(
 
         // P2-7: 复用线程局部缓冲区，避免每次调用在栈上分配 ~16KB。
         // RFC 8446 §5.5: 不允许 seq-1 回退解密（反重放保护）
-        const pt_slice: ?[]u8 = decryptRecordWithAad(suite, key, iv, seq, ciphertext, &header, &tls_inner_buf) catch null;
+        const pt_slice: ?[]u8 = decryptRecordWithAad(suite, key, iv, seq, ciphertext, &header, &TlsThreadCache.inner_buf) catch null;
 
         if (pt_slice) |slice| {
             if (slice.len > 0) {
@@ -235,35 +315,21 @@ pub fn decryptRecordWithAad(
 
     switch (suite) {
         .aes_128_gcm_sha256 => {
-            const Aes128Gcm = crypto.aead.aes_gcm.Aes128Gcm;
-            const tag_len = Aes128Gcm.tag_length;
+            const tag_len = crypto.aead.aes_gcm.Aes128Gcm.tag_length;
             if (ciphertext.len < tag_len) return error.RecordTooShort;
             const ct_len = ciphertext.len - tag_len;
             if (ct_len > out.len) return error.OutputBufferTooSmall;
-            Aes128Gcm.decrypt(
-                out[0..ct_len],
-                ciphertext[0..ct_len],
-                ciphertext[ct_len..][0..tag_len].*,
-                aad,
-                nonce,
-                key[0..16].*,
-            ) catch return error.DecryptFailed;
+            TlsThreadCache.aes_gcm.prepare(true, key[0..16]);
+            TlsThreadCache.aes_gcm.decrypt(true, out[0..ct_len], ciphertext[0..ct_len], ciphertext[ct_len..][0..tag_len].*, aad, nonce) catch return error.DecryptFailed;
             return out[0..ct_len];
         },
         .aes_256_gcm_sha384 => {
-            const Aes256Gcm = crypto.aead.aes_gcm.Aes256Gcm;
-            const tag_len = Aes256Gcm.tag_length;
+            const tag_len = crypto.aead.aes_gcm.Aes256Gcm.tag_length;
             if (ciphertext.len < tag_len) return error.RecordTooShort;
             const ct_len = ciphertext.len - tag_len;
             if (ct_len > out.len) return error.OutputBufferTooSmall;
-            Aes256Gcm.decrypt(
-                out[0..ct_len],
-                ciphertext[0..ct_len],
-                ciphertext[ct_len..][0..tag_len].*,
-                aad,
-                nonce,
-                key[0..32].*,
-            ) catch return error.DecryptFailed;
+            TlsThreadCache.aes_gcm.prepare(false, key[0..32]);
+            TlsThreadCache.aes_gcm.decrypt(false, out[0..ct_len], ciphertext[0..ct_len], ciphertext[ct_len..][0..tag_len].*, aad, nonce) catch return error.DecryptFailed;
             return out[0..ct_len];
         },
         .chacha20_poly1305_sha256 => {
@@ -293,19 +359,12 @@ pub fn decryptRecordWithAad(
             return out[0..ct_len];
         },
         .mlkem768_x25519_sha256 => {
-            const Aes128Gcm = crypto.aead.aes_gcm.Aes128Gcm;
-            const tag_len = Aes128Gcm.tag_length;
+            const tag_len = crypto.aead.aes_gcm.Aes128Gcm.tag_length;
             if (ciphertext.len < tag_len) return error.RecordTooShort;
             const ct_len = ciphertext.len - tag_len;
             if (ct_len > out.len) return error.OutputBufferTooSmall;
-            Aes128Gcm.decrypt(
-                out[0..ct_len],
-                ciphertext[0..ct_len],
-                ciphertext[ct_len..][0..tag_len].*,
-                aad,
-                nonce,
-                key[0..16].*,
-            ) catch return error.DecryptFailed;
+            TlsThreadCache.aes_gcm.prepare(true, key[0..16]);
+            TlsThreadCache.aes_gcm.decrypt(true, out[0..ct_len], ciphertext[0..ct_len], ciphertext[ct_len..][0..tag_len].*, aad, nonce) catch return error.DecryptFailed;
             return out[0..ct_len];
         },
     }
@@ -338,10 +397,10 @@ pub fn encryptTls13Record(
     const header = out[0..5];
 
     // P2-7: 复用线程局部缓冲区，避免每次调用在栈上分配 ~16KB。
-    if (plaintext.len + 1 > tls_inner_buf.len) return error.RecordPayloadTooLarge;
-    @memcpy(tls_inner_buf[0..plaintext.len], plaintext);
-    tls_inner_buf[plaintext.len] = content_type;
-    const inner_pt = tls_inner_buf[0 .. plaintext.len + 1];
+    if (plaintext.len + 1 > TlsThreadCache.inner_buf.len) return error.RecordPayloadTooLarge;
+    @memcpy(TlsThreadCache.inner_buf[0..plaintext.len], plaintext);
+    TlsThreadCache.inner_buf[plaintext.len] = content_type;
+    const inner_pt = TlsThreadCache.inner_buf[0 .. plaintext.len + 1];
 
     const written = try encryptRecordWithAad(suite, key, iv, seq, inner_pt, header, out, 5);
     return 5 + written;
@@ -367,7 +426,7 @@ pub fn decryptTls13Record(
     const ciphertext = record_data[5 .. 5 + rec_len];
 
     // P2-7: 复用线程局部缓冲区，避免每次调用在栈上分配 ~16KB。
-    const pt_slice = try decryptRecordWithAad(suite, key, iv, seq, ciphertext, header, &tls_inner_buf);
+    const pt_slice = try decryptRecordWithAad(suite, key, iv, seq, ciphertext, header, &TlsThreadCache.inner_buf);
     if (pt_slice.len == 0) return error.RecordEmpty;
 
     // RFC 8446 §5.4: 去除末尾 padding 0 字节，最后一个非零字节为真实 content_type

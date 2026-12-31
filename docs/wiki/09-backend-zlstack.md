@@ -18,7 +18,10 @@ zlcore (应用进程)                    zlstack (守护进程)
 ## 2. 控制面（UDS IPC）
 
 - SOCK_SEQPACKET 序包协议；`SCM_RIGHTS` 随响应传递 eventfd 等内核句柄
-  （单条记录最多 `2 * ACCEPT_BATCH_MAX` 个 fd）。
+  （单条记录最多 `2 * ACCEPT_BATCH_MAX` 个 fd）。`register_app` 响应常规为
+  `[rx_efd, tx_efd]`；协商 `NEG_CAP_WORKER_RX_EFD`（`requested_abi_version >= 4`）时追加
+  每 worker 的 RX 唤醒 efd（`[rx_efd, tx_efd, worker0..workerN-1]`，共 `2+worker_count`），
+  每个 worker 仅把自己那个 efd 加入 epoll。
 - UDS 路径由 **`ZLSTACK_IPC_PATH`** 环境变量覆盖，默认 `/var/run/zlstack.sock`
   （空串视为未设置，回退默认）。
 - 命令全集（`zabi.ipc.IpcMsgType` 15 项）见 [07 页](07-abi-v1.md) §3。
@@ -51,8 +54,9 @@ close_ring / udp_rx_ring 与每 worker 的 `rx_sub_rings` 环形区：
 关键机制：
 
 - **大页内存**：HugePage 减少 TLB 缺失。
-- **need_wakeup 唤醒优化**：app worker 入睡前 `markAppSleeping()` 累加
-  `app_sleeping_count`；daemon 投递前读该计数，为 0 表示全部 worker 忙轮询，
+- **need_wakeup 唤醒优化**：v7 起 app worker 入睡前对自己的独立 cacheline
+  睡眠槽 `store(1)`（`app_sleep_slots[worker_id]`，无 flags/count RMW）；
+  daemon 投递前扫描各 worker 槽位，全部为 0 表示全部 worker 忙轮询，
   可跳过 `write(eventfd)`（零内核调用）。
 - **部分写**：单条 send 超 SHM 单 buffer（默认 2048B）只写前缀并累加
   `tx_partial_writes`，调用方按 `sent += n` 续发。
@@ -86,7 +90,7 @@ pub fn releaseZcBuffer(handle: *anyopaque) void;   // 归还环形游标——�
 
 | 模块 | 职责 |
 |------|------|
-| `socket.zig` | 门面：聚合各子模块导出，契约断言；`peerAddr` 一期恒 `null` |
+| `socket.zig` | 门面：聚合各子模块导出，契约断言；`peerAddr` 返回 accept 缓存的 IPv4/IPv6 + generation（协商 `NEG_CAP_PEER_PASSTHROUGH_V2` 时），旧 daemon 返回 `null` |
 | `runtime.zig` | 连接生命周期状态机（§5） |
 | `ipc.zig` / `ipc_client.zig` / `ipc_client_conn.zig` | UDS 控制面三件套 |
 | `shm.zig` | SHM 池映射与环形区访问、need_wakeup、worker 线程绑定 |

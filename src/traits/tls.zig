@@ -72,12 +72,12 @@ pub const TlsConfig = struct {
     min_version: TlsVersion = .tls_1_3, // 最低 TLS 版本
     max_version: TlsVersion = .tls_1_3, // 最高 TLS 版本
 
-    cipher_suites: []const CipherSuite = &.{ // 支持的加密套件列表
+    cipher_suites: []const CipherSuite = &.{ // 支持的加密套件列表（后量子默认，经典仅作显式可选）
+        .tls_mlkem768_x25519_sha256,
         .tls_aes_128_gcm_sha256,
         .tls_aes_256_gcm_sha384,
         .tls_chacha20_poly1305_sha256,
         .tls_sm4_gcm_sm3,
-        .tls_mlkem768_x25519_sha256,
     },
 
     alpn_protocols: ?[]const []const u8 = null, // ALPN 协议列表
@@ -85,7 +85,7 @@ pub const TlsConfig = struct {
     session_timeout: u32 = 86400, // 会话超时时间（秒），默认 24 小时
     max_sessions: usize = 10000, // 最大会话缓存数量
 
-    enable_0rtt: bool = false, // 是否启用 0-RTT 快速握手
+    enable_0rtt: bool = true, // 是否启用 0-RTT 快速握手（票据单次消费防重放）
     max_early_data: u32 = 0, // 最大早期数据大小
 };
 

@@ -103,7 +103,7 @@ HandleCodec.isValid(h: Handle) bool;         // h != 0 即有效
 | `getStateById` | `(conn_id: u64) ConnState` | 双后端；查询连接状态（原子快照） |
 | `reapOnBatch` | `(worker_id: u16, out: []SocketEvent) usize` | zlstack；批量收割 |
 | `recvZcTcp` | `(conn_id: u64) !ZcBuffer` | zlstack；TCP 零拷贝借出 |
-| `peerAddr` | `(conn_id: u64) ?PeerAddr` | posix 返回真实 IPv4；zlstack 一期恒 `null`（身份未知 → 上层放行） |
+| `peerAddr` | `(conn_id: u64) ?PeerAddr` | posix 返回真实 IPv4/IPv6；zlstack 在 daemon peer passthrough v2 下返回 IPv4/IPv6（含 generation），旧 daemon 返回 null |
 | `listenOnAllShards` / `acceptOn` / `acceptBatch` | — | 多分片监听与定向/批量 accept |
 | `sendLent` / `setZeroCopyTx` / `enableZeroCopyTx` | — | 直接 UMEM 借出零拷贝 TX（zlstack） |
 

@@ -1,5 +1,6 @@
 //! zlstack 后端上下文装配与默认实例。
 const std = @import("std");
+const zabi = @import("zlstack_abi");
 const shm = @import("shm.zig");
 const ipc = @import("ipc.zig");
 const runtime = @import("runtime.zig");
@@ -21,14 +22,36 @@ pub const ZlstackContext = struct {
     pending_rx_ctx: *pending_rx.PendingRxContext = &pending_rx.default_pending_rx,
     /// 该实例连接的 daemon UDS 路径；null 表示沿用 ZLSTACK_IPC_PATH/默认路径。
     socket_path: ?[]const u8 = null,
+    /// D1.5/D1.6 Shard-Direct 独立 region 视图（未协商/attach 成功时为 -1/null）。
+    shard_direct_fd: i32 = -1,
+    shard_direct_mapping: ?[]align(4096) u8 = null,
+    shard_direct_header: ?*zabi.shard_direct_shm.ShardDirectRegionHeader = null,
+    shard_direct_layout: ?zabi.shard_direct_shm.Layout = null,
 
     pub inline fn isReady(self: *const ZlstackContext) bool {
         return self.runtime_ctx.isReady();
     }
 
+    pub fn releaseShardDirect(self: *ZlstackContext) void {
+        if (self.shard_direct_mapping) |mapping| {
+            std.posix.munmap(mapping);
+            self.shard_direct_mapping = null;
+        }
+        if (self.shard_direct_fd >= 0) {
+            _ = std.os.linux.close(self.shard_direct_fd);
+            self.shard_direct_fd = -1;
+        }
+        self.shard_direct_header = null;
+        self.shard_direct_layout = null;
+        self.shm_ctx.shard_direct_region = null;
+        self.shm_ctx.shard_direct_header = null;
+        self.shm_ctx.shard_direct_layout = null;
+    }
+
     /// 仅释放 SHM/IPC 的底层资源。完整生命周期（drain、关闭连接、worker
     /// epoll）仍由 ipc_client 的 teardown 入口负责。
     pub fn releaseState(self: *ZlstackContext, release_mappings: bool) void {
+        self.releaseShardDirect();
         self.ipc_ctx.deinit();
         self.shm_ctx.deinit(release_mappings);
     }
@@ -54,7 +77,7 @@ pub const ContextMetrics = struct {
     accept_rr: u32,
     dns_config_supported: bool,
     udp_auto_supported: bool,
-    udp_ownership_prepare_supported: bool,
+    peer_passthrough_supported: bool,
 };
 
 pub fn snapshotMetrics(zlctx: *const ZlstackContext) ContextMetrics {
@@ -76,7 +99,7 @@ pub fn snapshotMetrics(zlctx: *const ZlstackContext) ContextMetrics {
         .accept_rr = zlctx.ipc_ctx.accept_conn_rr.load(.monotonic),
         .dns_config_supported = zlctx.ipc_ctx.dns_config_supported.load(.acquire),
         .udp_auto_supported = zlctx.ipc_ctx.udp_auto_supported.load(.acquire),
-        .udp_ownership_prepare_supported = zlctx.ipc_ctx.udp_ownership_prepare_supported.load(.acquire),
+        .peer_passthrough_supported = zlctx.ipc_ctx.peer_passthrough_supported.load(.acquire),
     };
 }
 

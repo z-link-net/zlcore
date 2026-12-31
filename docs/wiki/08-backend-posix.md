@@ -34,7 +34,7 @@
 posix 后端同样提供 `getStateById`、`getWorkersCount`、`getQueueCount`、
 完整 UDP 句柄操作（`udpOpen`/`udpClose`/`udpSendTo`/`udpRecv`）、
 `recvZc`/`recvUdpZc`（threadlocal 缓冲借出），以及
-`peerAddr`——**返回真实 IPv4**（zlstack 后端一期恒 `null`，见 [09 页](09-backend-zlstack.md)）。
+`peerAddr`——**返回真实 IPv4/IPv6**（zlstack 后端经 daemon peer passthrough v2 返回 IPv4/IPv6，旧 daemon 返回 `null`，见 [09 页](09-backend-zlstack.md)）。
 
 `recvZcTcp`、`reapOnBatch`、UMEM 借出零拷贝 TX 等为 zlstack 后端独有能力；
 跨后端代码必须 `@hasDecl` 守卫。
@@ -46,7 +46,7 @@ posix 后端同样提供 `getStateById`、`getWorkersCount`、`getQueueCount`、
 | `initRuntime` | `void` 恒成功 | `!void`（需 daemon 在线） |
 | 零拷贝接收 | threadlocal 缓冲，release 空操作 | SHM 借出 chunk，必须归还租约 |
 | 单条 send 上限 | 内核 socket buffer | SHM 单 buffer（默认 2048B，超长部分写） |
-| `peerAddr` | 真实 IPv4 | 一期恒 `null` |
+| `peerAddr` | 真实 IPv4/IPv6 | IPv4/IPv6 经 v2 透传；旧 daemon 为 `null` |
 | 依赖 | 无外部进程 | zlstack daemon |
 
 ---

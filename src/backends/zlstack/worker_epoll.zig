@@ -146,6 +146,32 @@ pub fn registerAppRxEventfdInWorkerEpollsIn(ctx: *WorkerContext) void {
             @intFromPtr(&event),
         );
     }
+    // Stage3 per-worker RX eventfd 仅注册进归属 worker 自己的 epoll（单读者、
+    // 无惊群）；共享 rx_efd 的注册保留，控制面（accept 等）仍按原广播语义使用。
+    const w_n: usize = @intCast(ctx.ipc_ctx.app_rx_worker_count);
+    if (w_n > 0) {
+        var registered: usize = 0;
+        for (0..@min(w_n, ctx.ipc_ctx.app_rx_worker_eventfds.len)) |w| {
+            const efd = ctx.ipc_ctx.app_rx_worker_eventfds[w];
+            if (efd < 0) continue;
+            const actual_id = runtime.getActualWorkerIdIn(ctx.runtime_ctx, @intCast(w));
+            const ws = &ctx.states[actual_id % ctx.states.len];
+            if (ws.epoll_fd < 0) continue;
+            var event = std.os.linux.epoll_event{
+                .events = std.os.linux.EPOLL.IN,
+                .data = .{ .fd = efd },
+            };
+            _ = std.os.linux.syscall4(
+                std.os.linux.SYS.epoll_ctl,
+                @intCast(ws.epoll_fd),
+                std.os.linux.EPOLL.CTL_ADD,
+                @intCast(efd),
+                @intFromPtr(&event),
+            );
+            registered += 1;
+        }
+        std.log.info("registerAppRxEventfdInWorkerEpolls: per-worker rx efds registered={}", .{registered});
+    }
     std.log.info("registerAppRxEventfdInWorkerEpolls: registered app_rx_eventfd={} into {} worker epolls", .{ ctx.ipc_ctx.app_rx_eventfd, needed });
 }
 

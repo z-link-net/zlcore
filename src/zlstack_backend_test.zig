@@ -5,6 +5,7 @@ test {
     _ = @import("backends/zlstack/event_queue.zig");
     _ = @import("backends/zlstack/pending_rx.zig");
     _ = @import("backends/zlstack/transfer.zig");
+    _ = @import("backends/zlstack/shard_direct_tx.zig");
     _ = @import("backends/zlstack/control_ring.zig");
     // P3-17: IPC 记录序列化/反序列化测试（模拟 daemon，无需真实 daemon）
     _ = @import("backends/zlstack/ipc.zig");
