@@ -397,7 +397,7 @@ pub fn accept(listener_id: u64) !u64 {
 
     // 尽力而为关闭 Nagle：posix 路径与用户态栈的时延口径保持一致（keep-alive
     // 小响应场景避免 40ms 级停顿）；失败仅计入 sockopt 吞错计数，不阻塞 accept。
-    std.posix.setsockopt(conn_fd, std.os.linux.SOL.SOCKET, std.os.linux.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch {
+    std.posix.setsockopt(conn_fd, std.os.linux.IPPROTO.TCP, std.os.linux.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch {
         swallowed.note(.sockopt);
     };
 
