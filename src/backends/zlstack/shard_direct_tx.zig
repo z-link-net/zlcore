@@ -106,6 +106,11 @@ pub fn wakeShardIfSleeping(shm_ctx: *const shm.ShmContext, shard: u16) void {
     const region = shm_ctx.shard_direct_region orelse return;
     const pool_header = shm_ctx.pool_header orelse return;
     const bit = zabi.shm_pool.ShmWakeFlags.appWorkerSleepingBit(shard) orelse return;
+    // The common response path runs while the AppShard is awake. Avoid the
+    // thread-local seq_cst fence in that case. The worker's sleep handshake
+    // rechecks published lane work after setting the sleeping bit, so a
+    // producer that observes the awake state cannot create a lost wake.
+    if ((pool_header.flags.load(.acquire) & bit) == 0) return;
     // 与消费者 sleeping 位发布构成 Dekker 顺序：确保前面 lane 描述符/
     // write_index 发布在读取 sleeping 位之前对消费者可见。
     fullFence();
