@@ -63,7 +63,7 @@ zlcore 是基座层，方向永远**向下**：它为上层协议引擎（zlink�
 
 - `connect(host, port, out)` 内部完成 TCP 连接与完整 TLS 1.3 握手，返回 `completed`；
 - 支持 `ca_file`、`verify_tls`、ALPN 与 `allow_mldsa` 证书策略；
-- 无 PSK 票据缓存、无 0-RTT、无 mTLS，`getSession` 恒 `null`；
+- TLS-over-TCP 仍不支持 PSK/0-RTT 与会话票据缓存，`getSession` 恒 `null`；0-RTT 代码路径目前只在 QUIC/TLS 服务端与 QUIC 客户端；服务端 mTLS 原语由 zlwebserver TLS 引擎与 QUIC provider 消费（zlcore 独立 `sw_engine` 服务端未接入 mTLS/SNI 选择，见 [10 TLS](10-tls-crypto.md) §3）；
 - 上层如 DoT/DoH 客户端可直接复用，不需要各自实现 TLS 记录层。
 
 ### Q7: 零拷贝视图（ZcBuffer / UdpDatagramView）的生命周期是怎样的？

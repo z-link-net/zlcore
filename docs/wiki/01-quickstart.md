@@ -103,7 +103,7 @@ runtime.stop();
 
 ## TLS 服务端与客户端（纯 Zig 软引擎）
 
-能力边界：服务端完整；`newClient` 由 `impl.tls_client` 提供阻塞式客户端（`connect` 完成完整握手）；无 PSK/0-RTT、无会话票据缓存、无 mTLS。
+能力边界：`SoftwareTls` 提供 TLS 1.3 基础服务端；`newClient` 由 `impl.tls_client` 提供阻塞式客户端（`connect` 完成完整握手）；无 PSK/0-RTT、无会话票据缓存。`SoftwareTls` 独立服务端未接入 mTLS/SNI 证书选择（mTLS/SNI 由 zlwebserver TLS 引擎与 QUIC provider 消费 zlcore 原语实现，见 [10](10-tls-crypto.md) §3）；`tls_tcp_client` 支持客户端证书（回源 mTLS）。
 `cert_file`/`key_file` 必须成对配置（fail-closed，缺一即报错），都不配才回退内置自签证书（仅联调）：
 
 ```zig

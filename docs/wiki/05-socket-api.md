@@ -1,6 +1,6 @@
 # 05 · Socket API 契约（23 项）
 
-`src/traits/socket.zig` 定义统一网络套接字接口。任何后端必须完全实现并通过
+`src/traits/socket.zig` 定义统一网络套接字接口。任何后端必须实现并通过
 `isSocketApi(T)` 编译期断言——断言**逐项比对参数类型与返回类型**，
 仅声明同名方法不足以通过。
 

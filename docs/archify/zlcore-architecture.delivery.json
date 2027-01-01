@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "b8b01b35-0697-4ea5-91e8-cb90f98982c8",
+  "status": "current",
+  "command": "deliver",
+  "type": "architecture",
+  "input": "/root/work1/z-link-net/zlcore/docs/archify/zlcore-architecture.json",
+  "output": "/root/work1/z-link-net/zlcore/docs/archify/zlcore-architecture.html",
+  "specification": {
+    "sha256": "bfffa98ac86a451d22eb783e36235f91c0d14440159828156aa74093e7aec3a0",
+    "bytes": 5884
+  },
+  "artifact": {
+    "sha256": "2b669aff9c42e0de3e7e2d7bc8bef5a273a535968d391cbdec9a07d564945079",
+    "bytes": 1226875
+  }
+}
