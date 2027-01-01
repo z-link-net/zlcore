@@ -1,7 +1,7 @@
 # zlcore Wiki 首页
 
-> 状态：CURRENT（2026-12-11 源码核查）。`src/` 94 个 `.zig` 文件、30,418 行；
-> 顶层测试 270 项命名 + 3 项匿名（静态声明数）；本 Wiki 共 19 页，入口即本页。
+> 状态：CURRENT（2026-12-31 源码核查）。`src/` 99 个 `.zig` 文件、33,774 行；
+> 顶层测试 285 项命名 + 3 项匿名（静态声明数）；本 Wiki 共 19 页，入口即本页。
 
 > zlcore 是 z-link-net 项目的**通用运行时基座层**：一套编译期单态化的契约（traits）
 > 与其实现（POSIX / zlstack 双后端、纯 Zig TLS 1.3 软引擎、QUIC Providers）。
@@ -72,6 +72,10 @@ while (Socket.reapOn(queue_id)) |ev| { /* accept_ready / recv_ready / closed ...
 | Socket 阶段统计 | `src/backends/zlstack/stats.zig` | `SocketStageSnapshot` 六个阶段耗时；被删除能力对应字段保留为 0，兼容旧 ABI 观测 |
 | 能力位协商兼容 | `src/backends/zlstack/ipc_client.zig` | 只检查自身使用的位（`NEG_CAP_DNS_CONFIG`/`NEG_CAP_UDP_AUTO`），其余未知位忽略 |
 | 文件缓存失效检测 | `src/utils/file_cache.zig` | 基于 `statx` 比较 inode / size / mtime / ctime 判断是否复用既有 mmap；旧映射退役但不立即 `munmap` |
+| Shard-Direct 唯一 TX 数据面 | `src/backends/zlstack/shard_direct_tx.zig`、`ipc_client.zig`、`transfer.zig`、`udp.zig` | 注册请求 v5 + `NEG_CAP_SHARD_DIRECT`；缺失能力位直接 `NotSupported`（旧数据面已移除）；`pushCopy/pushLent` 写 `app_tx_submit` lane；`wakeShardIfSleeping` 仅在睡眠时 futex WAKE |
+| per-worker 睡眠槽 / 嵌套 epoll 补拉 | `src/backends/zlstack/shm.zig`、`poll.zig` | v7 睡眠槽只写自身槽位；POSIX 嵌套 epoll 默认只在 `EPOLL_POSIX_TAG` 时零超时补拉（`ZLSTACK_POSIX_WAIT_ON_ZERO*` 可调） |
+| TLS AES-GCM 密钥缓存 | `src/impl/tls/tls_record.zig` | 4 路组相联 × 64 组（256 项/线程）有界缓存 + 连接级 `AesGcmKeyCtx` |
+| TLS SNI / mTLS 原语 / 非阻塞客户端 | `tls_sni.zig`、`tls_client_auth.zig`、`tls_tcp_client_async.zig` | SNI 解析入 `HandshakeKeys.sni`（zlwebserver TCP/TLS 与 QUIC provider 用于证书选择）；`CertificateRequest`/`verifyClientAuthAndFinished` 由 zlwebserver TLS 引擎消费（QUIC 另有 `verifyClientAuthFlight`）；zlcore 独立 `sw_engine` 未接入 mTLS/SNI 选择；异步 TLS-over-TCP 客户端缓冲驱动 |
 
 ## 代码地图（src/）
 
@@ -120,4 +124,4 @@ zlcore
 
 ---
 > 编写依据：`src/lib.zig`、`src/impl/posix/`、`src/backends/zlstack/`、`build.zig`、`build.zig.zon`
-> 源码核查 · 状态：CURRENT（2026-12-11 源码核查）
+> 源码核查 · 状态：CURRENT（2026-12-31 源码核查）

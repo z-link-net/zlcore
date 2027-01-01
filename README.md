@@ -2,7 +2,7 @@
 
 **zlcore** 是 Z-Link-Net 生态的基础核心抽象与通用运行时框架。它为上层网络应用（如 `zlwebserver`）提供统一契约面，并实现、注入 `zlquic` 所需的 Provider；底层对接协议栈 / ABI（`zlstack`、`zlstack-abi`）。
 
-> 状态：（CURRENT，2026-12-11 源码核查）`src/` 94 个 `.zig`、30,418 行；顶层测试 270 项命名 + 3 项匿名（静态声明数）。Repo Wiki 共 19 页，入口 [docs/wiki/index.md](docs/wiki/index.md)。
+> 状态：（CURRENT，2026-12-31 源码核查）`src/` 99 个 `.zig`、33,774 行；顶层测试 285 项命名 + 3 项匿名（静态声明数）。Repo Wiki 共 19 页，入口 [docs/wiki/index.md](docs/wiki/index.md)。
 
 > 📖 **文档导航**：Repo Wiki 入口见 [docs/wiki/index.md](docs/wiki/index.md)（快速上手 / 架构 / API 契约 / 双后端 / TLS 与密码学 / 工具模块 / 扩展指南）；旧版编号文档已归档至 [docs/legacy/](docs/legacy/README.md)。
 
@@ -49,9 +49,9 @@
   跨 fd 批量发送，不可用时回退逐 fd `send` 并保持「成功前缀」计数契约。
 - **`tls`**：纯 Zig TLS 1.3 软引擎（服务端 + TLS-over-TCP 客户端），结合 Custom Memory BIO 消除堆分配。如下能力边界是刻意保留的：
   - 支持 RFC 8446 握手（ServerHello / EncryptedExtensions / Certificate / CertificateVerify / Finished）与客户端 Finished 校验；
-  - 0x1301/0x1303/0xCCA8 使用 SHA-256 KDF，**0x1302 (AES-256-GCM-SHA384) 全链路使用 SHA-384 KDF 与 48 字节 Finished**；国密套件 0x00C6（SM4-GCM）仅记录层落地；
+  - 0x1301/0x1303/0xCCA8 使用 SHA-256 KDF，**0x1302 (AES-256-GCM-SHA384) 全链路使用 SHA-384 KDF 与 48 字节 Finished**；国密套件 0x00C6（SM4-GCM）仅记录层落地；AES-GCM 记录层密钥上下文采用 4 路组相联 × 64 组（256 项/线程）有界缓存，并提供连接级 `AesGcmKeyCtx` 入口避免重复密钥扩展；
   - 服务端证书凭据支持 ECDSA P-256 与 ML-DSA-65（`CertificateCredentials`），TLS 与 QUIC 两条 CertificateVerify 路径共用 `creds.sign()`；ML-DSA 路径校验自签/链式签名、公私钥匹配与 notBefore/notAfter，支持单张自签、叶+CA、叶+中间 CA+根 CA 链，可加载/发送/校验 OCSP staple（含 delegated responder）、CRL，以及 OCSPRequest 构建/校验；不支持真实/公共 CA 根、CT 与在线 OCSP 传输；
-  - TLS-over-TCP 客户端由 `impl.tls_client` 提供，并通过 `traits.tls.newClient` 暴露（阻塞式 `connect` 完成 TCP 连接与完整握手，基于全局单线程 Io）；复用 zlquic 的 ClientHello/证书校验与 zlcore 记录层，支持 DoT/DoH 与 `allow_mldsa` 策略；仍不支持 PSK/0-RTT 与会话票据缓存；
+  - TLS-over-TCP 客户端由 `impl.tls_client` 提供，并通过 `traits.tls.newClient` 暴露（阻塞式 `connect` 完成 TCP 连接与完整握手，基于全局单线程 Io）；复用 zlquic 的 ClientHello/证书校验与 zlcore 记录层，支持 DoT/DoH 与 `allow_mldsa` 策略；另有缓冲驱动非阻塞版 `tls_tcp_client_async.zig`；提供 SNI 解析（`tls_sni.zig`，解析结果写入 `HandshakeKeys.sni`）与 mTLS 服务端构造/校验原语（`tls_client_auth.zig`；由 zlwebserver TLS 引擎与 QUIC provider 消费，zlcore 独立 `sw_engine` 服务端尚未接入 mTLS/SNI 选择）；仍不支持 PSK/0-RTT 与会话票据缓存；
   - 服务端不提供会话票据缓存（PSK/0-RTT），`getPeerCertificate` 恒 `null`；
   - `cert_file`/`key_file` 可通过 `TlsConfig` 注入；未配置时使用内置自签名 ECDSA P-256 证书（仅用于联调）。
 - **`tls` 前置条件**：服务端在收到并校验 Client Finished 之前处于 `wait_client_finished`，只允许 0.5-RTT 写出，不允许读取应用数据。
@@ -60,7 +60,7 @@
 
 ### 3. 数据面后端与协议层 (`backends` / `protocols`)
 
-- **`backends/zlstack`**：与 `zlstackd` 协同的客户端运行时（UDS 控制面 + HugePage 共享内存 SPSC 环）。
+- **`backends/zlstack`**：与 `zlstackd` 协同的客户端运行时（UDS 控制面 + App SHM 池 v7 + **Shard-Direct `ZLSD` v1 region 唯一 TX 数据面**；注册要求 `requested_abi_version=5`，缺失 `NEG_CAP_SHARD_DIRECT` 直接失败；`shard_direct_tx.zig` 负责 copy/lent 提交与 futex 唤醒）。
 - **`protocols/udp`**：UDP 数据报视图与地址类型的共享定义（posix/zlstack 两端共用，自身不含收发实现）。
 
 ---

@@ -15,7 +15,10 @@ TLS 1.3 服务端软引擎 + 国密 SM3/SM4/SM4-GCM + 后量子 ML-KEM-768，
 | [`src/impl/tls/tls_handshake.zig`](../../src/impl/tls/tls_handshake.zig) | RFC 8446 握手状态机：ClientHello 解析、服务端飞行、Finished 校验 |
 | [`src/impl/tls/tls_record.zig`](../../src/impl/tls/tls_record.zig) | Record 层加解密（nonce 掩码、AAD、内层 content_type） |
 | [`src/impl/tls/tls_cert.zig`](../../src/impl/tls/tls_cert.zig) | PEM/DER 解析、内置自签 ECDSA P-256 证书、ML-DSA-65 凭据 |
-| [`src/impl/tls/tls_tcp_client.zig`](../../src/impl/tls/tls_tcp_client.zig) | TLS 1.3 over TCP 客户端（复用 zlquic 握手，支持 ML-DSA 策略） |
+| [`src/impl/tls/tls_tcp_client.zig`](../../src/impl/tls/tls_tcp_client.zig) | TLS 1.3 over TCP 客户端（阻塞式；复用 zlquic 握手，支持 ML-DSA/mTLS 客户端证书策略） |
+| [`src/impl/tls/tls_tcp_client_async.zig`](../../src/impl/tls/tls_tcp_client_async.zig) | 缓冲驱动非阻塞 TLS 1.3 over TCP 客户端（`feed`/`pump`/`drain`，面向事件循环） |
+| [`src/impl/tls/tls_sni.zig`](../../src/impl/tls/tls_sni.zig) | ClientHello SNI 解析（返回输入缓冲内 host_name 切片） |
+| [`src/impl/tls/tls_client_auth.zig`](../../src/impl/tls/tls_client_auth.zig) | mTLS 服务端原语：`CertificateRequest` 构造与 `verifyClientAuthAndFinished`（客户端证书/证书验证/Finished 校验） |
 | [`src/impl/tls/sm_crypto.zig`](../../src/impl/tls/sm_crypto.zig) | 国密 SM3/SM4/SM4-GCM/SM3-HKDF 与 ML-KEM-768 辅助 |
 | [`src/impl/tls/custom_bio.zig`](../../src/impl/tls/custom_bio.zig) | 零拷贝内存 BIO |
 | [`src/impl/quic/quic_tls_handshake.zig`](../../src/impl/quic/quic_tls_handshake.zig) | QUIC 形态握手（裸握手消息） |
@@ -66,9 +69,18 @@ initial → (processClientHello + buildServerHelloResponseWithCreds 成功)
 - **客户端能力**：`traits.tls.newClient` 由 `impl.tls_client` 提供阻塞式客户端，
   `connect(host, port, out)` 在内部完成 TCP 连接与完整 TLS 1.3 握手，返回 `completed`；
   支持 `ca_file`、`verify_tls`、ALPN 与 `allow_mldsa`/`require_ocsp`/`crl_file` 证书策略；
-  OCSP 支持 issuer 直签与 delegated responder。仍不支持 PSK/0-RTT、
-  会话票据缓存和 mTLS；`getSession` 恒 `null`、`saveSession`/`clearSessions` 显式 no-op。
-  服务端不解析对端证书，`getPeerCertificate` 恒 `null`。
+  OCSP 支持 issuer 直签与 delegated responder。**mTLS/SNI 能力边界（2026-12-31 核查）**：
+  客户端侧支持 `ClientAuth` 证书响应；服务端原语 `tls_client_auth.appendCertificateRequest` /
+  `verifyClientAuthAndFinished` 已由 zlwebserver TLS 引擎消费
+  （`zlwebserver/src/protocol/tls/tls_engine_handshake.zig` 在 `client_auth_required` 时
+  追加 CertificateRequest 并校验客户端 Certificate/CertificateVerify/Finished），
+  QUIC 握手亦有对应 `verifyClientAuthFlight` 路径；SNI 由 `tls_sni.zig` 解析写入
+  `HandshakeKeys.sni`，zlwebserver TCP/TLS 与 QUIC provider 按 SNI 选择证书
+  （`acquireCredentialsForHost` / `quic_cert_provider`）。**zlcore 独立 `sw_engine`
+  （SoftwareTls 服务端）仍未接入 mTLS 校验与 SNI 证书选择**（仅调用
+  `verifyClientFinished`），使用该内置服务端时不能视为端到端 mTLS/SNI 已完成。
+  仍不支持 PSK/0-RTT 与会话票据缓存；`getSession` 恒 `null`、
+  `saveSession`/`clearSessions` 显式 no-op。服务端 `getPeerCertificate` 恒 `null`。
 - **连接对象生命周期**：`SoftwareTls.server_pool` 跟踪；`close()` 后须
   `releaseServer()` 回收——密钥材料（`NegotiatedKeys`/`HandshakeKeys`）先整体
   清零再销毁；nonce/seq 状态不可安全复用，对象销毁不复用。
@@ -120,6 +132,10 @@ initial → (processClientHello + buildServerHelloResponseWithCreds 成功)
   `error.RecordPayloadTooLarge`，输出不足返回 `error.BufferTooSmall`。
 - **线程局部复用缓冲**：~16KB 内层缓冲为 `threadlocal`，避免每次加解密栈上分配；
   前提是每连接单 worker 的调用模型。
+- **AES-GCM 密钥上下文缓存（2026-12-31）**：`TlsThreadCache` 从单槽改为 **4 路组相联 × 64 组**
+  （256 项/线程，约 200 KiB/线程）有界缓存，按密钥内容查找；同请求加解密与连接切换不再
+  反复失效导致重复密钥扩展；同时提供连接级 `AesGcmKeyCtx` 入口（`key_ctx_in`）供持有
+  连接的调用方复用。
 
 ## 6. Custom Memory BIO 零拷贝
 
@@ -178,4 +194,4 @@ zig build test -- --test-filter "sm"
 ---
 > 编写依据：`src/impl/tls/`（sw_engine/tls_handshake/tls_record/tls_cert/sm_crypto/custom_bio）、
 > `src/impl/default/default_crypto.zig`、`src/traits/crypto.zig`、`src/traits/tls.zig`、
-> `src/impl/quic/quic_tls_handshake.zig` 源码核查 · 状态：CURRENT（2026-12-11 源码核查）
+> `src/impl/quic/quic_tls_handshake.zig` 源码核查 · 状态：CURRENT（2026-12-31 源码核查）

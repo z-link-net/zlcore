@@ -69,7 +69,7 @@ zabi.Error (v1 ABI, enum(c_int))  ──mapIpcError──▶  Zig error set
 
 **原因分析**：
 - **正常流控**：非阻塞 socket 在无就绪数据时返回 `WouldBlock`，事件循环应在 `waitOn` 后继续尝试
-- **TX 满载**：SHM TX ring 满时 `send` 返回 `WouldBlock`，应检查 TX 消费速率
+- **TX 满载**：Shard-Direct `app_tx_submit` lane 满时 `pushCopy/pushLent` 返回失败并回滚 buffer，`send` 返回 `WouldBlock`；应检查 AppShard 消费速率与 `tx_submit_budget*` 预算（旧 SHM TX ring 已不在生产路径）
 - **资源耗尽**：SHM buffer 池耗尽，检查 `stats.g_tx_partial_writes` 是否持续增长
 
 **排查**：检查 `stats.ipc_tx_push_fail` 计数——持续增长说明 TX 环满载。

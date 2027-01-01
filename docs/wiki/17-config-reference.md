@@ -39,6 +39,9 @@ zig build test -- --test-filter "sm"
 | `ZLSTACK_IPC_PATH` | `/var/run/zlstack.sock` | zlstack 控制面 UDS 路径；空串视为未设置，回退默认 | `backends/zlstack/ipc_client.zig` |
 | `ZLSTACK_CONFIG_FILE` | — | zlstack 配置文件路径（可选，用于读取 worker/queue 数量） | `backends/zlstack/runtime.zig` |
 | `ZL_POSIX_URING` | 未设置（启用） | 取值为 `0` 时禁用 POSIX TCP 跨连接 io_uring 批量发送，强制逐 fd `send` | `impl/posix/send_batch.zig` |
+| `ZLSTACK_POSIX_WAIT_ON_ZERO` | 未设置（启用） | `false` 时关闭 POSIX 嵌套 epoll 在 `EPOLL_POSIX_TAG` 上的零超时补拉 | `backends/zlstack/poll.zig` |
+| `ZLSTACK_POSIX_WAIT_ON_ZERO_ONLY_READY` | 未设置 | `false` 时保留每轮补拉，用于未挂载嵌套 epoll 的旧集成 | `backends/zlstack/poll.zig` |
+| `ZLSTACK_WORKERS` / `ZLSTACK_AF_XDP_QUEUE_COUNT` / `ZLSTACK_CONFIG_FILE` | — | zlstack 后端运行时/队列配置（探测与覆盖优先级见 `backends/zlstack/runtime.zig`） | `backends/zlstack/runtime.zig` |
 
 > UDP GRO / GSO 无开关：POSIX 后端在 `udpOpen` 时自动尝试开启，内核不支持时静默回退，
 > 不需要也不会读取任何环境变量（见 [11 页](11-protocols-quic.md) §2.3）。
@@ -105,6 +108,7 @@ pub const TlsConfig = struct {
     min_version: TlsVersion = .tls_1_3,       // 最低 TLS 版本
     max_version: TlsVersion = .tls_1_3,       // 最高 TLS 版本
     cipher_suites: []const CipherSuite = &.{  // 支持的套件列表
+        .tls_mlkem768_x25519_sha256,          // 默认后量子混合套件
         .tls_aes_128_gcm_sha256,
         .tls_aes_256_gcm_sha384,
         .tls_chacha20_poly1305_sha256,
@@ -114,8 +118,16 @@ pub const TlsConfig = struct {
     alpn_protocols: ?[]const []const u8 = null, // ALPN 协议列表
     session_timeout: u32 = 86400,             // 会话超时（秒），默认 24h
     max_sessions: usize = 10000,              // 最大会话缓存
-    enable_0rtt: bool = false,                // 0-RTT（未实现）
-    max_early_data: u32 = 0,                  // 最大早期数据（未实现）
+    verify_tls: bool = true,                  // 客户端校验服务端证书链/主机名
+    allow_mldsa: bool = false,                // 实验性 ML-DSA 证书
+    require_ocsp: bool = false,
+    crl_file: ?[]const u8 = null,
+    min_rsa_bits: u16 = 2048,
+    allow_rsa: bool = true,
+    allow_ecdsa: bool = true,
+    allow_ed25519: bool = true,
+    enable_0rtt: bool = true,                 // 0-RTT 默认开启（票据单次消费防重放）
+    max_early_data: u32 = 0,                  // 最大早期数据大小
 };
 ```
 
@@ -244,4 +256,4 @@ zlcore 内部自动引入 `zlstack-abi` 和 `zlquic`，上层无需重复声明�
 > 编写依据：`build.zig`、`build.zig.zon`、`src/traits/config.zig`、`src/traits/tls.zig`、
 > `src/traits/runtime.zig`、`src/backends/zlstack/`（ipc_client/transfer/pending_rx/shm/conn）、
 > `src/impl/posix/send_batch.zig`、`src/impl/posix/udp_gso.zig`、
-> `src/impl/tls/sw_engine.zig`、`.github/workflows/ci.yml` 源码核查 · 状态：CURRENT（2026-12-11 源码核查）
+> `src/impl/tls/sw_engine.zig`、`.github/workflows/ci.yml` 源码核查 · 状态：CURRENT（2026-12-31 源码核查）
