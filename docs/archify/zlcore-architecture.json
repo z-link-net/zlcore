@@ -1,0 +1,270 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "zlcore 门面与抽象架构",
+    "locale": "zh-CN",
+    "output": "docs/archify/zlcore-architecture.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/z-link-net/zlcore",
+      "provider": "github",
+      "revision": "9ce8e2e9bede0fc4318af9a37ddbe9edaee031a7"
+    },
+    "views": [
+      {
+        "id": "backend",
+        "label": "双后端",
+        "focus": [
+          "facade",
+          "traits",
+          "posix",
+          "zlstack_be",
+          "abi"
+        ],
+        "note": "编译期选择 POSIX 或 zlstack 后端。"
+      },
+      {
+        "id": "providers",
+        "label": "协议 Provider",
+        "focus": [
+          "facade",
+          "tls",
+          "quic_prov",
+          "zlquic"
+        ],
+        "note": "TLS 与 QUIC Provider 注入关系。"
+      }
+    ]
+  },
+  "layout": {
+    "mode": "auto"
+  },
+  "components": [
+    {
+      "id": "apps",
+      "type": "external",
+      "label": "上层应用",
+      "sublabel": "zlwebserver · zldns · zlbench"
+    },
+    {
+      "id": "facade",
+      "type": "frontend",
+      "label": "zlcore 门面",
+      "sublabel": "impl.socket · protocols.udp · quic",
+      "emphasis": true,
+      "sources": [
+        {
+          "path": "docs/wiki/03-architecture.md",
+          "line": 3
+        },
+        {
+          "path": "src/lib.zig",
+          "line": 3
+        }
+      ]
+    },
+    {
+      "id": "traits",
+      "type": "backend",
+      "label": "traits 契约层",
+      "sublabel": "12 项接口定义",
+      "sources": [
+        {
+          "path": "docs/wiki/03-architecture.md",
+          "line": 3
+        }
+      ]
+    },
+    {
+      "id": "posix",
+      "type": "backend",
+      "label": "POSIX 后端",
+      "sublabel": "epoll + 原生系统调用",
+      "sources": [
+        {
+          "path": "docs/wiki/03-architecture.md",
+          "line": 3
+        }
+      ]
+    },
+    {
+      "id": "zlstack_be",
+      "type": "backend",
+      "label": "zlstack 后端",
+      "sublabel": "UDS 控制面 + SHM 数据面",
+      "sources": [
+        {
+          "path": "docs/wiki/03-architecture.md",
+          "line": 3
+        }
+      ]
+    },
+    {
+      "id": "tls",
+      "type": "security",
+      "label": "TLS 1.3 软引擎",
+      "sublabel": "RFC8446 · 国密 · PQC",
+      "sources": [
+        {
+          "path": "docs/wiki/03-architecture.md",
+          "line": 3
+        }
+      ]
+    },
+    {
+      "id": "quic_prov",
+      "type": "backend",
+      "label": "QUIC Providers",
+      "sublabel": "crypto / transport / tls",
+      "sources": [
+        {
+          "path": "docs/wiki/03-architecture.md",
+          "line": 3
+        }
+      ]
+    },
+    {
+      "id": "utils",
+      "type": "backend",
+      "label": "utils",
+      "sublabel": "无锁环 · 时间轮 · Prometheus",
+      "sources": [
+        {
+          "path": "docs/wiki/03-architecture.md",
+          "line": 32
+        }
+      ]
+    },
+    {
+      "id": "abi",
+      "type": "external",
+      "label": "zlstack-abi",
+      "sublabel": "v1 ABI 契约"
+    },
+    {
+      "id": "zlquic",
+      "type": "external",
+      "label": "zlquic",
+      "sublabel": "native / hybrid 引擎"
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "zlcore 库",
+      "wraps": [
+        "facade",
+        "traits",
+        "posix",
+        "zlstack_be",
+        "tls",
+        "quic_prov",
+        "utils"
+      ]
+    },
+    {
+      "kind": "region",
+      "label": "外部契约",
+      "wraps": [
+        "apps",
+        "abi",
+        "zlquic"
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "id": "apps-facade",
+      "from": "apps",
+      "to": "facade",
+      "label": "门面调用",
+      "variant": "emphasis"
+    },
+    {
+      "id": "facade-traits",
+      "from": "facade",
+      "to": "traits",
+      "label": "契约调用",
+      "variant": "default"
+    },
+    {
+      "id": "traits-posix",
+      "from": "traits",
+      "to": "posix",
+      "label": "posix 实现",
+      "variant": "default"
+    },
+    {
+      "id": "traits-zlstack",
+      "from": "traits",
+      "to": "zlstack_be",
+      "label": "zlstack 实现",
+      "variant": "default"
+    },
+    {
+      "id": "zlstack-abi",
+      "from": "zlstack_be",
+      "to": "abi",
+      "label": "Handle / IPC / SHM 类型",
+      "variant": "default"
+    },
+    {
+      "id": "facade-tls",
+      "from": "facade",
+      "to": "tls",
+      "label": "TLS 门面",
+      "variant": "default"
+    },
+    {
+      "id": "facade-quic",
+      "from": "facade",
+      "to": "quic_prov",
+      "label": "QUIC 门面",
+      "variant": "default"
+    },
+    {
+      "id": "quic-zlquic",
+      "from": "quic_prov",
+      "to": "zlquic",
+      "label": "注入三大 Provider",
+      "variant": "default"
+    },
+    {
+      "id": "facade-utils",
+      "from": "facade",
+      "to": "utils",
+      "label": "工具复用",
+      "variant": "default"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "三层结构",
+      "items": [
+        "上层应用只依赖 zlcore 门面命名空间",
+        "traits 是接口面唯一真相源",
+        "实现层提供 POSIX / zlstack / TLS / QUIC / default 实现"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "依赖拓扑",
+      "items": [
+        "zlcore 依赖 zlstack-abi 与 zlquic",
+        "zlcore 实现 CryptoProvider / TransportProvider / TlsHandshakeProvider 并注入 zlquic",
+        "zlwebserver 只依赖 zlcore，不直接链接 zlstack / zlquic"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "双后端",
+      "items": [
+        "编译期二选一：impl.socket = posix 或 zlstack",
+        "zlstack 后端不依赖 libzlstack 符号",
+        "运行期收发经纯 Zig ABI 与 UDS/SHM"
+      ]
+    }
+  ]
+}

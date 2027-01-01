@@ -5,6 +5,7 @@
 > 状态：（CURRENT，2026-12-31 源码核查）`src/` 99 个 `.zig`、33,774 行；顶层测试 285 项命名 + 3 项匿名（静态声明数）。Repo Wiki 共 19 页，入口 [docs/wiki/index.md](docs/wiki/index.md)。
 
 > 📖 **文档导航**：Repo Wiki 入口见 [docs/wiki/index.md](docs/wiki/index.md)（快速上手 / 架构 / API 契约 / 双后端 / TLS 与密码学 / 工具模块 / 扩展指南）；旧版编号文档已归档至 [docs/legacy/](docs/legacy/README.md)。
+> 🖼 **架构图**：[docs/archify/zlcore-architecture.html](docs/archify/zlcore-architecture.html)
 
 ---
 
