@@ -56,7 +56,7 @@
   - `cert_file`/`key_file` 可通过 `TlsConfig` 注入；未配置时使用内置自签名 ECDSA P-256 证书（仅用于联调）。
 - **`tls` 前置条件**：服务端在收到并校验 Client Finished 之前处于 `wait_client_finished`，只允许 0.5-RTT 写出，不允许读取应用数据。
 - **`quic`**：为 `zlquic` 注入原生 `CryptoProvider`、`TransportProvider` 与 `TlsHandshakeProvider`。
-- **`default`**：开箱即用的默认运行时、内存池与任务池实现。
+- **`default`**：默认运行时、内存池与任务池实现。
 
 ### 3. 数据面后端与协议层 (`backends` / `protocols`)
 

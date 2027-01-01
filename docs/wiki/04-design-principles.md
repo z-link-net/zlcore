@@ -5,7 +5,7 @@
 热路径弃用运行时 vtable 间接寻址，改用编译期 `comptime if` + 泛型内联展开：
 
 ```zig
-// src/lib.zig —— 后端在编译期二选一，产物中无任何分发开销
+// src/lib.zig —— 后端在编译期二选一，产物中无运行时分发开销
 pub const socket = if (build_options.enable_zlstack)
     @import("backends/zlstack/socket.zig")
 else

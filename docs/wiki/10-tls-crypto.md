@@ -140,7 +140,7 @@ initial → (processClientHello + buildServerHelloResponseWithCreds 成功)
 ## 6. Custom Memory BIO 零拷贝
 
 [`custom_bio.zig`](../../src/impl/tls/custom_bio.zig) 把密文读写绑定到网络层
-借出的内存切片（如 zlstack SHM 环 `PacketBuf`），杜绝中转堆分配与二次拷贝：
+借出的内存切片（如 zlstack SHM 环 `PacketBuf`），避免中转堆分配与二次拷贝：
 `ZeroCopyInputBio`（外部密文只读切片 + 消费游标）与 `ZeroCopyOutputBio`
 （供 `serverWrite` 直接写出记录）。
 

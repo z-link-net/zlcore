@@ -53,7 +53,7 @@ _ = try Socket.waitOn(queue_id, 100);
 while (Socket.reapOn(queue_id)) |ev| { /* accept_ready / recv_ready / closed ... */ }
 ```
 
-- 全部 23 项契约方法由 `traits.socket.isSocketApi(T)` 编译期逐项签名校验，双后端行为同构，可无感切换。
+- 全部 23 项契约方法由 `traits.socket.isSocketApi(T)` 编译期逐项签名校验，双后端行为同构，可按配置切换（具体差异见后端页）。
 - 零拷贝接收（`recvZc` / `recvUdpZc` / `recvZcTcp`）返回的是**租约视图**：数据只在下一次
   同线程接收前有效，zlstack 后端必须 `releaseZcBuffer` 归还。
 - TLS 软引擎提供服务端与阻塞式 TLS-over-TCP 客户端（`newClient` 由 `impl.tls_client` 提供）；
